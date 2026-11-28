@@ -118,7 +118,7 @@ def fixtures : List Fixture := [
    "Guarded slice length proven non-zero"⟩,
 
   ⟨"branch_subbyte_flag_pos_029", .branchJoins, true, .accept,
-   decide (packNibbles ⟨1, by decide⟩ ⟨2, by decide⟩ ≠ 0),
+   decide (BitVec.append (2#4) (1#4) ≠ 0),
    "Guarded branch on packed sub-byte flag value"⟩,
 
   ⟨"branch_boolean_negation_pos_030", .branchJoins, true, .accept,

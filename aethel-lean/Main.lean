@@ -27,6 +27,7 @@ import Aethel.LawPackage
 import Aethel.SourceLaws
 import Aethel.SourcePureLaws
 import Aethel.SourceCollection
+import Aethel.SourceOwnership
 import Aethel.SourceRustCall
 
 open Aethel
@@ -44,10 +45,15 @@ private inductive ReferenceSource (input : String) where
   | record (verified : SourceVerification.Verified input)
   | pure (verified : SourceVerification.VerifiedPure input)
   | collection (verified : SourceVerification.VerifiedCollection input)
+  | ownership (verified : SourceOwnership.Verified input)
   | rust (verified : SourceVerification.VerifiedRustSource input)
 
 private def checkReferenceSource (input : String) (candidate : Option String) :
     Except SourceVerification.Error (ReferenceSource input) := do
+  if SourceOwnership.targets input then
+    match candidate with
+    | none => return .ownership (← SourceOwnership.verify input)
+    | some text => return .ownership (← SourceOwnership.verifyMIR input text)
   match (SourceVerification.tokens input).head? with
   | some "@external" =>
     match candidate with
@@ -70,6 +76,7 @@ private def ReferenceSource.emitMIR {input : String} : ReferenceSource input →
   | .record verified => SourceVerification.encodeMIR verified.mir
   | .pure verified => SourceVerification.encodeCanonicalMIR verified.mir
   | .collection verified => SourceVerification.encodeCanonicalMIR verified.parsed.mir
+  | .ownership verified => verified.mir.compress
   | .rust verified => SourceVerification.encodeCanonicalMIR verified.mir
 
 private def observedByte (value : Option UInt8) : Except SourceVerification.Error String :=
@@ -82,6 +89,7 @@ private def ReferenceSource.observe {input : String} (modelText : Option String)
   | .record verified => observedByte (SourceVerification.execute verified)
   | .pure verified => return toString (← verified.run).value
   | .collection verified => observedByte verified.run
+  | .ownership verified => .ok (toString verified.value)
   | .rust verified => do
     let some text := modelText | throw .rustModelRequired
     let model ← (SourceVerification.decodeRustModels text).mapError .invalidRustModel
@@ -144,7 +152,7 @@ private def checkRecordLaws {input : String} (accepted : SourceVerification.Veri
 private def displayLawInput : CoreAST.CoreExpr → String
   | .unit => "()"
   | .bool value => toString value
-  | .int false 8 value => s!"{value}u8"
+  | .int false 8 value => s!"{value}"
   | .pair left right => s!"({displayLawInput left}, {displayLawInput right})"
   | .inject side _ payload =>
     let constructor := if side then "Ok" else "Err"
@@ -184,7 +192,7 @@ private def checkSourceLawFile (path lawPath : String) : IO UInt32 := do
       return 1
     | .ok (.record accepted) => checkRecordLaws accepted laws
     | .ok (.pure accepted) => checkPureLaws accepted laws
-    | .ok (.collection _) | .ok (.rust _) =>
+    | .ok (.collection _) | .ok (.ownership _) | .ok (.rust _) =>
       IO.eprintln "Source law verification requires a pure module or a byte-record program"
       return 1
   catch err =>

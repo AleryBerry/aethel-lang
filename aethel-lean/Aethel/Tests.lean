@@ -70,11 +70,6 @@ def named : List (String × Bool) := [
   ("out-of-bounds access rejected", !checkAccess 64 64 48 32 16 1024),
   ("address-space overflow rejected", !checkAccess 64 1000 0 4 4 1024),
   ("zero-width access rejected", !checkAccess 64 64 0 0 4 1024),
-  ("aligned scalar subrange", ScalarRange.check ⟨64, 32, 4, 7, 4, 4⟩ 1024 64),
-  ("scalar subrange rejects a misaligned start", !ScalarRange.check ⟨64, 32, 2, 7, 4, 4⟩ 1024 64),
-  ("scalar subrange rejects an invalid stride", !ScalarRange.check ⟨64, 32, 0, 7, 4, 8⟩ 1024 64),
-  ("empty scalar subrange at the allocation end", ScalarRange.check ⟨64, 32, 32, 0, 4, 4⟩ 1024 64),
-  ("scalar subrange cannot exceed the ABI size limit", !ScalarRange.check ⟨64, 32, 0, 8, 4, 4⟩ 1024 31),
   ("u1 packs into the last bit of a byte", (IntegerType.unsigned .w1).checkPackedByte 7),
   ("u4 cannot cross a packed byte boundary", !(IntegerType.unsigned .w4).checkPackedByte 5),
   ("addressable u1 occupies a byte",
@@ -93,18 +88,10 @@ def named : List (String × Bool) := [
   ("integer slot rejects stride that breaks element alignment",
     ((⟨fun _ => ⟨6, 4⟩⟩ : TargetIntegerABI).place (.signed .w32) 0).isNone),
   ("a single addressable u1 record shrinks under alignment ordering",
-    SingleFlagLayout.declarationOrder.check && SingleFlagLayout.alignmentOrder.check &&
-      SingleFlagLayout.declarationOrder.size == 12 && SingleFlagLayout.alignmentOrder.size == 8),
-  ("four flags leave both layouts at the same stride",
-    (FlagRecordLayout.unpacked 4).size == FlagRecordLayout.packed.size),
-  ("five flags shrink the aligned record by four bytes",
-    (FlagRecordLayout.unpacked 5).check && FlagRecordLayout.packed.check &&
-      (FlagRecordLayout.unpacked 5).size == FlagRecordLayout.packed.size + 4),
-  ("packed flags and payload occupy their proved byte offsets",
-    let value : FlagRecordLayout.Value 5 := ⟨BitVec.ofNat 5 21, fun i => i.val.toUInt8 + 10⟩
-    FlagRecordLayout.packedBytes value (by decide) == [10, 11, 12, 13, 21, 0, 0, 0]),
-  ("packed low setter preserves upper", highNibble (setLowNibble 171 ⟨2, by decide⟩) == 10),
-  ("packed high setter preserves lower", lowNibble (setHighNibble 171 ⟨2, by decide⟩) == 11)
+    let integer (width : IntegerWidth) : AutomaticLayout.StoragePolicy × AutomaticLayout.Schema :=
+      (.addressable, .integer (.unsigned width))
+    let schema := AutomaticLayout.Schema.record [integer .w8, integer .w32, integer .w1, integer .w8]
+    (AutomaticLayout.plan .natural schema).any fun layout => layout.size == 8 && layout.alignment == 4)
 ]
 
 def run : IO Unit := do
@@ -135,18 +122,6 @@ def run : IO Unit := do
         expect "minimal padding" (decide (candidate % alignment ≠ 0))
       aligned := aligned + 1
   IO.println s!"{aligned} alignment cases checked against every smaller candidate"
-
-  let mut packed := 0
-  for byte in [:256] do
-    for value in List.finRange 16 do
-      let n := value.val
-      let low := setLowNibble byte value
-      let high := setHighNibble byte value
-      expect "packed write trace" (decide (low < 256 ∧ high < 256 ∧
-        lowNibble low = n ∧ highNibble low = highNibble byte ∧
-        highNibble high = n ∧ lowNibble high = lowNibble byte))
-      packed := packed + 1
-  IO.println s!"{packed} packed-byte update cases passed"
 
   let table : ScalarTable := fun i f => i * 100 + f
   let mut slots := 0

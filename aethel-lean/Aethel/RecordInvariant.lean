@@ -74,8 +74,7 @@ private def atom (root : String) : Tokens → Except String (Expr × Tokens)
   | name :: "." :: field :: rest =>
     if name == root then .ok (.field field, rest) else .error s!"unknown record {name}"
   | name :: rest =>
-    let number := (name.dropSuffix "u8").toString.toNat?
-    match number with
+    match name.toNat? with
     | some n => if n < 256 then .ok (.literal n.toUInt8, rest) else .error "byte out of range"
     | none => .ok (.localVar name, rest)
   | [] => .error "expected byte expression"

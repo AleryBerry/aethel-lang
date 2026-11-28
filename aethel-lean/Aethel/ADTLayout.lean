@@ -1,4 +1,3 @@
-import Aethel.StatusCodec
 import Aethel.FunctionSummaries
 import Aethel.IntegerTypes
 import Aethel.LayoutAccess
@@ -13,8 +12,8 @@ structure VariantSpec where
   payloadBits : Nat
   deriving Repr, DecidableEq
 
-/-- Generalized bit-packed tagged sum descriptor generalizing `StatusCodec` to
-arbitrary finite non-recursive ADTs with minimal discriminant tags. -/
+/-- Generalized bit-packed tagged sum descriptor for arbitrary finite non-recursive
+ADTs with minimal discriminant tags. -/
 structure CompactADT where
   tagBits : Nat
   maxPayloadBits : Nat

@@ -1,5 +1,5 @@
 import Aethel.BoundedSearch
-import Aethel.StatusCodec
+import Aethel.Functions
 import Aethel.ADTLayout
 
 namespace Aethel.LawFalsifier

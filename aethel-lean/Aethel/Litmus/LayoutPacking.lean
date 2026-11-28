@@ -14,7 +14,7 @@ def fixtures : List Fixture := [
    "Declaration order preferred when layout sizes are tied"⟩,
 
   ⟨"layout_pack_consecutive_u1_pos_003", .layoutPacking, true, .accept,
-   packNibbles ⟨1, by decide⟩ ⟨2, by decide⟩ == 33,
+   BitVec.append (2#4) (1#4) == 33,
    "Packing consecutive sub-byte fields into single byte image"⟩,
 
   ⟨"layout_addressable_u1_byte_extent_pos_004", .layoutPacking, true, .accept,
@@ -34,15 +34,15 @@ def fixtures : List Fixture := [
    "Low byte precedes high byte in little-endian order"⟩,
 
   ⟨"layout_nibble_pack_fits_pos_008", .layoutPacking, true, .accept,
-   packNibbles ⟨15, by decide⟩ ⟨15, by decide⟩ == 255,
+   BitVec.append (15#4) (15#4) == 255,
    "Packed nibbles fit into single UInt8 byte"⟩,
 
   ⟨"layout_set_low_nibble_preserves_high_pos_009", .layoutPacking, true, .accept,
-   setLowNibble 255 ⟨0, by decide⟩ == 240,
+   (AutomaticLayout.Image.writeBytes (size := 1) (fun _ => 255#8) 0 (0#4)) 0 == 240,
    "Masked setter updates low nibble and preserves high nibble"⟩,
 
   ⟨"layout_set_high_nibble_preserves_low_pos_010", .layoutPacking, true, .accept,
-   setHighNibble 255 ⟨0, by decide⟩ == 15,
+   (AutomaticLayout.Image.writeBytes (size := 1) (fun _ => 255#8) 4 (0#4)) 0 == 15,
    "Masked setter updates high nibble and preserves low nibble"⟩,
 
   ⟨"layout_cross_byte_unaligned_neg_011", .layoutPacking, false, .rejectLayoutMismatch,
@@ -102,7 +102,7 @@ def fixtures : List Fixture := [
    "AoS and SoA layout models agree on injective slot observations"⟩,
 
   ⟨"layout_subbyte_packing_limits_pos_025", .layoutPacking, true, .accept,
-   packNibbles ⟨0, by decide⟩ ⟨0, by decide⟩ == 0,
+   BitVec.append (0#4) (0#4) == 0,
    "Nibble values zero when packing sub-byte fields"⟩
 ]
 

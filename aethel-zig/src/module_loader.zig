@@ -237,6 +237,31 @@ const Loader = struct {
         const cur_dir = std.fs.path.dirname(norm_path) orelse "";
 
         for (tree.module.decls) |decl| {
+            if (decl.kind == .use_law_decl) {
+                const ul = decl.kind.use_law_decl;
+                if (ul.path.len == 0) continue;
+                const lens = [_]usize{ ul.path.len, if (ul.path.len > 1) ul.path.len - 1 else 0 };
+                for (lens) |plen| {
+                    if (plen == 0) continue;
+                    var key_buf: std.ArrayList(u8) = .empty;
+                    for (ul.path[0..plen], 0..) |seg, i| {
+                        if (i > 0) try key_buf.append(self.alloc, '/');
+                        try key_buf.appendSlice(self.alloc, seg.slice(src));
+                    }
+                    const law_key = try key_buf.toOwnedSlice(self.alloc);
+                    const rel_law = try std.fmt.allocPrint(self.alloc, "{s}.aethel", .{law_key});
+                    const cand_local = try joinDirAndRel(self.alloc, cur_dir, rel_law);
+                    const cand_entry = try joinDirAndRel(self.alloc, self.entry_dir, rel_law);
+                    if (self.readSource(cand_local) != null or self.findLoadedByPath(cand_local) != null) {
+                        if (!self.isVisiting(cand_local)) _ = try self.loadFile(cand_local, try self.deriveModuleKey(cand_local, null));
+                        break;
+                    } else if (self.readSource(cand_entry) != null or self.findLoadedByPath(cand_entry) != null) {
+                        if (!self.isVisiting(cand_entry)) _ = try self.loadFile(cand_entry, law_key);
+                        break;
+                    }
+                }
+                continue;
+            }
             if (decl.kind != .import_decl) continue;
             const imp = decl.kind.import_decl;
             if (imp.path.len == 0) continue;

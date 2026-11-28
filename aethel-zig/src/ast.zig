@@ -650,6 +650,7 @@ pub const Decl = struct {
             type_params: []const Span,
             constraints: []const TraitConstraint = &.{},
             body: TypeBody,
+            laws: []const TraitLaw = &.{},
         },
         fn_decl: struct {
             name: Span,
@@ -687,6 +688,12 @@ pub const Decl = struct {
         extern_decl: struct {
             abi: Span,
             fns: []const ExternFn,
+        },
+        namespace_decl: struct {
+            path: []const Span,
+        },
+        use_law_decl: struct {
+            path: []const Span,
         },
     };
 };
@@ -937,6 +944,16 @@ fn formatDecl(source: []const u8, decl: *const Decl, depth: usize, writer: *Io.W
             }
             try writer.writeByte(' ');
             try formatExpr(source, c.value, depth + 1, writer);
+            try writer.writeByte(')');
+        },
+        .namespace_decl => |ns| {
+            try writer.writeAll("(namespace ");
+            try formatPath(source, ns.path, ".", writer);
+            try writer.writeByte(')');
+        },
+        .use_law_decl => |ul| {
+            try writer.writeAll("(use-law ");
+            try formatPath(source, ul.path, ".", writer);
             try writer.writeByte(')');
         },
         .law_decl => |l| {

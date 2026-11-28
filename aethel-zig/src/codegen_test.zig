@@ -450,3 +450,31 @@ test "exclusive view dereference store, tuple widening, and branch closure codeg
     try std.testing.expect(std.mem.indexOf(u8, zig_src, ".@\"1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "@as(u8, 37)") != null);
 }
+
+test "Phase 5: try_map_in_place rollback and inline record invariant" {
+    const zig_src = try compileToZig(
+        \\type Character {
+        \\  x: u8,
+        \\  y: u8,
+        \\  law x_and_y_same(c: Character) { always c.x == c.y }
+        \\}
+        \\fn main() -> u8 {
+        \\  let mut team = [Character { x: 2, y: 2 }, Character { x: 4, y: 4 }];
+        \\  let r = team |> try_map_in_place(fn(c) {
+        \\    if c.x > 3 {
+        \\      Err(1 as u8): Result((), u8)
+        \\    } else {
+        \\      c = Character { x: 0, y: 0 };
+        \\      Ok(()): Result((), u8)
+        \\    }
+        \\  });
+        \\  case r {
+        \\    Ok(_) => team[0].x,
+        \\    Err(e) => team[0].x +| e,
+        \\  }
+        \\}
+    );
+    defer std.testing.allocator.free(zig_src);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "__tmap_bak_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, ".Err => |__tmap_e_") != null);
+}

@@ -421,6 +421,7 @@ pub fn parsePrimitiveType(lexeme: []const u8) ?PrimitiveType {
 pub const Lexer = struct {
     source: [:0]const u8,
     index: usize,
+    prev_was_dot: bool = false,
 
     pub fn init(source: [:0]const u8) Lexer {
         const start_idx: usize = if (source.len >= 3 and std.mem.eql(u8, source[0..3], "\xEF\xBB\xBF")) 3 else 0;
@@ -448,6 +449,12 @@ pub const Lexer = struct {
     }
 
     pub fn next(self: *Lexer) Token {
+        const tok = self.nextRaw();
+        self.prev_was_dot = (tok.tag == .dot);
+        return tok;
+    }
+
+    fn nextRaw(self: *Lexer) Token {
         while (true) {
             self.skipWhitespace();
             if (self.index >= self.source.len) {
@@ -727,8 +734,8 @@ pub const Lexer = struct {
         }
 
         // Fractional part ONLY when '.' is immediately followed by an ASCII digit
-        // so `0..10` and `10.to_u8` remain clean tokens.
-        if (i + 1 < len and self.source[i] == '.' and std.ascii.isDigit(self.source[i + 1])) {
+        // and not immediately preceded by a '.' token (e.g. `settings.1.0`, `0..10`, `10.to_u8`).
+        if (!self.prev_was_dot and i + 1 < len and self.source[i] == '.' and std.ascii.isDigit(self.source[i + 1])) {
             if (prev_underscore) invalid = true;
             is_float = true;
             i += 1;

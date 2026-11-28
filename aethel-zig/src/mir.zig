@@ -118,7 +118,7 @@ pub fn emitMir(checked: *const sema.CheckedModule, writer: *Io.Writer) Io.Writer
                 }
                 try writer.print("  alias {d} 0 {d} exclusive\n", .{ step_id, off });
                 try writer.print("  reserve {d} {d} exclusive\n", .{ step_id, step_id });
-                try writer.print("  write_view {d} 1\n", .{step_id});
+                try writer.print("  write_view {d} {d}\n", .{ step_id, w.write_val });
                 try writer.print("  release {d}\n", .{step_id});
                 try writer.print("  forget {d}\n", .{step_id});
                 step_id += 1;

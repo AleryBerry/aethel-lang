@@ -1728,21 +1728,39 @@ pub fn byteFieldCountdown(
     measure: *const ast.Expr,
     body: ast.Block,
 ) ?DecreasesCertEmit {
-    if (condition.* != .binary or condition.binary.op != .gt or
-        body.stmts.len != 1 or body.tail != null or body.stmts[0] != .assign_stmt)
-        return null;
+    if (condition.* != .binary or condition.binary.op != .gt or body.tail != null) return null;
     const guard = condition.binary;
-    if (!sameDirectField(source, measure, guard.left) or guard.right.* != .int_lit or
-        !std.mem.eql(u8, guard.right.int_lit.slice(source), "0"))
+    if (!sameDirectField(source, measure, guard.left)) return null;
+
+    var found_step: ?u64 = null;
+    for (body.stmts) |st| {
+        if (st != .assign_stmt) continue;
+        const update = st.assign_stmt;
+        if (!sameDirectField(source, measure, update.target)) continue;
+        if (update.op == .sub_assign) {
+            if (update.value.* == .int_lit) {
+                const sv = std.fmt.parseInt(u64, update.value.int_lit.slice(source), 10) catch null;
+                if (sv != null and sv.? >= 1) {
+                    found_step = sv.?;
+                    continue;
+                }
+            }
+            return null;
+        }
+        if (update.op == .assign and update.value.* == .binary and update.value.binary.op == .sub_sat) {
+            const rhs = update.value.binary;
+            if (sameDirectField(source, measure, rhs.left) and rhs.right.* == .int_lit) {
+                const sv = std.fmt.parseInt(u64, rhs.right.int_lit.slice(source), 10) catch null;
+                if (sv != null and sv.? >= 1) {
+                    found_step = sv.?;
+                    continue;
+                }
+            }
+        }
         return null;
-    const update = body.stmts[0].assign_stmt;
-    if (update.op != .assign or !sameDirectField(source, measure, update.target) or
-        update.value.* != .binary or update.value.binary.op != .sub_sat)
-        return null;
-    const rhs = update.value.binary;
-    if (!sameDirectField(source, measure, rhs.left) or rhs.right.* != .int_lit or
-        !std.mem.eql(u8, rhs.right.int_lit.slice(source), "1"))
-        return null;
+    }
+    const step = found_step orelse return null;
+    _ = step;
 
     const current = mkLawExpr(alloc, .{ .var_id = 0 });
     const zero = mkLawExpr(alloc, .{ .const_val = 0 });

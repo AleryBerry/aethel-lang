@@ -250,7 +250,7 @@ const Parser = struct {
 
     fn isDeclStart(tag: Token.Tag) bool {
         return switch (tag) {
-            .kw_pub, .kw_import, .kw_type, .kw_opaque, .kw_fn, .kw_const, .kw_law, .kw_extern, .at => true,
+            .kw_pub, .kw_import, .kw_use, .kw_type, .kw_opaque, .kw_fn, .kw_const, .kw_law, .kw_extern, .at => true,
             else => false,
         };
     }
@@ -424,8 +424,38 @@ const Parser = struct {
                         .kind = kind,
                     };
                 }
-                self.reportError(.expected_decl, Span.fromLoc(head.loc), "expected top-level declaration ('import', 'type', 'opaque', 'trait', 'instance', 'fn', 'const', 'law', or 'extern')");
+                if (std.mem.eql(u8, Span.fromLoc(head.loc).slice(self.source), "namespace")) {
+                    _ = self.advance();
+                    const path = try self.parseDottedIdentPath();
+                    _ = self.match(.semicolon);
+                    return ast.Decl{
+                        .span = Span.merge(start_span, self.lastConsumedSpan(head)),
+                        .doc_comments = docs,
+                        .attrs = attrs,
+                        .is_pub = is_pub,
+                        .kind = .{ .namespace_decl = .{ .path = path } },
+                    };
+                }
+                self.reportError(.expected_decl, Span.fromLoc(head.loc), "expected top-level declaration ('import', 'use', 'namespace', 'type', 'opaque', 'trait', 'instance', 'fn', 'const', 'law', or 'extern')");
                 return null;
+            },
+            .kw_use => {
+                _ = self.advance();
+                if (!self.at(.kw_law)) {
+                    const tok = self.peek();
+                    self.reportError(.expected_decl, Span.fromLoc(tok.loc), "expected 'law' after top-level 'use'");
+                    return null;
+                }
+                _ = self.advance();
+                const path = try self.parseDottedIdentPath();
+                _ = self.match(.semicolon);
+                return ast.Decl{
+                    .span = Span.merge(start_span, self.lastConsumedSpan(head)),
+                    .doc_comments = docs,
+                    .attrs = attrs,
+                    .is_pub = is_pub,
+                    .kind = .{ .use_law_decl = .{ .path = path } },
+                };
             },
             .kw_const => {
                 const kind = try self.parseConstDecl();
@@ -512,6 +542,7 @@ const Parser = struct {
         if (self.match(.kw_as) != null) {
             alias = self.parseAnyIdentSpan("expected module alias after 'as'");
         }
+        _ = self.match(.semicolon);
 
         return .{ .import_decl = .{
             .path = try path.toOwnedSlice(self.alloc),
@@ -547,10 +578,13 @@ const Parser = struct {
         }
 
         var body: ast.TypeBody = .empty;
+        var inline_laws: []const ast.TraitLaw = &.{};
         if (self.match(.eq) != null) {
             body = .{ .alias = try self.parseType() };
         } else if (self.match(.l_brace) != null) {
-            body = try self.parseTypeBody();
+            const parsed = try self.parseTypeBodyWithLaws();
+            body = parsed.body;
+            inline_laws = parsed.laws;
         }
 
         return .{ .type_decl = .{
@@ -559,22 +593,39 @@ const Parser = struct {
             .type_params = try type_params.toOwnedSlice(self.alloc),
             .constraints = constraints,
             .body = body,
+            .laws = inline_laws,
         } };
     }
 
-    fn parseTypeBody(self: *Parser) std.mem.Allocator.Error!ast.TypeBody {
+    fn parseTypeBodyWithLaws(self: *Parser) std.mem.Allocator.Error!struct { body: ast.TypeBody, laws: []const ast.TraitLaw } {
         if (self.at(.r_brace)) {
             _ = self.advance();
-            return .{ .record = &.{} };
+            return .{ .body = .{ .record = &.{} }, .laws = &.{} };
         }
 
         const is_record = self.looksLikeRecordBody();
         if (is_record) {
             var fields: std.ArrayList(ast.RecordField) = .empty;
+            var laws: std.ArrayList(ast.TraitLaw) = .empty;
             while (!self.at(.r_brace) and !self.at(.eof)) {
                 const iter_start = self.cursor;
                 const f_docs = try self.collectDocComments();
                 const f_attrs = try self.parseAttributes();
+                if (self.match(.kw_law)) |law_tok| {
+                    const lname = self.parseAnyIdentSpan("expected record law name");
+                    const lparams = try self.parseParamList(true);
+                    const clauses = try self.parseLawClauses();
+                    try laws.append(self.alloc, .{
+                        .span = Span.merge(Span.fromLoc(law_tok.loc), self.lastConsumedSpan(law_tok)),
+                        .name = lname,
+                        .params = lparams,
+                        .clauses = clauses,
+                    });
+                    _ = self.match(.comma);
+                    _ = self.match(.semicolon);
+                    if (self.cursor == iter_start and !self.at(.eof)) _ = self.advance();
+                    continue;
+                }
                 const f_pub = self.match(.kw_pub);
                 const f_mut = self.match(.kw_mut);
                 const name_tok = self.peek();
@@ -602,7 +653,7 @@ const Parser = struct {
                 if (self.cursor == iter_start and !self.at(.eof)) _ = self.advance();
             }
             _ = self.expect(.r_brace, "expected '}' closing record type fields");
-            return .{ .record = try fields.toOwnedSlice(self.alloc) };
+            return .{ .body = .{ .record = try fields.toOwnedSlice(self.alloc) }, .laws = try laws.toOwnedSlice(self.alloc) };
         }
 
         var variants: std.ArrayList(ast.Variant) = .empty;
@@ -653,7 +704,7 @@ const Parser = struct {
             if (self.cursor == iter_start and !self.at(.eof)) _ = self.advance();
         }
         _ = self.expect(.r_brace, "expected '}' closing ADT variants");
-        return .{ .variants = try variants.toOwnedSlice(self.alloc) };
+        return .{ .body = .{ .variants = try variants.toOwnedSlice(self.alloc) }, .laws = &.{} };
     }
 
     fn looksLikeRecordBody(self: *const Parser) bool {
@@ -1889,8 +1940,8 @@ const Parser = struct {
 
         while (true) {
             const cur = self.peek();
-            // Cast operator (`expr as Type`) and instance selector (`expr using inst`) sit at precedence 12.
-            if (cur.tag == .kw_as and 12 >= min_prec) {
+            // Cast / type ascription operator (`expr as Type` or `expr: Type`) and instance selector (`expr using inst`) sit at precedence 12.
+            if ((cur.tag == .kw_as or cur.tag == .colon) and 12 >= min_prec) {
                 _ = self.advance();
                 const ty = try self.parseType();
                 lhs = try self.allocExpr(.{ .cast = .{
@@ -1898,6 +1949,7 @@ const Parser = struct {
                     .expr = lhs,
                     .ty = ty,
                 } });
+                lhs = try self.parsePostfixRest(lhs, allow_struct_lit);
                 continue;
             }
             if (self.atContextual(.using) and 12 >= min_prec and !self.hasNewlineBetween(lhs.getSpan().end, cur.loc.start)) {
@@ -1988,7 +2040,12 @@ const Parser = struct {
     }
 
     fn parsePostfixExpr(self: *Parser, allow_struct_lit: bool) std.mem.Allocator.Error!*const ast.Expr {
-        var expr = try self.parsePrimaryExpr(allow_struct_lit);
+        const expr = try self.parsePrimaryExpr(allow_struct_lit);
+        return try self.parsePostfixRest(expr, allow_struct_lit);
+    }
+
+    fn parsePostfixRest(self: *Parser, initial_expr: *const ast.Expr, allow_struct_lit: bool) std.mem.Allocator.Error!*const ast.Expr {
+        var expr = initial_expr;
 
         while (true) {
             const cur = self.peek();

@@ -24,6 +24,7 @@ pub fn emitZig(
 
 const ScopeVar = struct {
     name: []const u8,
+    zig_name: ?[]const u8 = null,
     ty: ?*const sema.Ty,
     is_mut: bool,
     is_owned_dyn: bool = false,
@@ -51,13 +52,28 @@ const Emitter = struct {
     }
 
     fn bindScopeVar(self: *Emitter, name: []const u8, ty: ?*const sema.Ty, is_mut: bool) void {
+        const zname: ?[]const u8 = if (self.lookupScopeVar(name) != null)
+            std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ name, self.nextLabel() }) catch null
+        else
+            null;
         self.scope_vars.append(self.alloc, .{
             .name = name,
+            .zig_name = zname,
             .ty = ty,
             .is_mut = is_mut,
             .is_owned_dyn = false,
             .has_moved_flag = false,
         }) catch {};
+    }
+
+    fn emitBoundIdent(self: *Emitter, name: []const u8) Io.Writer.Error!void {
+        if (self.lookupScopeVar(name)) |sv| {
+            if (sv.zig_name) |zn| {
+                try self.emitIdent(zn);
+                return;
+            }
+        }
+        try self.emitIdent(name);
     }
 
     fn bindOwnedScopeVar(self: *Emitter, name: []const u8, ty: ?*const sema.Ty, is_mut: bool, has_moved_flag: bool) void {
@@ -129,6 +145,22 @@ const Emitter = struct {
                     try self.w.writeAll("// import ");
                     for (imp.path, 0..) |seg, i| {
                         if (i > 0) try self.w.writeByte('/');
+                        try self.w.writeAll(self.sourceOf(seg));
+                    }
+                    try self.w.writeByte('\n');
+                },
+                .namespace_decl => |ns| {
+                    try self.w.writeAll("// namespace ");
+                    for (ns.path, 0..) |seg, i| {
+                        if (i > 0) try self.w.writeByte('.');
+                        try self.w.writeAll(self.sourceOf(seg));
+                    }
+                    try self.w.writeByte('\n');
+                },
+                .use_law_decl => |ul| {
+                    try self.w.writeAll("// use law ");
+                    for (ul.path, 0..) |seg, i| {
+                        if (i > 0) try self.w.writeByte('.');
                         try self.w.writeAll(self.sourceOf(seg));
                     }
                     try self.w.writeByte('\n');
@@ -356,9 +388,58 @@ const Emitter = struct {
             \\    return union(enum) { Ok: T, Err: E };
             \\}
             \\
+            \\fn AethelClosure(comptime FnPtr: type) type {
+            \\    const fn_info = @typeInfo(@typeInfo(FnPtr).pointer.child).@"fn";
+            \\    const Ret = fn_info.return_type.?;
+            \\    const is_void_arg = (FnPtr == *const fn (void) Ret);
+            \\    const is_empty = is_void_arg or (FnPtr == *const fn () Ret);
+            \\    const Args = if (is_empty) void else std.meta.ArgsTuple(@typeInfo(FnPtr).pointer.child);
+            \\    return struct {
+            \\        ctx: [128]u8 align(16) = std.mem.zeroes([128]u8),
+            \\        call_ptr: *const fn (*const anyopaque, Args) Ret,
+            \\
+            \\        pub fn from(val: anytype) @This() {
+            \\            const V = @TypeOf(val);
+            \\            if (@typeInfo(V) == .@"struct" and @hasDecl(V, "invoke")) return val;
+            \\            var out: @This() = undefined;
+            \\            out.ctx = std.mem.zeroes([128]u8);
+            \\            if (@typeInfo(V) == .@"struct" and @hasDecl(V, "call")) {
+            \\                const sz = @sizeOf(V);
+            \\                if (sz > 0) @memcpy(out.ctx[0..sz], std.mem.asBytes(&val));
+            \\                out.call_ptr = &(struct {
+            \\                    fn thunk(raw: *const anyopaque, args: Args) Ret {
+            \\                        const ptr: *const V = @ptrCast(@alignCast(raw));
+            \\                        if (is_void_arg) return ptr.call({});
+            \\                        if (is_empty) return ptr.call();
+            \\                        return @call(.auto, V.call, .{ptr.*} ++ args);
+            \\                    }
+            \\                }).thunk;
+            \\            } else {
+            \\                @memcpy(out.ctx[0..@sizeOf(V)], std.mem.asBytes(&val));
+            \\                out.call_ptr = &(struct {
+            \\                    fn thunk(raw: *const anyopaque, args: Args) Ret {
+            \\                        const fptr: *const V = @ptrCast(@alignCast(raw));
+            \\                        if (is_void_arg) return fptr.*({});
+            \\                        if (is_empty) return fptr.*();
+            \\                        return @call(.auto, fptr.*, args);
+            \\                    }
+            \\                }).thunk;
+            \\            }
+            \\            return out;
+            \\        }
+            \\
+            \\        pub fn invoke(self: @This(), args: anytype) Ret {
+            \\            if (is_empty) return self.call_ptr(&self.ctx, {});
+            \\            return self.call_ptr(&self.ctx, args);
+            \\        }
+            \\    };
+            \\}
+            \\
             \\fn AethelCallRet(comptime F: type) type {
             \\    const info = @typeInfo(F);
-            \\    if (info == .@"struct" and @hasDecl(F, "call")) {
+            \\    if (info == .@"struct" and @hasDecl(F, "invoke")) {
+            \\        return @typeInfo(@TypeOf(F.invoke)).@"fn".return_type.?;
+            \\    } else if (info == .@"struct" and @hasDecl(F, "call")) {
             \\        return @typeInfo(@TypeOf(F.call)).@"fn".return_type.?;
             \\    } else if (info == .pointer) {
             \\        const cinfo = @typeInfo(info.pointer.child);
@@ -371,7 +452,9 @@ const Emitter = struct {
             \\
             \\fn aethelCall(f: anytype, args: anytype) AethelCallRet(@TypeOf(f)) {
             \\    const F = @TypeOf(f);
-            \\    if (@typeInfo(F) == .@"struct" and @hasDecl(F, "call")) {
+            \\    if (@typeInfo(F) == .@"struct" and @hasDecl(F, "invoke")) {
+            \\        return f.invoke(args);
+            \\    } else if (@typeInfo(F) == .@"struct" and @hasDecl(F, "call")) {
             \\        return @call(.auto, F.call, .{f} ++ args);
             \\    } else {
             \\        return @call(.auto, f, args);
@@ -1821,18 +1904,45 @@ const Emitter = struct {
                             if (!isFieldPacked(&rec, fi)) continue;
                             const fp = rec.record_layout.fields[fi];
                             const rel_bit: usize = (fp.byte_offset - reg.base) * 8 + fp.bit_offset.?;
-                            try self.writeIndent();
-                            try self.w.print("pub inline fn __aethel_get_{s}(self: @This()) ", .{f.name});
-                            try self.emitTy(f.ty);
-                            try self.w.print(" {{ return aethelReadBits(", .{});
-                            try self.emitTy(f.ty);
-                            try self.w.print(", &self.__aethel_pack, {d}); }}\n", .{rel_bit});
-                            try self.writeIndent();
-                            try self.w.print("pub inline fn __aethel_set_{s}(self: *@This(), __v: ", .{f.name});
-                            try self.emitTy(f.ty);
-                            try self.w.print(") void {{ aethelWriteBits(", .{});
-                            try self.emitTy(f.ty);
-                            try self.w.print(", &self.__aethel_pack, {d}, __v); }}\n", .{rel_bit});
+                            const adt_idx_opt: ?usize = switch (f.ty.*) {
+                                .adt => |aidx| aidx,
+                                .applied => |ap| if (ap.kind == .adt) ap.decl_idx else null,
+                                else => null,
+                            };
+                            if (adt_idx_opt) |aidx| {
+                                const adt_def = &self.checked.adts[aidx];
+                                const bits = @max(@as(u16, 1), adt_def.adt_layout.total_bits);
+                                const is_compact = isCompactPackedADT(adt_def);
+                                try self.writeIndent();
+                                try self.w.print("pub inline fn __aethel_get_{s}(self: @This()) ", .{f.name});
+                                try self.emitTy(f.ty);
+                                if (is_compact) {
+                                    try self.w.print(" {{ return @bitCast(@as(u8, aethelReadBits(u{d}, &self.__aethel_pack, {d}))); }}\n", .{ bits, rel_bit });
+                                } else {
+                                    try self.w.print(" {{ return @enumFromInt(aethelReadBits(u{d}, &self.__aethel_pack, {d})); }}\n", .{ bits, rel_bit });
+                                }
+                                try self.writeIndent();
+                                try self.w.print("pub inline fn __aethel_set_{s}(self: *@This(), __v: ", .{f.name});
+                                try self.emitTy(f.ty);
+                                if (is_compact) {
+                                    try self.w.print(") void {{ aethelWriteBits(u{d}, &self.__aethel_pack, {d}, @truncate(@as(u8, @bitCast(__v)))); }}\n", .{ bits, rel_bit });
+                                } else {
+                                    try self.w.print(") void {{ aethelWriteBits(u{d}, &self.__aethel_pack, {d}, @intCast(@intFromEnum(__v))); }}\n", .{ bits, rel_bit });
+                                }
+                            } else {
+                                try self.writeIndent();
+                                try self.w.print("pub inline fn __aethel_get_{s}(self: @This()) ", .{f.name});
+                                try self.emitTy(f.ty);
+                                try self.w.print(" {{ return aethelReadBits(", .{});
+                                try self.emitTy(f.ty);
+                                try self.w.print(", &self.__aethel_pack, {d}); }}\n", .{rel_bit});
+                                try self.writeIndent();
+                                try self.w.print("pub inline fn __aethel_set_{s}(self: *@This(), __v: ", .{f.name});
+                                try self.emitTy(f.ty);
+                                try self.w.print(") void {{ aethelWriteBits(", .{});
+                                try self.emitTy(f.ty);
+                                try self.w.print(", &self.__aethel_pack, {d}, __v); }}\n", .{rel_bit});
+                            }
                         }
                     }
                     self.indent -= 1;
@@ -2508,7 +2618,13 @@ const Emitter = struct {
         }
         try self.w.writeAll(") ");
         if (ret_ty) |rt| {
-            try self.emitTy(rt);
+            if (rt.* == .fn_ty) {
+                try self.w.writeAll("AethelClosure(");
+                try self.emitTy(rt);
+                try self.w.writeByte(')');
+            } else {
+                try self.emitTy(rt);
+            }
         } else if (fd.ret) |rt| {
             try self.emitAstType(rt);
         } else {
@@ -2914,10 +3030,15 @@ const Emitter = struct {
                         const eff_ty = lty orelse self.checked.exprType(ls.value);
                         const is_owned = isOwnedDynamicTy(eff_ty);
                         const has_mv = is_owned and self.stmtsMayMoveIdent(rest_stmts, rest_tail, vname);
-                        const emit_var = is_mut or has_mv;
+                        const emit_var = (is_mut and (is_owned or self.stmtsMutateOrBorrowIdent(rest_stmts, rest_tail, vname))) or has_mv;
+                        const prev_sv = self.lookupScopeVar(vname);
+                        const shadowed_zname: ?[]const u8 = if (prev_sv != null)
+                            std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ vname, self.nextLabel() }) catch null
+                        else
+                            null;
                         try self.writeIndent();
                         try self.w.writeAll(if (emit_var) "var " else "const ");
-                        try self.emitIdent(vname);
+                        try self.emitIdent(shadowed_zname orelse vname);
                         if (eff_ty) |ty| {
                             if (ty.* != .err and ty.* != .fn_ty) {
                                 try self.w.writeAll(": ");
@@ -2935,30 +3056,32 @@ const Emitter = struct {
                             self.bindOwnedScopeVar(vname, eff_ty, emit_var, has_mv);
                             try self.writeIndent();
                             try self.w.writeAll("defer ");
-                            try self.emitIdent(vname);
+                            try self.emitBoundIdent(vname);
                             try self.w.writeAll(".deinit();\n");
                             if (emit_var and !has_mv and !self.stmtsMutateOrBorrowIdent(rest_stmts, rest_tail, vname)) {
                                 try self.writeIndent();
                                 try self.w.writeAll("_ = &");
-                                try self.emitIdent(vname);
+                                try self.emitBoundIdent(vname);
                                 try self.w.writeAll(";\n");
                             }
-                        } else {
-                            self.bindScopeVar(vname, eff_ty, is_mut);
-                            if (is_mut) {
-                                if (!self.stmtsMutateOrBorrowIdent(rest_stmts, rest_tail, vname)) {
-                                    try self.writeIndent();
-                                    try self.w.writeAll("_ = &");
-                                    try self.emitIdent(vname);
-                                    try self.w.writeAll(";\n");
-                                }
-                            } else if (!self.stmtsMentionIdent(rest_stmts, rest_tail, vname)) {
-                                try self.writeIndent();
-                                try self.w.writeAll("_ = ");
-                                try self.emitIdent(vname);
-                                try self.w.writeAll(";\n");
-                            }
+                            return;
                         }
+                        self.scope_vars.append(self.alloc, .{
+                            .name = vname,
+                            .zig_name = shadowed_zname,
+                            .ty = eff_ty,
+                            .is_mut = emit_var,
+                            .is_owned_dyn = false,
+                            .has_moved_flag = false,
+                        }) catch {};
+                        if (!self.stmtsMentionIdent(rest_stmts, rest_tail, vname)) {
+                            try self.writeIndent();
+                            try self.w.writeAll("_ = ");
+                            if (emit_var) try self.w.writeByte('&');
+                            try self.emitBoundIdent(vname);
+                            try self.w.writeAll(";\n");
+                        }
+                        return;
                     },
                     .wildcard => {
                         try self.writeIndent();
@@ -2971,9 +3094,10 @@ const Emitter = struct {
                             try self.emitExpr(ls.value);
                             try self.w.writeAll(";\n");
                         } else {
-                            try self.w.writeAll("_ = ");
+                            const dlbl = self.nextLabel();
+                            try self.w.print("{{ const __discard_{d} = ", .{dlbl});
                             try self.emitExpr(ls.value);
-                            try self.w.writeAll(";\n");
+                            try self.w.print("; _ = __discard_{d}; }}\n", .{dlbl});
                         }
                     },
                     .tuple => |tp| {
@@ -3054,10 +3178,22 @@ const Emitter = struct {
                                 try self.writeIndent();
                                 if (is_vec_tgt) {
                                     try self.w.writeByte('(');
-                                    try self.emitExpr(ix.target);
+                                    if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                                     try self.w.writeAll(").mutView().");
                                 } else {
-                                    try self.emitExpr(ix.target);
+                                    if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                                     try self.w.writeByte('.');
                                 }
                                 try self.emitIdent(fname);
@@ -3073,11 +3209,23 @@ const Emitter = struct {
                                 try self.writeIndent();
                                 if (is_vec_tgt) {
                                     try self.w.print("{{ const __ac_{d} = (", .{albl});
-                                    try self.emitExpr(ix.target);
+                                    if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                                     try self.w.print(").mutView(); const __aa_{d} = __ac_{d}.base_elem + ", .{ albl, albl });
                                 } else {
                                     try self.w.print("{{ const __ac_{d} = &", .{albl});
-                                    try self.emitExpr(ix.target);
+                                    if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                                     try self.w.print("; const __aa_{d} = __ac_{d}.base_elem + ", .{ albl, albl });
                                 }
                                 try self.emitSliceIndexExpr(ix.idx);
@@ -3113,7 +3261,13 @@ const Emitter = struct {
                         if (!is_packed_vec_fld) {
                             try self.writeIndent();
                             try self.w.writeByte('(');
-                            try self.emitExpr(ix.target);
+                            if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                             try self.w.writeAll(").mutSlice()[");
                             try self.emitSliceIndexExpr(ix.idx);
                             try self.w.writeAll("].");
@@ -3187,7 +3341,13 @@ const Emitter = struct {
                     if (has_bk and asg.op == .assign) {
                         try self.writeIndent();
                         if (is_vec_tgt) try self.w.writeAll("_ = ");
-                        try self.emitExpr(ix.target);
+                        if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                         try self.w.writeAll(if (is_vec_tgt) ".setChecked(@intCast(" else ".set(");
                         try self.emitSliceIndexExpr(ix.idx);
                         try self.w.writeAll(if (is_vec_tgt) "), " else ", ");
@@ -3197,7 +3357,13 @@ const Emitter = struct {
                     } else if (!has_bk and is_vec_tgt) {
                         try self.writeIndent();
                         try self.w.writeByte('(');
-                        try self.emitExpr(ix.target);
+                        if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                         try self.w.writeAll(").mutSlice()[");
                         try self.emitSliceIndexExpr(ix.idx);
                         try self.w.print("] {s} ", .{asg.op.symbol()});
@@ -3698,6 +3864,14 @@ const Emitter = struct {
             }
             return;
         }
+        if (target.* == .fn_ty and self.current_fn_ret != null and self.current_fn_ret.?.* == .fn_ty) {
+            try self.w.writeAll("AethelClosure(");
+            try self.emitTy(target);
+            try self.w.writeAll(").from(");
+            try self.emitExpr(expr);
+            try self.w.writeByte(')');
+            return;
+        }
         if (self.checked.numeral_trait_resolutions.get(expr)) |w| {
             if (self.isUnsizedIntLit(expr)) |lit| {
                 try self.emitWitnessExpr(w);
@@ -3870,6 +4044,12 @@ const Emitter = struct {
             .bool_lit => |bl| try self.w.writeAll(if (bl.value) "true" else "false"),
             .ident => |sp| {
                 const name = self.sourceOf(sp);
+                if (self.lookupScopeVar(name)) |sv| {
+                    if (sv.zig_name) |zn| {
+                        try self.emitIdent(zn);
+                        return;
+                    }
+                }
                 if (self.isDerefIdent(name)) {
                     try self.w.writeAll("(__ctx.");
                     try self.emitIdent(name);
@@ -3987,6 +4167,27 @@ const Emitter = struct {
             .cast => |c| {
                 const target_ty = self.checked.exprType(expr);
                 const inner_ty = self.checked.exprType(c.expr);
+                if (c.ty.* == .named and c.ty.named.path.len == 1 and c.ty.named.args.len == 0 and inner_ty != null) {
+                    const vname = self.sourceOf(c.ty.named.path[0]);
+                    const adt_idx_opt: ?usize = switch (inner_ty.?.*) {
+                        .adt => |ai| ai,
+                        .applied => |ap| if (ap.kind == .adt) ap.decl_idx else null,
+                        else => null,
+                    };
+                    if (adt_idx_opt) |ai| {
+                        for (self.checked.adts[ai].variants) |v| {
+                            if (std.mem.eql(u8, v.name, vname)) {
+                                if (v.field_types.len == 1) try self.w.writeAll("(.{ ");
+                                try self.w.writeByte('(');
+                                try self.emitExpr(c.expr);
+                                try self.w.writeAll(").");
+                                try self.emitIdent(vname);
+                                if (v.field_types.len == 1) try self.w.writeAll(" })");
+                                return;
+                            }
+                        }
+                    }
+                }
                 if (target_ty) |tt| {
                     if (tt.isInteger() != null and (inner_ty == null or inner_ty.?.isInteger() != null)) {
                         try self.emitCoercedExpr(c.expr, tt);
@@ -4161,7 +4362,13 @@ const Emitter = struct {
             .index => |ix| {
                 const ix_tty = self.checked.exprType(ix.target);
                 if (self.tyBackingKind(ix_tty) != null) {
+                    if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
                     try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                     if (ix.idx.* == .binary and (ix.idx.binary.op == .range or ix.idx.binary.op == .range_eq)) {
                         try self.w.writeAll(".slice(");
                         try self.emitSliceIndexExpr(ix.idx.binary.left);
@@ -4179,7 +4386,13 @@ const Emitter = struct {
                 if (self.isVecTyOrViewToVec(ix_tty)) {
                     if (ix.idx.* == .binary and (ix.idx.binary.op == .range or ix.idx.binary.op == .range_eq)) {
                         try self.w.writeByte('(');
-                        try self.emitExpr(ix.target);
+                        if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                         try self.w.writeAll(").slice(");
                         try self.emitSliceIndexExpr(ix.idx.binary.left);
                         try self.w.writeAll(", ");
@@ -4188,11 +4401,23 @@ const Emitter = struct {
                         try self.w.writeByte(')');
                     } else {
                         try self.w.writeByte('(');
-                        try self.emitExpr(ix.target);
+                        if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
+                    return;
+                }
+                try self.emitExpr(ix.target);
                         try self.w.writeAll(").asSlice()[");
                         try self.emitSliceIndexExpr(ix.idx);
                         try self.w.writeByte(']');
                     }
+                    return;
+                }
+                if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
+                    try self.w.writeByte('(');
+                    try self.emitExpr(ix.target);
+                    try self.w.print(").@\"{s}\"", .{self.sourceOf(ix.idx.int_lit)});
                     return;
                 }
                 try self.emitExpr(ix.target);
@@ -4342,17 +4567,36 @@ const Emitter = struct {
                     try self.emitVecListLiteral(ls.elems, list_ty.?);
                     return;
                 }
+                if (list_ty != null and list_ty.?.* == .collection) {
+                    const cet = list_ty.?.collection.elem_ty;
+                    try self.w.writeAll("(std.heap.page_allocator.dupe(");
+                    try self.emitTy(cet);
+                    try self.w.writeAll(", &[_]");
+                    try self.emitTy(cet);
+                    try self.w.writeAll("{ ");
+                    for (ls.elems, 0..) |el, i| {
+                        if (i > 0) try self.w.writeAll(", ");
+                        try self.emitCoercedExpr(el, cet);
+                    }
+                    try self.w.writeAll(" }) catch unreachable)");
+                    return;
+                }
+                const elem_ty_opt: ?*const sema.Ty = if (list_ty) |lt| switch (lt.*) {
+                    .slice => |s| s.elem,
+                    .collection => |c| c.elem_ty,
+                    else => null,
+                } else null;
                 try self.w.writeAll("&[_]");
-                if (list_ty != null and list_ty.?.* == .slice) {
-                    try self.emitTy(list_ty.?.slice.elem);
+                if (elem_ty_opt) |et| {
+                    try self.emitTy(et);
                 } else {
                     try self.w.writeAll("u64");
                 }
                 try self.w.writeAll("{ ");
                 for (ls.elems, 0..) |el, i| {
                     if (i > 0) try self.w.writeAll(", ");
-                    if (list_ty != null and list_ty.?.* == .slice) {
-                        try self.emitCoercedExpr(el, list_ty.?.slice.elem);
+                    if (elem_ty_opt) |et| {
+                        try self.emitCoercedExpr(el, et);
                     } else {
                         try self.emitExpr(el);
                     }
@@ -4384,8 +4628,48 @@ const Emitter = struct {
                     try self.w.writeAll("const ");
                     try self.emitIdent(bn);
                     try self.w.writeAll(" = ");
-                    if (!already_ptr and !is_slice_like) try self.w.writeByte('&');
-                    try self.emitExpr(vw.target);
+                    const handled_aosoa_ptr = blk: {
+                        if (!already_ptr and !is_slice_like and vw.target.* == .field and vw.target.field.target.* == .index) {
+                            const ix = vw.target.field.target.index;
+                            const ix_tty = self.checked.exprType(ix.target);
+                            const is_vec_tgt = self.isVecTyOrViewToVec(ix_tty);
+                            if (self.tyBackingKind(ix_tty)) |bk| {
+                                if (bk.kind == .aosoa) {
+                                    const w = bk.kind.aosoa;
+                                    const fname = self.sourceOf(vw.target.field.name);
+                                    const albl = self.nextLabel();
+                                    try self.w.print("blk_{d}: {{ const __ac_{d} = ", .{ albl, albl });
+                                    if (is_vec_tgt) {
+                                        try self.w.writeByte('(');
+                                        try self.emitExpr(ix.target);
+                                        try self.w.writeAll(").asView()");
+                                    } else {
+                                        try self.emitExpr(ix.target);
+                                    }
+                                    try self.w.print("; const __aa_{d} = __ac_{d}.base_elem + ", .{ albl, albl });
+                                    try self.emitSliceIndexExpr(ix.idx);
+                                    try self.w.print("; break :blk_{d} &__ac_{d}.tiles[__aa_{d} / {d}].", .{ albl, albl, albl, w });
+                                    try self.emitIdent(fname);
+                                    try self.w.print("[__aa_{d} % {d}]; }}", .{ albl, w });
+                                    break :blk true;
+                                }
+                            } else if (is_vec_tgt and vw.mode != .shared) {
+                                const fname = self.sourceOf(vw.target.field.name);
+                                try self.w.writeAll("&(");
+                                try self.emitExpr(ix.target);
+                                try self.w.writeAll(").mutSlice()[");
+                                try self.emitSliceIndexExpr(ix.idx);
+                                try self.w.writeAll("].");
+                                try self.emitIdent(fname);
+                                break :blk true;
+                            }
+                        }
+                        break :blk false;
+                    };
+                    if (!handled_aosoa_ptr) {
+                        if (!already_ptr and !is_slice_like) try self.w.writeByte('&');
+                        try self.emitExpr(vw.target);
+                    }
                     try self.w.writeAll(";\n");
                     if (tgt_ty) |tt| {
                         if (already_ptr or is_slice_like) {
@@ -5109,6 +5393,95 @@ const Emitter = struct {
             return;
         }
 
+        // 1b-1b. Explicit `drop(x)` builtin
+        if (callee.* == .ident and std.mem.eql(u8, self.sourceOf(callee.ident), "drop") and piped_recv == null and args.len == 1) {
+            const dlbl = self.nextLabel();
+            try self.w.print("(blk_{d}: {{ const __drop_{d} = ", .{ dlbl, dlbl });
+            try self.emitExpr(args[0].value);
+            try self.w.print("; _ = __drop_{d}; break :blk_{d} {{}}; }})", .{ dlbl, dlbl });
+            return;
+        }
+
+        // 1b-2. Fallible in-place collection pipeline (`fleet |> try_map_in_place(fn(e) { ... })`)
+        if (callee.* == .ident and std.mem.eql(u8, self.sourceOf(callee.ident), "try_map_in_place") and
+            ((piped_recv != null and args.len == 1) or (piped_recv == null and args.len == 2)))
+        {
+            const recv_expr = piped_recv orelse args[0].value;
+            const fn_expr = if (piped_recv != null) args[0].value else args[1].value;
+            const res_ty = if (call_expr) |ce| self.checked.exprType(ce) else null;
+            const lbl = self.nextLabel();
+            try self.w.print("__tmap_{d}: {{\n", .{lbl});
+            self.indent += 1;
+            try self.writeIndent();
+            try self.w.print("const __tmap_bak_{d} = ", .{lbl});
+            try self.emitExpr(recv_expr);
+            try self.w.writeAll(";\n");
+            try self.writeIndent();
+            try self.w.writeAll("for (&");
+            try self.emitExpr(recv_expr);
+            try self.w.print(") |*__tmap_el_{d}| {{\n", .{lbl});
+            self.indent += 1;
+            if (fn_expr.* == .lambda) {
+                const lam = fn_expr.lambda;
+                if (lam.params.len > 0) {
+                    const p0 = self.sourceOf(lam.params[0].name);
+                    try self.writeIndent();
+                    try self.w.writeAll("const ");
+                    try self.emitIdent(p0);
+                    try self.w.print(" = __tmap_el_{d};\n", .{lbl});
+                }
+                try self.writeIndent();
+                try self.w.print("const __tmap_res_{d} = ", .{lbl});
+                try self.emitBlockExpr(&lam.body);
+                try self.w.writeAll(";\n");
+            } else {
+                try self.writeIndent();
+                try self.w.print("const __tmap_res_{d} = (", .{lbl});
+                try self.emitExpr(fn_expr);
+                try self.w.print(")(__tmap_el_{d}.*);\n", .{lbl});
+            }
+            try self.writeIndent();
+            try self.w.print("switch (__tmap_res_{d}) {{\n", .{lbl});
+            self.indent += 1;
+            try self.writeIndent();
+            try self.w.writeAll(".Ok => {},\n");
+            try self.writeIndent();
+            try self.w.print(".Err => |__tmap_e_{d}| {{\n", .{lbl});
+            self.indent += 1;
+            try self.writeIndent();
+            try self.emitExpr(recv_expr);
+            try self.w.print(" = __tmap_bak_{d};\n", .{lbl});
+            try self.writeIndent();
+            if (res_ty) |rt| {
+                try self.w.print("break :__tmap_{d} @as(", .{lbl});
+                try self.emitTy(rt);
+                try self.w.print(", .{{ .Err = __tmap_e_{d} }});\n", .{lbl});
+            } else {
+                try self.w.print("break :__tmap_{d} .{{ .Err = __tmap_e_{d} }};\n", .{ lbl, lbl });
+            }
+            self.indent -= 1;
+            try self.writeIndent();
+            try self.w.writeAll("},\n");
+            self.indent -= 1;
+            try self.writeIndent();
+            try self.w.writeAll("}\n");
+            self.indent -= 1;
+            try self.writeIndent();
+            try self.w.writeAll("}\n");
+            try self.writeIndent();
+            if (res_ty) |rt| {
+                try self.w.print("break :__tmap_{d} @as(", .{lbl});
+                try self.emitTy(rt);
+                try self.w.writeAll(", .{ .Ok = {} });\n");
+            } else {
+                try self.w.print("break :__tmap_{d} .{{ .Ok = {{}} }};\n", .{lbl});
+            }
+            self.indent -= 1;
+            try self.writeIndent();
+            try self.w.writeByte('}');
+            return;
+        }
+
         // 1c. Option/Result categorical combinators (`map`, `and_then`, `unwrap_or`, `ok_or`)
         if (callee.* == .ident) {
             const cname = self.sourceOf(callee.ident);
@@ -5756,16 +6129,77 @@ const Emitter = struct {
         targs_opt: ?[]const *const sema.Ty,
         param_ty: *const sema.Ty,
     ) *const sema.Ty {
-        _ = self;
         const targs = targs_opt orelse return param_ty;
-        if (param_ty.* == .type_var) {
-            for (cf.type_params, 0..) |tp, ti| {
-                if (ti < targs.len and std.mem.eql(u8, tp, param_ty.type_var)) {
-                    return targs[ti];
+        switch (param_ty.*) {
+            .type_var => |tv| {
+                for (cf.type_params, 0..) |tp, ti| {
+                    if (ti < targs.len and std.mem.eql(u8, tp, tv)) {
+                        return targs[ti];
+                    }
                 }
-            }
+                return param_ty;
+            },
+            .tuple => |elems| {
+                const new_elems = self.alloc.alloc(*const sema.Ty, elems.len) catch return param_ty;
+                for (elems, 0..) |e, i| new_elems[i] = self.substCallParamTy(cf, targs_opt, e);
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .tuple = new_elems };
+                return nt;
+            },
+            .view => |v| {
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .view = .{
+                    .mode = v.mode,
+                    .target = self.substCallParamTy(cf, targs_opt, v.target),
+                    .target_record = v.target_record,
+                } };
+                return nt;
+            },
+            .fn_ty => |ft| {
+                const new_ps = self.alloc.alloc(*const sema.Ty, ft.params.len) catch return param_ty;
+                for (ft.params, 0..) |p, i| new_ps[i] = self.substCallParamTy(cf, targs_opt, p);
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .fn_ty = .{
+                    .params = new_ps,
+                    .ret = self.substCallParamTy(cf, targs_opt, ft.ret),
+                    .is_once = ft.is_once,
+                } };
+                return nt;
+            },
+            .slice => |sl| {
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .slice = .{
+                    .mutable = sl.mutable,
+                    .elem = self.substCallParamTy(cf, targs_opt, sl.elem),
+                } };
+                return nt;
+            },
+            .option => |inner| {
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .option = self.substCallParamTy(cf, targs_opt, inner) };
+                return nt;
+            },
+            .result => |res| {
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .result = .{
+                    .ok = self.substCallParamTy(cf, targs_opt, res.ok),
+                    .err = self.substCallParamTy(cf, targs_opt, res.err),
+                } };
+                return nt;
+            },
+            .applied => |ap| {
+                const new_args = self.alloc.alloc(*const sema.Ty, ap.args.len) catch return param_ty;
+                for (ap.args, 0..) |a, i| new_args[i] = self.substCallParamTy(cf, targs_opt, a);
+                const nt = self.alloc.create(sema.Ty) catch return param_ty;
+                nt.* = .{ .applied = .{
+                    .kind = ap.kind,
+                    .decl_idx = ap.decl_idx,
+                    .args = new_args,
+                } };
+                return nt;
+            },
+            else => return param_ty,
         }
-        return param_ty;
     }
 
     fn emitCallArg(self: *Emitter, val: *const ast.Expr, expected: ?*const sema.Ty) Io.Writer.Error!void {
@@ -5949,15 +6383,19 @@ const Emitter = struct {
             const lbl = self.nextLabel();
             try self.w.print("blk_{d}: {{\n", .{lbl});
             self.indent += 1;
-            try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
-            try self.writeIndent();
-            try self.w.print("break :blk_{d} ", .{lbl});
-            if (ie.then_block.tail) |t| {
-                if (res_ty) |rt| try self.emitCoercedExpr(t, rt) else try self.emitExpr(t);
-            } else {
-                try self.w.writeAll("{}");
+            {
+                const tsv = self.pushScopeVars();
+                defer self.popScopeVars(tsv);
+                try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
+                try self.writeIndent();
+                try self.w.print("break :blk_{d} ", .{lbl});
+                if (ie.then_block.tail) |t| {
+                    if (res_ty) |rt| try self.emitCoercedExpr(t, rt) else try self.emitExpr(t);
+                } else {
+                    try self.w.writeAll("{}");
+                }
+                try self.w.writeAll(";\n");
             }
-            try self.w.writeAll(";\n");
             self.indent -= 1;
             try self.writeIndent();
             try self.w.writeAll("} else ");
@@ -5966,15 +6404,19 @@ const Emitter = struct {
                 const el_lbl = self.nextLabel();
                 try self.w.print("blk_{d}: {{\n", .{el_lbl});
                 self.indent += 1;
-                try self.emitStmtsWithRest(eb.block.stmts, eb.block.tail);
-                try self.writeIndent();
-                try self.w.print("break :blk_{d} ", .{el_lbl});
-                if (eb.block.tail) |t| {
-                    if (res_ty) |rt| try self.emitCoercedExpr(t, rt) else try self.emitExpr(t);
-                } else {
-                    try self.w.writeAll("{}");
+                {
+                    const esv = self.pushScopeVars();
+                    defer self.popScopeVars(esv);
+                    try self.emitStmtsWithRest(eb.block.stmts, eb.block.tail);
+                    try self.writeIndent();
+                    try self.w.print("break :blk_{d} ", .{el_lbl});
+                    if (eb.block.tail) |t| {
+                        if (res_ty) |rt| try self.emitCoercedExpr(t, rt) else try self.emitExpr(t);
+                    } else {
+                        try self.w.writeAll("{}");
+                    }
+                    try self.w.writeAll(";\n");
                 }
-                try self.w.writeAll(";\n");
                 self.indent -= 1;
                 try self.writeIndent();
                 try self.w.writeByte('}');
@@ -5984,8 +6426,12 @@ const Emitter = struct {
         } else {
             try self.w.writeAll("{\n");
             self.indent += 1;
-            try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
-            if (ie.then_block.tail) |t| try self.emitTailStmt(t);
+            {
+                const tsv = self.pushScopeVars();
+                defer self.popScopeVars(tsv);
+                try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
+                if (ie.then_block.tail) |t| try self.emitTailStmt(t);
+            }
             self.indent -= 1;
             try self.writeIndent();
             try self.w.writeByte('}');
@@ -6389,6 +6835,7 @@ const Emitter = struct {
                 try self.writeIndent();
                 const pat0 = arm.alternatives[0][0];
                 var bind_ident: ?[]const u8 = null;
+                var bind_zname: ?[]const u8 = null;
                 var compact_var_ft: ?*const sema.Ty = null;
                 var multi_bindings: []const ast.PatternArg = &.{};
 
@@ -6426,10 +6873,15 @@ const Emitter = struct {
                                 const arg_p = pat0.constructor.args[0].pattern;
                                 if (arg_p.* == .ident) {
                                     const bn = self.sourceOf(arg_p.ident.name);
+                                    const zn: ?[]const u8 = if (self.lookupScopeVar(bn) != null)
+                                        std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ bn, self.nextLabel() }) catch null
+                                    else
+                                        null;
                                     try self.w.writeByte('|');
-                                    try self.emitIdent(bn);
+                                    try self.emitIdent(zn orelse bn);
                                     try self.w.writeAll("| ");
                                     bind_ident = bn;
+                                    bind_zname = zn;
                                 }
                             } else {
                                 var any_bound = false;
@@ -6463,10 +6915,24 @@ const Emitter = struct {
                                 sub_ty.?.result.err
                             else
                                 null;
-                            self.bindScopeVar(bind_ident.?, payload_ty, false);
+                            self.scope_vars.append(self.alloc, .{
+                                .name = bind_ident.?,
+                                .zig_name = bind_zname,
+                                .ty = payload_ty,
+                                .is_mut = false,
+                                .is_owned_dyn = false,
+                                .has_moved_flag = false,
+                            }) catch {};
                         } else if (is_adt_union and pat0.* == .constructor) {
                             // Capture binding already bound in Zig arm.
-                            self.bindScopeVar(bind_ident.?, null, false);
+                            self.scope_vars.append(self.alloc, .{
+                                .name = bind_ident.?,
+                                .zig_name = bind_zname,
+                                .ty = null,
+                                .is_mut = false,
+                                .is_owned_dyn = false,
+                                .has_moved_flag = false,
+                            }) catch {};
                         } else if (sub_ty) |st| {
                             self.bindScopeVar(bind_ident.?, st, false);
                         }
@@ -7704,9 +8170,17 @@ const Emitter = struct {
             try self.w.writeAll("pub fn call(__ctx: @This()");
         }
 
+        const param_znames: []?[]const u8 = self.alloc.alloc(?[]const u8, lam.params.len) catch &.{};
         for (lam.params, 0..) |p, pi| {
+            const pname = self.sourceOf(p.name);
+            if (pi < param_znames.len) {
+                param_znames[pi] = if (self.lookupScopeVar(pname) != null)
+                    std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ pname, self.nextLabel() }) catch null
+                else
+                    null;
+            }
             if (caps.len > 0 or pi > 0) try self.w.writeAll(", ");
-            try self.emitIdent(self.sourceOf(p.name));
+            try self.emitIdent((if (pi < param_znames.len) param_znames[pi] else null) orelse pname);
             try self.w.writeAll(": ");
             if (fn_info != null and pi < fn_info.?.params.len and fn_info.?.params[pi].* != .err) {
                 if (fn_info.?.params[pi].* == .fn_ty) {
@@ -7722,7 +8196,13 @@ const Emitter = struct {
         }
         try self.w.writeAll(") ");
         if (ret_ty != null and ret_ty.?.* != .err) {
-            try self.emitTy(ret_ty.?);
+            if (ret_ty.?.* == .fn_ty) {
+                try self.w.writeAll("AethelClosure(");
+                try self.emitTy(ret_ty.?);
+                try self.w.writeByte(')');
+            } else {
+                try self.emitTy(ret_ty.?);
+            }
         } else if (lam.ret) |rt| {
             try self.emitAstType(rt);
         } else {
@@ -7750,15 +8230,17 @@ const Emitter = struct {
         for (lam.params, 0..) |p, pi| {
             const pty: ?*const sema.Ty = if (fn_info != null and pi < fn_info.?.params.len) fn_info.?.params[pi] else null;
             const pname = self.sourceOf(p.name);
+            const pzn: ?[]const u8 = if (pi < param_znames.len) param_znames[pi] else null;
             w_scopes.append(self.alloc, .{
                 .name = pname,
+                .zig_name = pzn,
                 .ty = pty,
                 .is_mut = p.mutable or (pty != null and isPointerType(pty.?)),
             }) catch {};
             if (!self.blockMentionsIdent(&lam.body, pname)) {
                 try self.writeIndent();
                 try self.w.writeAll("_ = ");
-                try self.emitIdent(pname);
+                try self.emitIdent(pzn orelse pname);
                 try self.w.writeAll(";\n");
             }
         }

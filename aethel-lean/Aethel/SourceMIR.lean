@@ -1351,6 +1351,37 @@ structure OwnerMove where
   toName : String
   deriving Repr, DecidableEq, ToJson, FromJson
 
+structure ScopedHelper where
+  name : String
+  parameter : String
+  invocations : List String
+  returned : Option String
+  deriving Repr, DecidableEq, ToJson, FromJson
+
+private def callbackSequence (actual : Operations) (invocations : List String) : Operations :=
+  invocations.foldr (fun name next => .call name actual next) .done
+
+/-- The declaration controls how often the actual body runs. An empty range
+retains the actual body in the certificate when the callee never invokes it. -/
+def ScopedHelper.expand (helper : ScopedHelper) (actual : Operations) : Operations :=
+  match helper.invocations with
+  | [] => .range (.literal 0) (.literal 0) actual .done
+  | _ :: _ => callbackSequence actual helper.invocations
+
+private theorem callbackSequence_writes {actual : Operations} {offset : Nat} (invocations : List String)
+    (written : offset ∈ (callbackSequence actual invocations).writes) : offset ∈ actual.writes := by
+  induction invocations with
+  | nil => simp [callbackSequence, Operations.writes] at written
+  | cons name tail ih =>
+    simp only [callbackSequence, List.foldr_cons, Operations.writes, List.mem_append] at written
+    exact written.elim id ih
+
+theorem ScopedHelper.expand_writes (helper : ScopedHelper) {actual : Operations} {offset : Nat}
+    (written : offset ∈ (helper.expand actual).writes) : offset ∈ actual.writes := by
+  cases invocations : helper.invocations with
+  | nil => simp [expand, invocations, Operations.writes, ByteOperand.fixedRangeLength] at written
+  | cons name tail => exact callbackSequence_writes (name :: tail) (by simpa [expand, invocations] using written)
+
 /-- The reference MIR includes the initialized record and every helper
 definition as well as the executable entry, including unused helpers. -/
 structure SourceMIR where
@@ -1361,9 +1392,12 @@ structure SourceMIR where
   functions : List FunctionMIR
   body : Operations
   result : Nat
+  scopedHelpers : List ScopedHelper
   deriving Repr, DecidableEq, ToJson, FromJson
 
 def currentSourceMIRVersion : Nat := 15
+
+def currentRecordSourceMIRVersion : Nat := 16
 
 private def recordEntry (bytes : List UInt8) : Program :=
   Core.byteRegionEntry 0 bytes

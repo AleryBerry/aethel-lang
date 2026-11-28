@@ -4,14 +4,10 @@ import Aethel.Paths
 import Aethel.Permissions
 import Aethel.LayoutAlgebra
 import Aethel.IntegerLayout
-import Aethel.FlagRecordLayout
 import Aethel.StructuredRecords
 import Aethel.RecordScopes
-import Aethel.ScalarRange
-import Aethel.BitPacking
 import Aethel.ScalarLayout
 import Aethel.BorrowGraph
-import Aethel.StatusCodec
 import Aethel.ResourceFrame
 import Aethel.Laws
 import Aethel.BoundedSearch
@@ -20,6 +16,7 @@ import Aethel.FunctionSummaries
 import Aethel.Iteration
 import Aethel.CoreAST
 import Aethel.CoreSemantics
+import Aethel.CoreSpecialization
 import Aethel.Representation
 import Aethel.CoreSoundnessFull
 import Aethel.CoreChecking
@@ -27,6 +24,7 @@ import Aethel.CoreReduction
 import Aethel.PermissionLattice
 import Aethel.MultiPathViews
 import Aethel.AffineIndex
+import Aethel.CapturedIndex
 import Aethel.StatefulCore
 import Aethel.CoBorrowPacking
 import Aethel.CacheLayout
@@ -56,9 +54,11 @@ import Aethel.RustBorrowBridge
 import Aethel.RustTraitBridge
 import Aethel.RustComplexABI
 import Aethel.DynamicMemory
+import Aethel.BindingOwnership
 import Aethel.SegmentedAoSoA
 import Aethel.StdContainers
 import Aethel.SourceVerification
+import Aethel.SourceOwnership
 import Aethel.SourceLoops
 import Aethel.SourceLaws
 import Aethel.SourceLayout
@@ -66,3 +66,4 @@ import Aethel.SourcePureLaws
 import Aethel.SourceRustCall
 import Aethel.CargoInterop
 import Aethel.ProcMacroInterop
+import Aethel.SequentialGate

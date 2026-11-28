@@ -82,6 +82,17 @@ private theorem Operations.thenDo_writes (body next : Operations) :
     (body.thenDo next).writes = body.writes ++ next.writes := by
   cases body <;> rfl
 
+/-- Every use of a callback parameter is an invocation within its callee. -/
+def ScopedHelper.LexicallyScoped (helper : ScopedHelper) : Prop :=
+  helper.returned = none ∧ ∀ parameter ∈ helper.invocations, parameter = helper.parameter
+
+private instance (helper : ScopedHelper) : Decidable helper.LexicallyScoped := by
+  unfold ScopedHelper.LexicallyScoped
+  infer_instance
+
+private def Source.scopedCallee (source : Source) (name : String) : Option ScopedHelper :=
+  source.scopedHelpers.find? (fun helper => helper.name == name)
+
 /-- The source body determines each operation, comparison, arm, and call.
 The caller's path contract must cover the callee's complete contract. -/
 inductive Lowers (source : Source) (callees : Callees) (root : String) (paths : List String) :
@@ -136,6 +147,11 @@ inductive Lowers (source : Source) (callees : Callees) (root : String) (paths : 
       Lowers source callees root paths scopes next rest →
       Lowers source callees root paths scopes (.call name argument next)
         (.call name callee.body (callee.discardResult rest))
+  | scopedCall : source.scopedCallee name = some helper →
+      Lowers source callees root paths scopes callback actual →
+      Lowers source callees root paths scopes next rest →
+      Lowers source callees root paths scopes (.scopedCall name callback next)
+        (.call name (helper.expand actual) rest)
   | bindView {inside : Body} : CallAt callees root paths name argument callee → callee.result = .view mode offset →
       binding ≠ root → binding ∉ ViewScopes.names scopes →
       Lowers source callees root paths (⟨binding, mode, offset⟩ :: scopes) (inside.loanWindow binding).before body →
@@ -145,6 +161,20 @@ inductive Lowers (source : Source) (callees : Callees) (root : String) (paths : 
   | fork : TasksAt source root paths tasks resolved →
       Lowers source callees root paths scopes next rest →
       Lowers source callees root paths scopes (.fork tasks next) (.fork resolved rest)
+
+/-- The actual callback is lowered in the caller's live view scope. The
+callee contributes exactly its declared invocations, and the caller's
+continuation receives the same view scope. -/
+theorem Lowers.scoped_call_uses_caller_views {source : Source} {callees : Callees} {root : String}
+    {paths : List String} {scopes : ViewScopes} {name : String} {callback next : Body} {ops : Operations}
+    (linked : Lowers source callees root paths scopes (.scopedCall name callback next) ops) :
+    ∃ helper actual rest, helper ∈ source.scopedHelpers ∧ helper.name = name ∧
+      Lowers source callees root paths scopes callback actual ∧
+      Lowers source callees root paths scopes next rest ∧ ops = .call name (helper.expand actual) rest := by
+  cases linked with
+  | scopedCall found actual rest =>
+    have named := List.find?_some (p := fun helper : ScopedHelper => helper.name == name) found
+    exact ⟨_, _, _, List.mem_of_find?_eq_some found, beq_iff_eq.mp named, actual, rest, rfl⟩
 
 private def fieldNames (source : Source) : List String := source.fields.map Prod.fst
 
@@ -328,6 +358,11 @@ theorem Lowers.unique {source : Source} {callees : Callees} {root : String}
     | call invoked rest =>
       cases callee.unique invoked
       rw [after rest views]
+  | scopedCall found _ _ inside after =>
+    cases second with
+    | scopedCall other invoked rest =>
+      cases Option.some.inj (found.symm.trans other)
+      rw [inside invoked views, after rest views]
   | bindView callee result _ fresh _ _ inner suffix =>
     cases second with
     | bindView invoked returned _ _ body rest =>
@@ -417,7 +452,7 @@ private theorem OwnershipMoves.keeps_fresh {spent : List String} {owner : String
 structure SourceTrace (source : Source) (mir : SourceMIR) : Prop where
   distinctFields : (fieldNames source).Nodup
   nonemptyRecord : source.fields ≠ []
-  version : mir.version = currentSourceMIRVersion
+  version : mir.version = currentRecordSourceMIRVersion
   recordName : mir.record = source.record
   initialBytes : mir.fields = source.fields
   ownership : OwnershipMoves [] source.root source.moves
@@ -425,6 +460,8 @@ structure SourceTrace (source : Source) (mir : SourceMIR) : Prop where
   declarations : Declares source [] source.functions mir.functions
   body : Lowers source (entryCallees mir.functions) source.currentRoot (fieldNames source) [] source.body mir.body
   result : FieldAt source source.currentRoot (fieldNames source) source.result mir.result
+  scopedHelpers : mir.scopedHelpers = source.scopedHelpers
+  scopedDeclarations : ∀ helper ∈ source.scopedHelpers, helper.LexicallyScoped
 
 theorem SourceTrace.current_owner_not_retired {source : Source} {mir : SourceMIR}
     (linked : SourceTrace source mir) : source.currentRoot ∉ mir.moves.map OwnerMove.fromName := by
@@ -435,8 +472,10 @@ theorem SourceTrace.current_owner_not_retired {source : Source} {mir : SourceMIR
 reference MIR independently of the encoder and the resource checker. -/
 theorem SourceTrace.unique {source : Source} {left right : SourceMIR}
     (first : SourceTrace source left) (second : SourceTrace source right) : left = right := by
-  obtain ⟨names, _, leftVersion, leftRecord, leftFields, _, leftMoves, leftFns, leftBody, leftResult⟩ := first
-  obtain ⟨_, _, rightVersion, rightRecord, rightFields, _, rightMoves, rightFns, rightBody, rightResult⟩ := second
+  obtain ⟨names, _, leftVersion, leftRecord, leftFields, _, leftMoves, leftFns, leftBody, leftResult,
+    leftScoped, _⟩ := first
+  obtain ⟨_, _, rightVersion, rightRecord, rightFields, _, rightMoves, rightFns, rightBody, rightResult,
+    rightScoped, _⟩ := second
   have functions := leftFns.unique rightFns names
   rw [← functions] at rightBody
   have body := leftBody.unique rightBody names List.nodup_nil
@@ -579,6 +618,8 @@ theorem Lowers.writesWithin {source : Source} {callees : Callees} {root : String
     · apply ih
       unfold FunctionMIR.discardResult at rest
       split at rest <;> simpa [Operations.writes] using rest
+  | scopedCall _ _ _ inside after =>
+    exact (List.mem_append.mp written).elim (fun invoked => inside (ScopedHelper.expand_writes _ invoked)) after
   | bindView callee _ _ _ _ _ inside after =>
     rcases List.mem_append.mp written with called | remaining
     · exact ((known _ _ callee.found).weaken callee.covered) offset called
@@ -807,6 +848,13 @@ private def lowerBody (source : Source) (callees : Callees) (root : String) (pat
     let callee ← resolveCall callees root paths name argument
     let rest ← lowerBody source callees root paths scopes next
     return ⟨.call name callee.val.body (callee.val.discardResult rest.val), .call callee.property rest.property⟩
+  | .scopedCall name callback next => do
+    match found : source.scopedCallee name with
+    | none => throw (.unknownFunction name)
+    | some helper =>
+      let actual ← lowerBody source callees root paths scopes callback
+      let rest ← lowerBody source callees root paths scopes next
+      return ⟨.call name (helper.expand actual.val) rest.val, .scopedCall found actual.property rest.property⟩
   | .bindView binding name argument inside => do
     let fresh ← freshBinding root scopes binding
     let callee ← resolveCall callees root paths name argument
@@ -846,14 +894,30 @@ private def checkMoves (spent : List String) (owner : String) :
       return ⟨.advance allowed.1 allowed.2.1 allowed.2.2 tail.down⟩
     else throw (.invalidMove move.fromName move.toName)
 
+private def checkScopedHelpers (known : List String) :
+    (helpers : List ScopedHelper) → Except Error (PLift (∀ helper ∈ helpers, helper.LexicallyScoped))
+  | [] => .ok ⟨by simp⟩
+  | helper :: rest => do
+    if helper.name ∈ known then throw (.duplicateFunction helper.name)
+    if helper.returned.isSome then throw .callbackEscape
+    if safe : helper.LexicallyScoped then
+      let tail ← checkScopedHelpers (helper.name :: known) rest
+      return ⟨fun declared member => by
+        rcases List.mem_cons.mp member with rfl | remaining
+        · exact safe
+        · exact tail.down declared remaining⟩
+    else throw (.invalidScopedCallback helper.name)
+
 private def lower (source : Source) : Except Error (Subtype (SourceTrace source)) := do
   if fields : (fieldNames source).Nodup ∧ source.fields ≠ [] then
+    let callbacks ← checkScopedHelpers (source.functions.map Helper.name) source.scopedHelpers
     let moves ← checkMoves [] source.root source.moves
     let functions ← lowerHelpers source [] source.functions
     let body ← lowerBody source (entryCallees functions.val) source.currentRoot (fieldNames source) [] source.body
     let result ← resolveField source source.currentRoot (fieldNames source) source.result
-    return ⟨⟨currentSourceMIRVersion, source.record, source.fields, source.moves, functions.val, body.val, result.val⟩,
-      fields.1, fields.2, rfl, rfl, rfl, moves.down, rfl, functions.property, body.property, result.property⟩
+    return ⟨⟨currentRecordSourceMIRVersion, source.record, source.fields, source.moves, functions.val, body.val,
+      result.val, source.scopedHelpers⟩, fields.1, fields.2, rfl, rfl, rfl, moves.down, rfl, functions.property,
+      body.property, result.property, rfl, callbacks.down⟩
   else throw (.syntax "at least one distinct record field")
 
 structure CheckedRecord where
@@ -882,6 +946,10 @@ def verify (input : String) : Except Error (Verified input) := do
 theorem Verified.executes {input : String} (accepted : Verified input) :
     ∃ steps final, Structured.Executes Env.empty {} accepted.mir.code steps final ∧ final.views = [] :=
   SourceMIR.executes accepted.checked
+
+theorem Verified.scoped_callees_cannot_escape {input : String} (accepted : Verified input)
+    {helper : ScopedHelper} (declared : helper ∈ accepted.mir.scopedHelpers) : helper.LexicallyScoped :=
+  accepted.lowers.scopedDeclarations helper (accepted.lowers.scopedHelpers ▸ declared)
 
 theorem Verified.prefix_safe {input : String} (accepted : Verified input) {first rest : Program}
     {final : State}

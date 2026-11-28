@@ -64,6 +64,23 @@ def OrderFactEnv.Valid (Δ : OrderFactEnv) (ν : Nat → Nat) : Prop :=
   (∀ x y, (x, y) ∈ Δ.ltFacts → ν x < ν y) ∧
   (∀ x y, (x, y) ∈ Δ.leFacts → ν x ≤ ν y)
 
+/-- Join at the same capture context. Only relations true on both incoming paths survive. -/
+def OrderFactEnv.join (left right : OrderFactEnv) : OrderFactEnv :=
+  ⟨left.base.join right.base, left.ltFacts.filter (· ∈ right.ltFacts),
+    left.leFacts.filter (· ∈ right.leFacts)⟩
+
+theorem OrderFactEnv.join_valid_left {left right : OrderFactEnv} {ν : Nat → Nat}
+    (valid : left.Valid ν) : (left.join right).Valid ν :=
+  ⟨FactEnv.join_valid_left valid.1,
+    fun _ _ member => valid.2.1 _ _ (List.mem_filter.mp member).1,
+    fun _ _ member => valid.2.2 _ _ (List.mem_filter.mp member).1⟩
+
+theorem OrderFactEnv.join_valid_right {left right : OrderFactEnv} {ν : Nat → Nat}
+    (valid : right.Valid ν) : (left.join right).Valid ν :=
+  ⟨FactEnv.join_valid_right valid.1,
+    fun _ _ member => valid.2.1 _ _ (of_decide_eq_true (List.mem_filter.mp member).2),
+    fun _ _ member => valid.2.2 _ _ (of_decide_eq_true (List.mem_filter.mp member).2)⟩
+
 def OrderFactEnv.assumeLt (Δ : OrderFactEnv) (x y : Nat) : OrderFactEnv :=
   { Δ with ltFacts := (x, y) :: Δ.ltFacts }
 
@@ -94,7 +111,7 @@ def OrderFactEnv.provesLe (Δ : OrderFactEnv) (a b : IdxExpr) : Bool :=
   | some ⟨none, c1⟩, some ⟨some _, c2⟩ => decide (c1 ≤ c2)
   | some ⟨some x, c1⟩, some ⟨some y, c2⟩ =>
     if x == y then decide (c1 ≤ c2)
-    else decide (c1 ≤ c2 ∧ ((x, y) ∈ Δ.leFacts ∨ (x, y) ∈ Δ.ltFacts))
+    else decide (((x, y) ∈ Δ.leFacts ∧ c1 ≤ c2) ∨ ((x, y) ∈ Δ.ltFacts ∧ c1 ≤ c2 + 1))
   | _, _ => false
 
 theorem OrderFactEnv.provesLe_sound {Δ : OrderFactEnv} {ν : Nat → Nat} {a b : IdxExpr}
@@ -129,9 +146,8 @@ theorem OrderFactEnv.provesLe_sound {Δ : OrderFactEnv} {ν : Nat → Nat} {a b 
               omega
             · have hxyBool : (x == y) = false := beq_false_of_ne hxy
               simp only [hxyBool, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq] at h
-              obtain ⟨hc, hFact⟩ := h
               simp [AffineForm.eval]
-              rcases hFact with hLe | hLt
+              rcases h with ⟨hLe, hc⟩ | ⟨hLt, hc⟩
               · have := hΔ.2.2 x y hLe; omega
               · have := hΔ.2.1 x y hLt; omega
 

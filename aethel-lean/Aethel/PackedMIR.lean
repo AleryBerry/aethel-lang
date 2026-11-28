@@ -474,7 +474,7 @@ theorem RunsTasks.permute {record : PackedRecord abi schema} {scope : Nat} {task
     (compatible.perm reordered (fun h => forkDisjoint_symm h)) represented
   exact ⟨scheduled, final, corresponds, reordered, runs⟩
 
-private theorem RunsTasks.preserves_scope {record : PackedRecord abi schema} {scope : Nat}
+theorem RunsTasks.preserves_scope {record : PackedRecord abi schema} {scope : Nat}
     {state final : Execution record} {tasks : List Task} (ran : RunsTasks scope state tasks final) :
     final.memory.authority = state.memory.authority ∧ final.payloads = state.payloads := by
   induction ran with
@@ -1613,6 +1613,15 @@ theorem Accepted.checkKernelProgram_sound {mir : Module} (accepted : Accepted mi
   obtain ⟨_, extracted, ran⟩ := accepted.kernelProgram_correct
   cases Option.some.inj (same.symm.trans extracted)
   exact ran
+
+theorem Accepted.checkKernelProgram_prefix_safe {mir : Module} (accepted : Accepted mir)
+    {first rest : Core.Program} {middle : Core.State}
+    (checked : accepted.checkKernelProgram (first ++ rest) = true)
+    (reached : Core.Runs {} first middle) :
+    Core.RunsOnStorage middle rest accepted.dropped ∧
+      middle.OwnersValid ∧ middle.ReferencesLive ∧ middle.ViewsCompatible :=
+  Core.RunsOnStorage.continue_prefix (accepted.checkKernelProgram_sound checked) reached Core.State.empty_owners_valid
+    Core.State.empty_references_live Core.State.empty_views_compatible
 
 /-- An admitted execution is implemented by a legal program of byte-kernel
 instructions, from allocation through destruction. The kernel can retain

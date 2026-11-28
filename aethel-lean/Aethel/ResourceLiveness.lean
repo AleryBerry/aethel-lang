@@ -80,18 +80,27 @@ theorem Runs.references_live {s final : State} {program : Program}
   | nil => exact live
   | cons first _ ih => exact ih (first.owners_valid owners) (first.references_live owners live)
 
-theorem Runs.prefix_safe {first rest : Program} {final : State}
-    (traced : Runs {} (first ++ rest) final) :
-    ∃ middle, Runs {} first middle ∧ Runs middle rest final ∧
+/-- A checked segment can begin in the heap left by a preceding segment. -/
+theorem Runs.prefix_safe_from {first rest : Program} {entry final : State}
+    (traced : Runs entry (first ++ rest) final)
+    (owners : entry.OwnersValid) (live : entry.ReferencesLive)
+    (compatible : entry.ViewsCompatible) :
+    ∃ middle, Runs entry first middle ∧ Runs middle rest final ∧
       middle.OwnersValid ∧ middle.ReferencesLive ∧ middle.ViewsCompatible := by
   have executed := run_complete traced
   rw [run_append, Option.bind_eq_some_iff] at executed
   obtain ⟨middle, initial, remaining⟩ := executed
   have initialTrace := run_sound initial
   exact ⟨middle, initialTrace, run_sound remaining,
-    initialTrace.owners_valid State.empty_owners_valid,
-    initialTrace.references_live State.empty_owners_valid State.empty_references_live,
-    initialTrace.views_compatible State.empty_views_compatible⟩
+    initialTrace.owners_valid owners,
+    initialTrace.references_live owners live,
+    initialTrace.views_compatible compatible⟩
+
+theorem Runs.prefix_safe {first rest : Program} {final : State}
+    (traced : Runs {} (first ++ rest) final) :
+    ∃ middle, Runs {} first middle ∧ Runs middle rest final ∧
+      middle.OwnersValid ∧ middle.ReferencesLive ∧ middle.ViewsCompatible :=
+  traced.prefix_safe_from State.empty_owners_valid State.empty_references_live State.empty_views_compatible
 
 theorem verified_prefix_safe {first rest : Program}
     (verified : verifyResources (first ++ rest) = true) :
@@ -149,6 +158,30 @@ theorem RunsOnStorage.append {state middle final : State} {first rest : Program}
   obtain ⟨_, continued, ending⟩ := right
   obtain ⟨reached, suffix, storage⟩ := continued.withOtherObservations same
   exact ⟨reached, begun.append suffix, storage.trans ending⟩
+
+/-- The same prefix theorem applies when composed segments consume their own
+observations. The suffix reaches the specified final storage and authority. -/
+theorem RunsOnStorage.prefix_safe_from {first rest : Program} {entry final : State}
+    (traced : RunsOnStorage entry (first ++ rest) final)
+    (owners : entry.OwnersValid) (live : entry.ReferencesLive)
+    (compatible : entry.ViewsCompatible) :
+    ∃ middle, Runs entry first middle ∧ RunsOnStorage middle rest final ∧
+      middle.OwnersValid ∧ middle.ReferencesLive ∧ middle.ViewsCompatible := by
+  obtain ⟨_, ran, ending⟩ := traced
+  obtain ⟨middle, started, continued, ownership, liveness, permissions⟩ :=
+    ran.prefix_safe_from owners live compatible
+  exact ⟨middle, started, ⟨_, continued, ending⟩, ownership, liveness, permissions⟩
+
+/-- Every reachable cut of a composed trace is safe and can finish. -/
+theorem RunsOnStorage.continue_prefix {first rest : Program} {entry reached final : State}
+    (traced : RunsOnStorage entry (first ++ rest) final) (reachedBy : Runs entry first reached)
+    (owners : entry.OwnersValid) (live : entry.ReferencesLive)
+    (compatible : entry.ViewsCompatible) :
+    RunsOnStorage reached rest final ∧ reached.OwnersValid ∧
+      reached.ReferencesLive ∧ reached.ViewsCompatible := by
+  obtain ⟨middle, ran, safe⟩ := traced.prefix_safe_from owners live compatible
+  have same := Option.some.inj ((run_complete ran).symm.trans (run_complete reachedBy))
+  exact same ▸ safe
 
 theorem RunsOnStorage.safe {final : State} {program : Program} (trace : RunsOnStorage {} program final) :
     final.OwnersValid ∧ final.ReferencesLive ∧ final.ViewsCompatible := by

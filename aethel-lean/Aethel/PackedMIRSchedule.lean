@@ -459,4 +459,71 @@ theorem Accepted.runForkSchedule_covers {mir : Module} (accepted : Accepted mir)
   obtain ⟨heap, _, ran⟩ := complete chosen
   exact ⟨picks, heap, ran⟩
 
+/-- Every instruction boundary retains the fork-entry reservations. The
+remaining instructions can finish from the actual intermediate heap. -/
+def ForkPrefixAuthority (entry joined : Core.State) (schedule : Core.Program) : Prop :=
+  ∀ first rest, schedule = first ++ rest → ∃ middle,
+    Core.Runs entry first middle ∧ middle.resources = entry.resources ∧
+    Core.Runs middle rest joined
+
+private theorem forkPrefixAuthority_of_run {entry joined : Core.State} {schedule : Core.Program}
+    (run : Core.Runs entry schedule joined) (accesses : schedule.all Core.Instruction.isByteAccess = true) :
+    ForkPrefixAuthority entry joined schedule := by
+  intro first rest split
+  subst schedule
+  obtain ⟨middle, ran, completes⟩ := Option.bind_eq_some_iff.mp
+    ((Core.run_append ..).symm.trans (Core.run_complete run))
+  have traced := Core.run_sound ran
+  exact ⟨middle, traced, traced.resources_of_byteAccesses (Bool.and_eq_true_iff.mp
+    ((List.all_append ..).symm.trans accesses)).1, Core.run_sound completes⟩
+
+/-- Dynamic scheduling for a particular executed fork. The decoded footprints,
+sampled reads, and every prefix refer to the same branch programs and entry. -/
+structure ScheduledFork {mir : Module} (accepted : Accepted mir) (operation scope : Nat)
+    (tasks : List Task) (entry joined : Execution accepted.record) (groups : List Core.Program) : Prop where
+  compiled : tasksKernelPrograms scope entry tasks = some groups
+  footprints : ∃ footprints, groups.mapM (TaskFootprint.ofProgram entry.memory.heap.resources) = some footprints ∧
+    footprints.Pairwise ForkDisjoint
+  authority : joined.memory.authority = entry.memory.authority
+  payloads : joined.payloads = entry.payloads
+  interleavings : ∀ {picks schedule}, PickedSchedule groups picks schedule → ∃ heap,
+    accepted.runForkSchedule operation picks = some (schedule, heap) ∧
+    KernelReadsAgree entry.memory.heap groups schedule ∧
+    ForkPrefixAuthority entry.memory.heap heap schedule ∧
+    heap.resources = entry.memory.heap.resources ∧
+    ∀ location, heap.byte location = joined.memory.heap.byte location
+
+theorem Accepted.scheduledFork_at {mir : Module} (accepted : Accepted mir)
+    {start rest : List Op} {scope : Nat} {tasks : List Task}
+    (cut : mir.operations = start ++ .fork scope tasks :: rest) :
+    ∃ entry joined : Execution accepted.record, ∃ groups,
+      Runs { memory := accepted.initial } start entry ∧ Step entry (.fork scope tasks) joined ∧
+      Runs joined rest accepted.final ∧ ScheduledFork accepted start.length scope tasks entry joined groups := by
+  obtain ⟨entry, joined, groups, before, fork, after, compiled, schedules⟩ :=
+    accepted.fork_kernel_interleavings_at cut
+  have atFork : mir.operations.drop start.length = .fork scope tasks :: rest := by simp [cut]
+  obtain ⟨checkedEntry, checkedGroups, ran, generated, complete⟩ := accepted.runForkSchedule_complete atFork
+  have taken : mir.operations.take start.length = start := by simp [cut]
+  rw [taken] at ran
+  have sameEntry := Option.some.inj (ran.execute_complete.symm.trans before.execute_complete)
+  subst checkedEntry
+  have sameGroups := Option.some.inj (generated.symm.trans compiled)
+  subst checkedGroups
+  obtain ⟨decodedGroups, footprints, generated, _, decoded, disjoint⟩ := fork.fork_kernel_footprints
+  have sameGroups := Option.some.inj (generated.symm.trans compiled)
+  subst decodedGroups
+  have parent : joined.memory.authority = entry.memory.authority ∧ joined.payloads = entry.payloads := by
+    cases fork with
+    | fork _ _ ranTasks => exact ranTasks.preserves_scope
+  refine ⟨entry, joined, groups, before, fork, after,
+    ⟨compiled, ⟨footprints, decoded, disjoint⟩, parent.1, parent.2, ?_⟩⟩
+  intro picks schedule order
+  obtain ⟨heap, executed, dynamic⟩ := complete order
+  obtain ⟨reads, referenceHeap, referenceRun, resources, bytes⟩ := schedules schedule order.order
+  have same := Option.some.inj ((Core.run_complete referenceRun).symm.trans (Core.run_complete executed))
+  subst referenceHeap
+  have accesses := List.all_eq_true.mpr fun op member =>
+    access_of_groups decoded (order.order.perm_flatten.mem_iff.mp member)
+  exact ⟨heap, dynamic, reads, forkPrefixAuthority_of_run executed accesses, resources, bytes⟩
+
 end Aethel.PackedMIR

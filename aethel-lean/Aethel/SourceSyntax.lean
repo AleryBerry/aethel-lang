@@ -40,6 +40,7 @@ inductive Body where
   | countdown (counter : FieldPath) (threshold amount : UInt8) (positive : 0 < amount.toNat)
       (afterDecrease next : Body)
   | call (name argument : String) (next : Body)
+  | scopedCall (name : String) (callback next : Body)
   | bindView (binding callee argument : String) (inside : Body)
   | fork (tasks : List SourceTask) (next : Body)
 
@@ -65,6 +66,7 @@ def Body.viewUses : Body → List String
     first.viewUses ++ stop.viewUses ++ body.viewUses ++ next.viewUses
   | .view _ _ target body next => target.viewUses ++ body.viewUses ++ next.viewUses
   | .countdown _ _ _ _ body next => body.viewUses ++ next.viewUses
+  | .scopedCall _ callback next => callback.viewUses ++ next.viewUses
   | .call _ _ next | .bindView _ _ _ next | .fork _ next => next.viewUses
 
 inductive HelperResult where
@@ -87,6 +89,7 @@ structure Source where
   functions : List Helper
   body : Body
   result : FieldPath
+  scopedHelpers : List ScopedHelper
 
 def ownerAfter (owner : String) : List OwnerMove → String
   | [] => owner
@@ -194,6 +197,8 @@ private def Body.tokens : Body → List String
     ["while"] ++ counter.tokens ++ [">", byteToken threshold, "decreases"] ++ counter.countdownPrefix ++
       [byteToken amount, ";"] ++ afterDecrease.tokens ++ ["}", ";"] ++ next.tokens
   | .call name argument next => [name, "(", argument, ")", ";"] ++ next.tokens
+  | .scopedCall name callback next =>
+    [name, "(", "fn", "(", ")", "{"] ++ callback.tokens ++ ["}", ")", ";"] ++ next.tokens
   | .bindView binding callee argument inside =>
     ["let", binding, "=", callee, "(", argument, ")", ";"] ++ inside.tokens
   | .fork tasks next =>
@@ -235,6 +240,7 @@ private def Body.head (body : Body) : Option (Body.Head body) := by
   case' countdown counter threshold amount positive body next =>
     refine some ⟨next, .countdown counter threshold amount positive body, rfl, ?_, ?_, ?_, ?_⟩
   case' call name argument next => refine some ⟨next, .call name argument, rfl, ?_, ?_, ?_, ?_⟩
+  case' scopedCall name callback next => refine some ⟨next, .scopedCall name callback, rfl, ?_, ?_, ?_, ?_⟩
   case' fork tasks next => refine some ⟨next, .fork tasks, rfl, ?_, ?_, ?_, ?_⟩
   all_goals first
     | (intro tail; simp [Body.tokens, Body.viewUses, List.append_assoc]; done)
@@ -309,6 +315,13 @@ private def Helper.tokens (record : String) (helper : Helper) : List String :=
     List.intersperse "," helper.paths ++ ["}", ")"] ++ helper.result.signatureTokens ++ ["{"] ++
     helper.body.tokens ++ helper.result.valueTokens ++ ["}"]
 
+private def scopedCallbackType : List String := ["fn", "(", ")", "->", "(", ")"]
+
+private def ScopedHelper.tokens (helper : ScopedHelper) : List String :=
+  let result := if helper.returned.isSome then "->" :: scopedCallbackType else []
+  ["fn", helper.name, "(", helper.parameter, ":"] ++ scopedCallbackType ++ [")"] ++ result ++ ["{"] ++
+    helper.invocations.flatMap (fun name => [name, "(", ")", ";"]) ++ helper.returned.toList ++ ["}"]
+
 def recordDeclarationTokens (record : String) (fields : List String) : List String :=
   ["type", record, "{"] ++ fields.flatMap (fun name => [name, ":", "u8", ","]) ++ ["}"]
 
@@ -319,6 +332,7 @@ def byteMainPrefix : List String := ["fn", "main", "(", ")", "->", "u8", "{"]
 
 def Source.tokensWithCallTrailer (source : Source) (trailer : List String) : List String :=
   recordDeclarationTokens source.record (source.fields.map Prod.fst) ++
+    source.scopedHelpers.flatMap ScopedHelper.tokens ++
     source.functions.flatMap (Helper.tokens source.record) ++
     byteMainPrefix ++ ["let", "mut", source.root, "="] ++ recordLiteralTokens source.record source.fields ++ [";"] ++
     source.moves.flatMap (fun move => ["let", "mut", move.toName, "=", "move", move.fromName, ";"]) ++
@@ -339,6 +353,8 @@ inductive Error where
   | invalidContract (name : String)
   | invalidArgument (name : String)
   | invalidCallResult (name : String)
+  | invalidScopedCallback (name : String)
+  | callbackEscape
   | invalidDecreases
   | invalidReborrow (parent : String)
   | invalidMove (fromName toName : String)
@@ -512,6 +528,11 @@ private def parseBody : Nat → Tokens → Except Error (Body × Tokens)
       let (tasks, rest) ← parseTasks fuel (← expect ["{"] rest)
       let (next, rest) ← parseBody fuel (← expect ["join", ";"] rest)
       return (.fork tasks next, rest)
+    | name :: "(" :: "fn" :: "(" :: ")" :: "{" :: rest => do
+      let (name, _) ← readName false [name]
+      let (callback, rest) ← parseBody fuel rest
+      let (next, rest) ← parseBody fuel (← expect ["}", ")", ";"] rest)
+      return (.scopedCall name callback next, rest)
     | name :: "(" :: argument :: ")" :: ";" :: rest => do
       let (name, _) ← readName false [name]
       let (argument, _) ← readName false [argument]
@@ -547,6 +568,30 @@ private def parsePaths : Nat → Tokens → Except Error (List String × Tokens)
       return (field :: fields, rest)
     | "}" :: rest => return ([field], rest)
     | _ => throw (.syntax ", or }")
+
+private def parseScopedInvocations : Nat → Tokens → Except Error (List String × Tokens)
+  | fuel + 1, name :: "(" :: ")" :: ";" :: rest => do
+    let (name, _) ← readName false [name]
+    let (tail, rest) ← parseScopedInvocations fuel rest
+    return (name :: tail, rest)
+  | _, rest => .ok ([], rest)
+
+private def parseScopedHelpers (bound : Nat) : Nat → Tokens → Except Error (List ScopedHelper × Tokens)
+  | fuel + 1, "fn" :: name :: "(" :: parameter :: ":" :: "fn" :: rest => do
+    let (name, _) ← readName false [name]
+    let (parameter, _) ← readName false [parameter]
+    let rest ← expect (scopedCallbackType.drop 1 ++ [")"]) rest
+    let (returnsCallback, rest) ← match rest with
+      | "->" :: tail => pure (true, ← expect scopedCallbackType tail)
+      | _ => pure (false, rest)
+    let (invocations, rest) ← parseScopedInvocations bound (← expect ["{"] rest)
+    let (returned, rest) ← if returnsCallback then do
+      let (returned, rest) ← readName false rest
+      pure (some returned, rest)
+    else pure (none, rest)
+    let (tail, rest) ← parseScopedHelpers bound fuel (← expect ["}"] rest)
+    return (⟨name, parameter, invocations, returned⟩ :: tail, rest)
+  | _, rest => .ok ([], rest)
 
 private def parseHelpers (record : String) (bound : Nat) :
     Nat → Tokens → Except Error (List Helper × Tokens)
@@ -585,6 +630,7 @@ def parseSourceWithCallTrailer {α : Type} (parseTrailer : Tokens → Except Err
     (input : Tokens) : Except Error (Source × α) := do
   let (record, rest) ← readName true (← expect ["type"] input)
   let (fields, rest) ← parseDeclFields input.length (← expect ["{"] rest)
+  let (scopedHelpers, rest) ← parseScopedHelpers input.length input.length rest
   let (functions, rest) ← parseHelpers record input.length input.length rest
   let (root, rest) ← readName false
     (← expect (byteMainPrefix ++ ["let", "mut"]) rest)
@@ -594,7 +640,7 @@ def parseSourceWithCallTrailer {α : Type} (parseTrailer : Tokens → Except Err
   let (trailer, rest) ← parseTrailer rest
   let (result, rest) ← parseField rest
   let [] ← expect ["}"] rest | throw (.syntax "end of file")
-  return (⟨record, root, initial, moves, functions, body, result⟩, trailer)
+  return (⟨record, root, initial, moves, functions, body, result, scopedHelpers⟩, trailer)
 
 def parseSource (input : Tokens) : Except Error Source := do
   return (← parseSourceWithCallTrailer (fun rest => pure ((), rest)) input).1

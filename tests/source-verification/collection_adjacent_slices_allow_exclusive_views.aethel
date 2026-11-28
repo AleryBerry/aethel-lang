@@ -1,0 +1,15 @@
+@layout(aosoa(2))
+type Pair { left: u8, right: u8, }
+fn main() -> u8 {
+  let mut rows: Collection(Pair) = [
+    Pair { left: 17, right: 1, },
+    Pair { left: 29, right: 51, },
+    Pair { left: 63, right: 88, },
+  ];
+  view exclusive lhs = rows[0..1] {
+    view exclusive rhs = rows[1..3] {
+      lhs[0].left = rhs[1].left;
+    };
+  };
+  rows[0].left
+}

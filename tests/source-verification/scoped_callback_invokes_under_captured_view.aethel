@@ -1,0 +1,15 @@
+type Pair { value: u8, }
+
+fn twice(action: fn() -> ()) {
+  action();
+  action();
+}
+
+fn main() -> u8 {
+  let mut pair = Pair { value: 56, };
+  view exclusive loan = pair.value {
+    twice(fn() { loan = loan -| 7; });
+    let _ = pair.value;
+  };
+  pair.value
+}

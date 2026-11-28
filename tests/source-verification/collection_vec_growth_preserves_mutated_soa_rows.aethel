@@ -1,0 +1,10 @@
+@layout(soa)
+import std/vec;
+type Pair { left: u8, right: u8, }
+fn main() -> u8 {
+  let mut rows: Vec(Pair) = vec.with_capacity(1);
+  vec.push(rows, Pair { left: 19, right: 22, });
+  rows[0].right = 79;
+  vec.push(rows, Pair { left: 34, right: 55, });
+  rows[0].right
+}

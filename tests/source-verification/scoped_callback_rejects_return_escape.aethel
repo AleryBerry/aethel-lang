@@ -1,0 +1,13 @@
+type Pair { value: u8, }
+
+fn export(action: fn() -> ()) -> fn() -> () {
+  action
+}
+
+fn main() -> u8 {
+  let mut pair = Pair { value: 56, };
+  view exclusive loan = pair.value {
+    export(fn() { loan = 42; });
+  };
+  pair.value
+}

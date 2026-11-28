@@ -147,9 +147,49 @@ def check_mir(checker: Path, root: Path, expected: dict) -> None:
         collection_mir = json.loads(invoke(checker, "--emit-source-mir", str(collection_source)).stdout)
         altered_collection_layout = dict(collection_mir, layout="soa")
         altered_collection_cell = deepcopy(collection_mir)
-        altered_collection_cell["initial"][1][0] = 119
+        altered_collection_cell["initial"]["fixed"]["rows"][1][0] = 119
         altered_collection_result = deepcopy(collection_mir)
         altered_collection_result["result"]["cell"]["field"] = "right"
+        slice_source = root / "collection_adjacent_slices_allow_exclusive_views.aethel"
+        slice_mir = json.loads(invoke(checker, "--emit-source-mir", str(slice_source)).stdout)
+        altered_slice_range = deepcopy(slice_mir)
+        altered_slice_range["body"]["view"]["place"]["slice"]["stop"]["base"]["literal"]["value"] = 2
+        altered_slice_index = deepcopy(slice_mir)
+        slice_assignment = altered_slice_index["body"]["view"]["body"]["view"]["body"]["assign"]
+        slice_assignment["value"]["place"]["target"]["cell"]["index"]["literal"]["value"] = 0
+        affine_source = root / "collection_affine_slices_share_captured_boundary.aethel"
+        affine_mir = json.loads(invoke(checker, "--emit-source-mir", str(affine_source)).stdout)
+        affine_view = affine_mir["body"]["letByte"]["next"]["branch"]["yes"]["view"]["body"]["view"]
+        affine_view["place"]["slice"]["stop"]["offset"] = 1
+        callback_source = root / "collection_scoped_callback_writes_captured_view.aethel"
+        callback_mir = json.loads(invoke(checker, "--emit-source-mir", str(callback_source)).stdout)
+        callback_store = callback_mir["body"]["view"]["body"]["callback"]["body"]["assign"]
+        callback_store["value"]["literal"]["value"] = 43
+        scoped_source = root / "scoped_callback_skipped_body.aethel"
+        scoped_mir = json.loads(invoke(checker, "--emit-source-mir", str(scoped_source)).stdout)
+        altered_scoped_body = deepcopy(scoped_mir)
+        skipped_call = altered_scoped_body["body"]["withView"]["body"]["call"]["body"]
+        skipped_call["range"]["body"]["assign"]["value"] = 43
+        altered_scoped_invocations = deepcopy(scoped_mir)
+        altered_scoped_invocations["scopedHelpers"][0]["invocations"] = ["action"]
+        ownership_source = root / "ownership_nested_owner_transfers_through_call.aethel"
+        ownership_mir = json.loads(invoke(checker, "--emit-source-mir", str(ownership_source)).stdout)
+        altered_owner_generation = deepcopy(ownership_mir)
+        allocation = next(op for steps in altered_owner_generation["programs"] for op in steps if op[0] == "alloc")
+        allocation[1] += 1
+        altered_owner_offset = deepcopy(ownership_mir)
+        alias = next(op for steps in altered_owner_offset["programs"] for op in steps if op[0] == "alias")
+        alias[3] += 1
+        altered_owner_call = deepcopy(ownership_mir)
+        owner_call = next(op for op in altered_owner_call["transfers"] if op and op[0] == "call")
+        owner_call[2] = owner_call[3]
+        vector_source = root / "collection_vec_growth_preserves_mutated_soa_rows.aethel"
+        vector_mir = json.loads(invoke(checker, "--emit-source-mir", str(vector_source)).stdout)
+        altered_vector_capacity = deepcopy(vector_mir)
+        altered_vector_capacity["initial"]["vector"]["capacity"] = 2
+        altered_vector_append = deepcopy(vector_mir)
+        second_push = altered_vector_append["body"]["push"]["next"]["assign"]["next"]["push"]
+        second_push["row"][1] = 56
         reborrow_source = root / "reborrow_outer_index_with_inner_sibling.aethel"
         altered_reborrow = json.loads(invoke(checker, "--emit-source-mir", str(reborrow_source)).stdout)
         reborrow = altered_reborrow["body"]["withView"]["body"]["withView"]["body"]["reborrow"]
@@ -192,6 +232,17 @@ def check_mir(checker: Path, root: Path, expected: dict) -> None:
             (collection_source, "different collection layout from the declared override", altered_collection_layout),
             (collection_source, "changed overwritten collection initializer", altered_collection_cell),
             (collection_source, "different field in the final indexed read", altered_collection_result),
+            (slice_source, "changed collection slice endpoint", altered_slice_range),
+            (slice_source, "changed relative index in a slice", altered_slice_index),
+            (affine_source, "changed offset on a captured slice endpoint", affine_mir),
+            (callback_source, "changed store operand in a scoped callback", callback_mir),
+            (scoped_source, "changed store in an uninvoked callback", altered_scoped_body),
+            (scoped_source, "changed scoped helper invocation sequence", altered_scoped_invocations),
+            (ownership_source, "changed nested allocation generation", altered_owner_generation),
+            (ownership_source, "changed nested byte path offset", altered_owner_offset),
+            (ownership_source, "changed owner passed to an ownership-transferring call", altered_owner_call),
+            (vector_source, "changed vector capacity at allocation", altered_vector_capacity),
+            (vector_source, "changed bytes appended after relocation", altered_vector_append),
             (reborrow_source, "changed reborrow parent", altered_reborrow),
             (rust_source, "different linked Rust symbol", altered_rust_symbol),
             (rust_source, "different borrowed argument mode", altered_rust_mode),

@@ -1,0 +1,9 @@
+type Row { value: u8, }
+type Holding { contents: Collection(Row), }
+fn main() -> u8 {
+  let mut original: Holding = Holding { contents: [Row { value: 42, }], };
+  let mut take = fn() { move original };
+  let mut result = take();
+  let mut duplicate = take();
+  duplicate.contents[0].value
+}

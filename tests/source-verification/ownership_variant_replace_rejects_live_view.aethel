@@ -1,0 +1,10 @@
+type Row { value: u8, }
+type Choice { Before(Collection(Row)), After(Collection(Row)), }
+fn main() -> u8 {
+  let mut state: Choice = Before([Row { value: 17, }]);
+  view shared old = state as Before[0][0].value {
+    state = After([Row { value: 42, }]);
+    let _ = old;
+  };
+  state as After[0][0].value
+}

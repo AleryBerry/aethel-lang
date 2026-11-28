@@ -1,0 +1,12 @@
+type Pair { value: u8, }
+
+fn ignore(action: fn() -> ()) {
+}
+
+fn main() -> u8 {
+  let mut pair = Pair { value: 56, };
+  view exclusive loan = pair.value {
+    ignore(fn() { loan = 42; });
+  };
+  pair.value
+}

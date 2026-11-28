@@ -1,0 +1,8 @@
+type Row { value: u8, }
+type Choice { Ready(Collection(Row)), Empty, }
+type Envelope { choice: Choice, }
+fn main() -> u8 {
+  let mut original: Envelope = Envelope { choice: Ready([Row { value: 42, }]), };
+  let mut moved = move original;
+  original.choice as Ready[0][0].value
+}

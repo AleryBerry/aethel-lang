@@ -1,0 +1,17 @@
+@layout(soa)
+type Pair { left: u8, right: u8, }
+fn main() -> u8 {
+  let mut rows: Collection(Pair) = [
+    Pair { left: 17, right: 0, },
+    Pair { left: 29, right: 51, },
+  ];
+  let index = rows[0].right;
+  if index < 2 {
+    view shared parent = rows[index].left {
+      view exclusive child = parent {
+        child = 42;
+      };
+    };
+  } else { };
+  rows[0].left
+}

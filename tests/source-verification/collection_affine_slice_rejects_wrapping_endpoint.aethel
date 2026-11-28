@@ -1,0 +1,14 @@
+@layout(aosoa(2))
+type Pair { left: u8, right: u8, }
+fn main() -> u8 {
+  let mut rows: Collection(Pair) = [
+    Pair { left: 17, right: 255, },
+    Pair { left: 29, right: 51, },
+    Pair { left: 63, right: 88, },
+  ];
+  let middle = rows[0].right;
+  if middle == 255 {
+    view exclusive wrapped = rows[0..middle + 2] { };
+  } else { };
+  rows[0].left
+}

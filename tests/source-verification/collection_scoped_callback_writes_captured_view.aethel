@@ -1,0 +1,13 @@
+@layout(aosoa(2))
+type Pair { left: u8, right: u8, }
+fn main() -> u8 {
+  let mut rows: Collection(Pair) = [
+    Pair { left: 17, right: 1, },
+    Pair { left: 29, right: 51, },
+    Pair { left: 63, right: 88, },
+  ];
+  view exclusive loan = rows[0].left {
+    (fn() { loan = 42; })();
+  };
+  rows[0].left
+}

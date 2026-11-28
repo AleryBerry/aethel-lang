@@ -1,0 +1,7 @@
+type Row { value: u8, }
+type Choice { Before(Collection(Row)), After(Collection(Row)), }
+fn main() -> u8 {
+  let mut state: Choice = Before([Row { value: 17, }]);
+  state = After([Row { value: 42, }]);
+  state as Before[0][0].value
+}

@@ -1,0 +1,8 @@
+type Row { value: u8, }
+type Holding { contents: Collection(Row), }
+fn main() -> u8 {
+  let mut first: Holding = Holding { contents: [Row { value: 7, }], };
+  drop(first);
+  drop(first);
+  42
+}

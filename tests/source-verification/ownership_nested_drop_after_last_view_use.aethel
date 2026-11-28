@@ -1,0 +1,11 @@
+type Row { value: u8, }
+type Holding { contents: Collection(Row), }
+fn main() -> u8 {
+  let mut first: Holding = Holding { contents: [Row { value: 7, }], };
+  let mut second: Holding = Holding { contents: [Row { value: 42, }], };
+  view exclusive part = first.contents[0].value {
+    part = 19;
+    drop(first);
+  };
+  second.contents[0].value
+}

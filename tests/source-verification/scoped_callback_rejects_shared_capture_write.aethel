@@ -1,0 +1,13 @@
+type Pair { value: u8, }
+
+fn apply(action: fn() -> ()) {
+  action();
+}
+
+fn main() -> u8 {
+  let mut pair = Pair { value: 56, };
+  view shared loan = pair.value {
+    apply(fn() { loan = 42; });
+  };
+  pair.value
+}

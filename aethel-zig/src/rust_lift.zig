@@ -915,6 +915,32 @@ pub fn rewriteUserRustSource(
 pub const InlinedCbKind = enum {
     scalar,
     slice_map,
+    record_mask,
+    slice_fold,
+};
+
+pub const LiftFieldInfo = struct {
+    name: []const u8,
+    is_bool: bool,
+    is_packed: bool,
+    rel_bit: usize,
+};
+
+pub const LiftRecordInfo = struct {
+    name: []const u8,
+    is_bit_packed_iso: bool,
+    pack_len: usize,
+    fields: []const LiftFieldInfo,
+};
+
+pub const Utf8VerifiedStrSpec = struct {
+    ext_fn_name: []const u8,
+    param_idx: usize,
+};
+
+const RecLocal = struct {
+    var_name: []const u8,
+    rec: *const LiftRecordInfo,
 };
 
 pub const AstFnDecl = @FieldType(ast.Decl.Kind, "fn_decl");
@@ -925,6 +951,7 @@ pub const InlinedRustCbSpec = struct {
     cb_name: []const u8,
     cb_decl: AstFnDecl,
     kind: InlinedCbKind,
+    records: []const LiftRecordInfo = &.{},
 };
 
 fn isScalarTypeExpr(source: []const u8, ty: ?*const ast.TypeExpr) bool {
@@ -973,10 +1000,46 @@ fn emitRustAstScalarType(source: []const u8, ty: *const ast.TypeExpr, w: anytype
     }
 }
 
+fn findLiftRecord(records: []const LiftRecordInfo, name: []const u8) ?*const LiftRecordInfo {
+    for (records) |*r| {
+        if (std.mem.eql(u8, r.name, name)) return r;
+    }
+    return null;
+}
+
+fn findRecLocal(rec_locals: []const RecLocal, name: []const u8) ?*const LiftRecordInfo {
+    for (rec_locals) |rl| {
+        if (std.mem.eql(u8, rl.var_name, name)) return rl.rec;
+    }
+    return null;
+}
+
+fn findLiftField(rec: *const LiftRecordInfo, name: []const u8) ?LiftFieldInfo {
+    for (rec.fields) |f| {
+        if (std.mem.eql(u8, f.name, name)) return f;
+    }
+    return null;
+}
+
+fn recordTypeNameExpr(source: []const u8, ty: ?*const ast.TypeExpr) ?[]const u8 {
+    const t = ty orelse return null;
+    return switch (t.*) {
+        .named => |nm| blk: {
+            if (nm.path.len == 1 and nm.args.len == 0) break :blk nm.path[0].slice(source);
+            if (nm.path.len == 1 and std.mem.eql(u8, nm.path[0].slice(source), "View") and nm.args.len >= 1) {
+                break :blk recordTypeNameExpr(source, nm.args[0]);
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
 fn isInlineableScalarExpr(
     source: []const u8,
     expr: *const ast.Expr,
     locals: []const []const u8,
+    rec_locals: []const RecLocal,
     slice_name: ?[]const u8,
     idx_name: ?[]const u8,
 ) bool {
@@ -988,11 +1051,18 @@ fn isInlineableScalarExpr(
         },
         .cast => |c| {
             if (!isScalarTypeExpr(source, c.ty)) return false;
-            return isInlineableScalarExpr(source, c.expr, locals, slice_name, idx_name);
+            return isInlineableScalarExpr(source, c.expr, locals, rec_locals, slice_name, idx_name);
         },
         .field => |f| {
-            if (f.target.* == .ident and std.mem.eql(u8, f.name.slice(source), "len")) {
-                return containsStr(locals, f.target.ident.slice(source));
+            if (f.target.* == .ident) {
+                const tname = f.target.ident.slice(source);
+                const fname = f.name.slice(source);
+                if (std.mem.eql(u8, fname, "len")) {
+                    return containsStr(locals, tname);
+                }
+                if (findRecLocal(rec_locals, tname)) |rec| {
+                    return findLiftField(rec, fname) != null;
+                }
             }
             return false;
         },
@@ -1005,7 +1075,7 @@ fn isInlineableScalarExpr(
         },
         .unary => |u| {
             if (u.op != .neg and u.op != .not and u.op != .bit_not) return false;
-            return isInlineableScalarExpr(source, u.operand, locals, slice_name, idx_name);
+            return isInlineableScalarExpr(source, u.operand, locals, rec_locals, slice_name, idx_name);
         },
         .binary => |b| {
             const ok_op = switch (b.op) {
@@ -1014,23 +1084,115 @@ fn isInlineableScalarExpr(
                 else => false,
             };
             if (!ok_op) return false;
-            return isInlineableScalarExpr(source, b.left, locals, slice_name, idx_name) and
-                isInlineableScalarExpr(source, b.right, locals, slice_name, idx_name);
+            return isInlineableScalarExpr(source, b.left, locals, rec_locals, slice_name, idx_name) and
+                isInlineableScalarExpr(source, b.right, locals, rec_locals, slice_name, idx_name);
         },
         .if_expr => |ie| {
             if (ie.else_branch == null or ie.then_block.stmts.len != 0 or ie.then_block.tail == null) return false;
             if (ie.else_branch.?.* != .block) return false;
             const eb = ie.else_branch.?.block;
             if (eb.stmts.len != 0 or eb.tail == null) return false;
-            return isInlineableScalarExpr(source, ie.cond, locals, slice_name, idx_name) and
-                isInlineableScalarExpr(source, ie.then_block.tail.?, locals, slice_name, idx_name) and
-                isInlineableScalarExpr(source, eb.tail.?, locals, slice_name, idx_name);
+            return isInlineableScalarExpr(source, ie.cond, locals, rec_locals, slice_name, idx_name) and
+                isInlineableScalarExpr(source, ie.then_block.tail.?, locals, rec_locals, slice_name, idx_name) and
+                isInlineableScalarExpr(source, eb.tail.?, locals, rec_locals, slice_name, idx_name);
         },
         else => return false,
     }
 }
 
-fn emitInlinedRustExpr(source: []const u8, expr: *const ast.Expr, w: anytype) !void {
+const MaskMatchResult = struct {
+    target_var: []const u8,
+    mask: u8,
+    expected: u8,
+    count: usize,
+};
+
+fn collectAndLeaves(expr: *const ast.Expr, out: *[32]*const ast.Expr, len: *usize) bool {
+    if (expr.* == .binary and expr.binary.op == .and_op) {
+        if (!collectAndLeaves(expr.binary.left, out, len)) return false;
+        return collectAndLeaves(expr.binary.right, out, len);
+    }
+    if (len.* >= out.len) return false;
+    out[len.*] = expr;
+    len.* += 1;
+    return true;
+}
+
+fn tryMatchPackedMask(
+    source: []const u8,
+    expr: *const ast.Expr,
+    rec_locals: []const RecLocal,
+    rest_leaves: *[32]*const ast.Expr,
+    rest_len: *usize,
+) ?MaskMatchResult {
+    if (expr.* != .binary or expr.binary.op != .and_op) return null;
+    var leaves: [32]*const ast.Expr = undefined;
+    var leaves_len: usize = 0;
+    if (!collectAndLeaves(expr, &leaves, &leaves_len) or leaves_len < 2) return null;
+
+    var target_var: ?[]const u8 = null;
+    var mask: u8 = 0;
+    var expected: u8 = 0;
+    var count: usize = 0;
+    rest_len.* = 0;
+
+    for (leaves[0..leaves_len]) |lf| {
+        var neg = false;
+        var inner = lf;
+        if (inner.* == .unary and inner.unary.op == .not) {
+            neg = true;
+            inner = inner.unary.operand;
+        }
+        if (inner.* == .field and inner.field.target.* == .ident) {
+            const vname = inner.field.target.ident.slice(source);
+            const fname = inner.field.name.slice(source);
+            if (findRecLocal(rec_locals, vname)) |rec| {
+                if (rec.is_bit_packed_iso and rec.pack_len > 0) {
+                    if (findLiftField(rec, fname)) |fld| {
+                        if (fld.is_bool and fld.is_packed and fld.rel_bit < 8 and
+                            (target_var == null or std.mem.eql(u8, target_var.?, vname)))
+                        {
+                            const bit: u8 = @as(u8, 1) << @intCast(fld.rel_bit);
+                            const exp_bit: u8 = if (neg) 0 else bit;
+                            if ((mask & bit) != 0 and (expected & bit) != exp_bit) return null;
+                            target_var = vname;
+                            mask |= bit;
+                            if (!neg) expected |= bit;
+                            count += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        rest_leaves[rest_len.*] = lf;
+        rest_len.* += 1;
+    }
+
+    if (count >= 2 and target_var != null) {
+        return .{ .target_var = target_var.?, .mask = mask, .expected = expected, .count = count };
+    }
+    return null;
+}
+
+fn emitInlinedRustExpr(
+    source: []const u8,
+    expr: *const ast.Expr,
+    rec_locals: []const RecLocal,
+    w: anytype,
+) !void {
+    var rest_leaves: [32]*const ast.Expr = undefined;
+    var rest_len: usize = 0;
+    if (tryMatchPackedMask(source, expr, rec_locals, &rest_leaves, &rest_len)) |mm| {
+        try w.writeByte('(');
+        try w.print("{s}.matches_mask(0x{x:0>2}, 0x{x:0>2})", .{ mm.target_var, mm.mask, mm.expected });
+        for (rest_leaves[0..rest_len]) |rl| {
+            try w.writeAll(" && ");
+            try emitInlinedRustExpr(source, rl, rec_locals, w);
+        }
+        try w.writeByte(')');
+        return;
+    }
     switch (expr.*) {
         .int_lit => |sp| try w.writeAll(sp.slice(source)),
         .float_lit => |sp| try w.writeAll(sp.slice(source)),
@@ -1038,20 +1200,34 @@ fn emitInlinedRustExpr(source: []const u8, expr: *const ast.Expr, w: anytype) !v
         .ident => |sp| try w.writeAll(sp.slice(source)),
         .cast => |c| {
             try w.writeAll("((");
-            try emitInlinedRustExpr(source, c.expr, w);
+            try emitInlinedRustExpr(source, c.expr, rec_locals, w);
             try w.writeAll(") as ");
             try emitRustAstScalarType(source, c.ty, w);
             try w.writeByte(')');
         },
         .field => |f| {
+            if (f.target.* == .ident) {
+                const tname = f.target.ident.slice(source);
+                const fname = f.name.slice(source);
+                if (findRecLocal(rec_locals, tname)) |rec| {
+                    if (findLiftField(rec, fname)) |fld| {
+                        if (fld.is_packed) {
+                            try w.print("{s}.{s}()", .{ tname, fname });
+                        } else {
+                            try w.print("{s}.{s}", .{ tname, fname });
+                        }
+                        return;
+                    }
+                }
+            }
             try w.writeByte('(');
-            try emitInlinedRustExpr(source, f.target, w);
+            try emitInlinedRustExpr(source, f.target, rec_locals, w);
             try w.writeAll(").len() as u64");
         },
         .index => |ix| {
-            try emitInlinedRustExpr(source, ix.target, w);
+            try emitInlinedRustExpr(source, ix.target, rec_locals, w);
             try w.writeByte('[');
-            try emitInlinedRustExpr(source, ix.idx, w);
+            try emitInlinedRustExpr(source, ix.idx, rec_locals, w);
             try w.writeByte(']');
         },
         .unary => |u| {
@@ -1061,7 +1237,7 @@ fn emitInlinedRustExpr(source: []const u8, expr: *const ast.Expr, w: anytype) !v
                 .not, .bit_not => try w.writeByte('!'),
                 else => {},
             }
-            try emitInlinedRustExpr(source, u.operand, w);
+            try emitInlinedRustExpr(source, u.operand, rec_locals, w);
             try w.writeByte(')');
         },
         .binary => |b| {
@@ -1077,28 +1253,99 @@ fn emitInlinedRustExpr(source: []const u8, expr: *const ast.Expr, w: anytype) !v
                         else => unreachable,
                     };
                     try w.writeByte('(');
-                    try emitInlinedRustExpr(source, b.left, w);
+                    try emitInlinedRustExpr(source, b.left, rec_locals, w);
                     try w.print(").{s}(", .{method});
-                    try emitInlinedRustExpr(source, b.right, w);
+                    try emitInlinedRustExpr(source, b.right, rec_locals, w);
                     try w.writeByte(')');
                 },
                 else => {
                     try w.writeByte('(');
-                    try emitInlinedRustExpr(source, b.left, w);
+                    try emitInlinedRustExpr(source, b.left, rec_locals, w);
                     try w.print(" {s} ", .{b.op.symbol()});
-                    try emitInlinedRustExpr(source, b.right, w);
+                    try emitInlinedRustExpr(source, b.right, rec_locals, w);
                     try w.writeByte(')');
                 },
             }
         },
         .if_expr => |ie| {
             try w.writeAll("if ");
-            try emitInlinedRustExpr(source, ie.cond, w);
+            try emitInlinedRustExpr(source, ie.cond, rec_locals, w);
             try w.writeAll(" { ");
-            try emitInlinedRustExpr(source, ie.then_block.tail.?, w);
+            try emitInlinedRustExpr(source, ie.then_block.tail.?, rec_locals, w);
             try w.writeAll(" } else { ");
-            try emitInlinedRustExpr(source, ie.else_branch.?.block.tail.?, w);
+            try emitInlinedRustExpr(source, ie.else_branch.?.block.tail.?, rec_locals, w);
             try w.writeAll(" }");
+        },
+        else => {},
+    }
+}
+
+fn isValidAccUpdateStmt(
+    source: []const u8,
+    st: ast.Stmt,
+    acc_name: []const u8,
+    locals: []const []const u8,
+    rec_locals: []const RecLocal,
+    slice_name: []const u8,
+    idx_name: []const u8,
+) bool {
+    switch (st) {
+        .assign_stmt => |as| {
+            if (as.target.* != .ident or !std.mem.eql(u8, as.target.ident.slice(source), acc_name)) return false;
+            if (as.op != .assign and as.op != .add_assign and as.op != .sub_assign) return false;
+            return isInlineableScalarExpr(source, as.value, locals, rec_locals, slice_name, idx_name);
+        },
+        .expr_stmt => |es| {
+            if (es.expr.* != .if_expr) return false;
+            const ie = es.expr.if_expr;
+            if (ie.then_block.tail != null or ie.then_block.stmts.len != 1) return false;
+            if (!isInlineableScalarExpr(source, ie.cond, locals, rec_locals, slice_name, idx_name)) return false;
+            if (!isValidAccUpdateStmt(source, ie.then_block.stmts[0], acc_name, locals, rec_locals, slice_name, idx_name)) return false;
+            if (ie.else_branch) |eb| {
+                if (eb.* != .block or eb.block.tail != null or eb.block.stmts.len != 1) return false;
+                if (!isValidAccUpdateStmt(source, eb.block.stmts[0], acc_name, locals, rec_locals, slice_name, idx_name)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn emitAccUpdateStmt(
+    source: []const u8,
+    st: ast.Stmt,
+    acc_name: []const u8,
+    rec_locals: []const RecLocal,
+    indent: []const u8,
+    w: anytype,
+) !void {
+    switch (st) {
+        .assign_stmt => |as| {
+            try w.print("{s}{s} ", .{ indent, acc_name });
+            switch (as.op) {
+                .assign => try w.writeAll("= "),
+                .add_assign => try w.writeAll("+= "),
+                .sub_assign => try w.writeAll("-= "),
+                else => try w.writeAll("= "),
+            }
+            try emitInlinedRustExpr(source, as.value, rec_locals, w);
+            try w.writeAll(";\n");
+        },
+        .expr_stmt => |es| {
+            const ie = es.expr.if_expr;
+            try w.print("{s}if ", .{indent});
+            try emitInlinedRustExpr(source, ie.cond, rec_locals, w);
+            try w.writeAll(" {\n");
+            var deeper: [64]u8 = undefined;
+            const dlen = @min(indent.len + 4, deeper.len);
+            @memcpy(deeper[0..indent.len], indent);
+            @memset(deeper[indent.len..dlen], ' ');
+            try emitAccUpdateStmt(source, ie.then_block.stmts[0], acc_name, rec_locals, deeper[0..dlen], w);
+            if (ie.else_branch) |eb| {
+                try w.print("{s}}} else {{\n", .{indent});
+                try emitAccUpdateStmt(source, eb.block.stmts[0], acc_name, rec_locals, deeper[0..dlen], w);
+            }
+            try w.print("{s}}}\n", .{indent});
         },
         else => {},
     }
@@ -1108,6 +1355,7 @@ pub fn classifyInlineableCallback(
     alloc: std.mem.Allocator,
     source: []const u8,
     fd: AstFnDecl,
+    records: []const LiftRecordInfo,
 ) ?InlinedCbKind {
     // Kind 2: `slice_map` — fn(xs: [mut T], ...) { for i in 0..xs.len { ...; xs[i] = expr } }
     if (fd.params.len >= 1 and fd.params[0].ty != null and fd.params[0].ty.?.* == .slice and
@@ -1134,7 +1382,7 @@ pub fn classifyInlineableCallback(
             var valid_loop = true;
             for (fs.body.stmts[0 .. fs.body.stmts.len - 1]) |st| {
                 if (st == .let_stmt and st.let_stmt.pattern.* == .ident and
-                    isInlineableScalarExpr(source, st.let_stmt.value, locals.items, slice_name, idx_name))
+                    isInlineableScalarExpr(source, st.let_stmt.value, locals.items, &.{}, slice_name, idx_name))
                 {
                     locals.append(alloc, st.let_stmt.pattern.ident.name.slice(source)) catch {};
                 } else {
@@ -1149,23 +1397,106 @@ pub fn classifyInlineableCallback(
                 std.mem.eql(u8, last_st.assign_stmt.target.index.target.ident.slice(source), slice_name) and
                 last_st.assign_stmt.target.index.idx.* == .ident and
                 std.mem.eql(u8, last_st.assign_stmt.target.index.idx.ident.slice(source), idx_name) and
-                isInlineableScalarExpr(source, last_st.assign_stmt.value, locals.items, slice_name, idx_name))
+                isInlineableScalarExpr(source, last_st.assign_stmt.value, locals.items, &.{}, slice_name, idx_name))
             {
                 return .slice_map;
             }
         }
     }
 
-    // Kind 1: `scalar` — pure scalar / String.len function
+    // Kind 4: `slice_fold` — fn(xs: [T], ...) -> Scalar { let mut acc = ...; for i in 0..xs.len { ...; acc update }; acc }
+    if (fd.params.len >= 1 and fd.params[0].ty != null and fd.params[0].ty.?.* == .slice and
+        !fd.params[0].ty.?.slice.mutable and isScalarTypeExpr(source, fd.ret) and
+        fd.body.stmts.len == 2 and fd.body.stmts[0] == .let_stmt and fd.body.stmts[1] == .for_stmt and
+        fd.body.tail != null and fd.body.tail.?.* == .ident)
+    {
+        const elem_ty = fd.params[0].ty.?.slice.elem;
+        const elem_rec: ?*const LiftRecordInfo = if (recordTypeNameExpr(source, elem_ty)) |rname|
+            findLiftRecord(records, rname)
+        else
+            null;
+        const elem_ok = isScalarTypeExpr(source, elem_ty) or elem_rec != null;
+        var ok_rest = elem_ok;
+        var locals: std.ArrayList([]const u8) = .empty;
+        for (fd.params[1..]) |p| {
+            if (!isScalarTypeExpr(source, p.ty)) ok_rest = false;
+            locals.append(alloc, p.name.slice(source)) catch {};
+        }
+        const acc_let = fd.body.stmts[0].let_stmt;
+        const fs = fd.body.stmts[1].for_stmt;
+        const slice_name = fd.params[0].name.slice(source);
+        if (ok_rest and acc_let.mutable and acc_let.pattern.* == .ident and
+            isInlineableScalarExpr(source, acc_let.value, locals.items, &.{}, null, null))
+        {
+            const acc_name = acc_let.pattern.ident.name.slice(source);
+            if (std.mem.eql(u8, fd.body.tail.?.ident.slice(source), acc_name) and
+                fs.pattern.* == .ident and fs.iter.* == .binary and fs.iter.binary.op == .range and
+                fs.iter.binary.left.* == .int_lit and std.mem.eql(u8, fs.iter.binary.left.int_lit.slice(source), "0") and
+                fs.iter.binary.right.* == .field and std.mem.eql(u8, fs.iter.binary.right.field.name.slice(source), "len") and
+                fs.iter.binary.right.field.target.* == .ident and
+                std.mem.eql(u8, fs.iter.binary.right.field.target.ident.slice(source), slice_name) and
+                fs.body.stmts.len + (if (fs.body.tail != null) @as(usize, 1) else @as(usize, 0)) >= 1)
+            {
+                locals.append(alloc, acc_name) catch {};
+                const idx_name = fs.pattern.ident.name.slice(source);
+                locals.append(alloc, idx_name) catch {};
+                var rec_locals: std.ArrayList(RecLocal) = .empty;
+                var valid_loop = true;
+                const let_count = if (fs.body.tail != null) fs.body.stmts.len else fs.body.stmts.len - 1;
+                for (fs.body.stmts[0..let_count]) |st| {
+                    if (st == .let_stmt and st.let_stmt.pattern.* == .ident) {
+                        const vname = st.let_stmt.pattern.ident.name.slice(source);
+                        const val = st.let_stmt.value;
+                        if (elem_rec != null and val.* == .index and val.index.target.* == .ident and
+                            val.index.idx.* == .ident and
+                            std.mem.eql(u8, val.index.target.ident.slice(source), slice_name) and
+                            std.mem.eql(u8, val.index.idx.ident.slice(source), idx_name))
+                        {
+                            rec_locals.append(alloc, .{ .var_name = vname, .rec = elem_rec.? }) catch {};
+                        } else if (isInlineableScalarExpr(source, val, locals.items, rec_locals.items, slice_name, idx_name)) {
+                            locals.append(alloc, vname) catch {};
+                        } else {
+                            valid_loop = false;
+                            break;
+                        }
+                    } else {
+                        valid_loop = false;
+                        break;
+                    }
+                }
+                const last_st: ast.Stmt = if (fs.body.tail) |t|
+                    .{ .expr_stmt = .{ .span = t.getSpan(), .attrs = &.{}, .expr = t, .has_semi = false } }
+                else
+                    fs.body.stmts[fs.body.stmts.len - 1];
+                if (valid_loop and isValidAccUpdateStmt(source, last_st, acc_name, locals.items, rec_locals.items, slice_name, idx_name)) {
+                    return .slice_fold;
+                }
+            }
+        }
+    }
+
+    // Kind 1 & 3: `scalar` or `record_mask` — pure scalar / String.len / lifted-record field & mask function
     if (fd.ret != null and !isScalarTypeExpr(source, fd.ret)) return null;
     var locals: std.ArrayList([]const u8) = .empty;
+    var rec_locals: std.ArrayList(RecLocal) = .empty;
+    var has_record_param = false;
     for (fd.params) |p| {
-        if (!isScalarTypeExpr(source, p.ty) and !isStringTypeExpr(source, p.ty)) return null;
-        locals.append(alloc, p.name.slice(source)) catch {};
+        if (isScalarTypeExpr(source, p.ty) or isStringTypeExpr(source, p.ty)) {
+            locals.append(alloc, p.name.slice(source)) catch {};
+        } else if (recordTypeNameExpr(source, p.ty)) |rname| {
+            if (findLiftRecord(records, rname)) |rec| {
+                rec_locals.append(alloc, .{ .var_name = p.name.slice(source), .rec = rec }) catch {};
+                has_record_param = true;
+            } else {
+                return null;
+            }
+        } else {
+            return null;
+        }
     }
     for (fd.body.stmts) |st| {
         if (st == .let_stmt and st.let_stmt.pattern.* == .ident and
-            isInlineableScalarExpr(source, st.let_stmt.value, locals.items, null, null))
+            isInlineableScalarExpr(source, st.let_stmt.value, locals.items, rec_locals.items, null, null))
         {
             locals.append(alloc, st.let_stmt.pattern.ident.name.slice(source)) catch {};
         } else {
@@ -1173,7 +1504,9 @@ pub fn classifyInlineableCallback(
         }
     }
     if (fd.body.tail) |t| {
-        if (isInlineableScalarExpr(source, t, locals.items, null, null)) return .scalar;
+        if (isInlineableScalarExpr(source, t, locals.items, rec_locals.items, null, null)) {
+            return if (has_record_param) .record_mask else .scalar;
+        }
     }
     return null;
 }
@@ -1182,19 +1515,33 @@ pub fn emitInlinedRustCallbackBody(
     source: []const u8,
     fd: AstFnDecl,
     kind: InlinedCbKind,
+    records: []const LiftRecordInfo,
     w: anytype,
 ) !void {
+    var rec_buf: [16]RecLocal = undefined;
+    var rec_len: usize = 0;
+    for (fd.params) |p| {
+        if (recordTypeNameExpr(source, p.ty)) |rname| {
+            if (findLiftRecord(records, rname)) |rec| {
+                if (rec_len < rec_buf.len) {
+                    rec_buf[rec_len] = .{ .var_name = p.name.slice(source), .rec = rec };
+                    rec_len += 1;
+                }
+            }
+        }
+    }
+
     switch (kind) {
-        .scalar => {
+        .scalar, .record_mask => {
             for (fd.body.stmts) |st| {
                 const ls = st.let_stmt;
                 try w.print("        let {s} = ", .{ls.pattern.ident.name.slice(source)});
-                try emitInlinedRustExpr(source, ls.value, w);
+                try emitInlinedRustExpr(source, ls.value, rec_buf[0..rec_len], w);
                 try w.writeAll(";\n");
             }
             if (fd.body.tail) |t| {
                 try w.writeAll("        ");
-                try emitInlinedRustExpr(source, t, w);
+                try emitInlinedRustExpr(source, t, rec_buf[0..rec_len], w);
                 try w.writeByte('\n');
             }
         },
@@ -1206,13 +1553,55 @@ pub fn emitInlinedRustCallbackBody(
             for (fs.body.stmts[0 .. fs.body.stmts.len - 1]) |st| {
                 const ls = st.let_stmt;
                 try w.print("            let {s} = ", .{ls.pattern.ident.name.slice(source)});
-                try emitInlinedRustExpr(source, ls.value, w);
+                try emitInlinedRustExpr(source, ls.value, rec_buf[0..rec_len], w);
                 try w.writeAll(";\n");
             }
             const last_st = fs.body.stmts[fs.body.stmts.len - 1].assign_stmt;
             try w.print("            {s}[{s}] = ", .{ slice_name, idx_name });
-            try emitInlinedRustExpr(source, last_st.value, w);
+            try emitInlinedRustExpr(source, last_st.value, rec_buf[0..rec_len], w);
             try w.writeAll(";\n        }\n");
+        },
+        .slice_fold => {
+            const elem_ty = fd.params[0].ty.?.slice.elem;
+            const elem_rec: ?*const LiftRecordInfo = if (recordTypeNameExpr(source, elem_ty)) |rname|
+                findLiftRecord(records, rname)
+            else
+                null;
+            const acc_let = fd.body.stmts[0].let_stmt;
+            const acc_name = acc_let.pattern.ident.name.slice(source);
+            try w.print("        let mut {s}", .{acc_name});
+            if (fd.ret) |rt| {
+                try w.writeAll(": ");
+                try emitRustAstScalarType(source, rt, w);
+            }
+            try w.writeAll(" = ");
+            try emitInlinedRustExpr(source, acc_let.value, rec_buf[0..rec_len], w);
+            try w.writeAll(";\n");
+
+            const fs = fd.body.stmts[1].for_stmt;
+            const slice_name = fd.params[0].name.slice(source);
+            const idx_name = fs.pattern.ident.name.slice(source);
+            try w.print("        for {s} in 0..{s}.len() {{\n", .{ idx_name, slice_name });
+            const let_count = if (fs.body.tail != null) fs.body.stmts.len else fs.body.stmts.len - 1;
+            for (fs.body.stmts[0..let_count]) |st| {
+                const ls = st.let_stmt;
+                const vname = ls.pattern.ident.name.slice(source);
+                if (elem_rec != null and ls.value.* == .index and rec_len < rec_buf.len) {
+                    rec_buf[rec_len] = .{ .var_name = vname, .rec = elem_rec.? };
+                    rec_len += 1;
+                    try w.print("            let {s} = &{s}[{s}];\n", .{ vname, slice_name, idx_name });
+                } else {
+                    try w.print("            let {s} = ", .{vname});
+                    try emitInlinedRustExpr(source, ls.value, rec_buf[0..rec_len], w);
+                    try w.writeAll(";\n");
+                }
+            }
+            const last_st: ast.Stmt = if (fs.body.tail) |t|
+                .{ .expr_stmt = .{ .span = t.getSpan(), .attrs = &.{}, .expr = t, .has_semi = false } }
+            else
+                fs.body.stmts[fs.body.stmts.len - 1];
+            try emitAccUpdateStmt(source, last_st, acc_name, rec_buf[0..rec_len], "            ", w);
+            try w.print("        }}\n        {s}\n", .{acc_name});
         },
     }
 }
@@ -1314,6 +1703,7 @@ fn scanBlockCalls(
 pub fn collectInlinedRustCallbacks(
     alloc: std.mem.Allocator,
     tree: *const ast.Ast,
+    records: []const LiftRecordInfo,
 ) ![]const InlinedRustCbSpec {
     var out: std.ArrayList(InlinedRustCbSpec) = .empty;
     for (tree.module.decls) |decl| {
@@ -1346,16 +1736,207 @@ pub fn collectInlinedRustCallbacks(
                 const cb_fd = d3.kind.fn_decl;
                 if (!cb_fd.has_body) continue;
                 if (!std.mem.eql(u8, cb_fd.name.slice(tree.source), cb_name)) continue;
-                if (classifyInlineableCallback(alloc, tree.source, cb_fd)) |kind| {
+                if (classifyInlineableCallback(alloc, tree.source, cb_fd, records)) |kind| {
                     try out.append(alloc, .{
                         .ext_fn_name = ext_name,
                         .param_idx = pi,
                         .cb_name = cb_name,
                         .cb_decl = cb_fd,
                         .kind = kind,
+                        .records = records,
                     });
                 }
                 break;
+            }
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn isExprVerifiedUtf8(
+    source: []const u8,
+    expr: *const ast.Expr,
+    verified_locals: []const []const u8,
+) bool {
+    switch (expr.*) {
+        .string_lit => return true,
+        .ident => |sp| return containsStr(verified_locals, sp.slice(source)),
+        .call => |c| {
+            if (c.callee.* == .field and c.callee.field.target.* == .ident and
+                std.mem.eql(u8, c.callee.field.target.ident.slice(source), "str"))
+            {
+                const method = c.callee.field.name.slice(source);
+                if (std.mem.eql(u8, method, "concat") and c.args.len == 2) {
+                    return isExprVerifiedUtf8(source, c.args[0].value, verified_locals) and
+                        isExprVerifiedUtf8(source, c.args[1].value, verified_locals);
+                }
+                if (std.mem.eql(u8, method, "repeat") and c.args.len == 2) {
+                    return isExprVerifiedUtf8(source, c.args[0].value, verified_locals);
+                }
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn removeStr(list: *std.ArrayList([]const u8), target: []const u8) void {
+    var i: usize = 0;
+    while (i < list.items.len) {
+        if (std.mem.eql(u8, list.items[i], target)) {
+            _ = list.orderedRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn scanUtf8ExprCalls(
+    source: []const u8,
+    expr: *const ast.Expr,
+    verified_locals: []const []const u8,
+    ext_name: []const u8,
+    param_idx: usize,
+    call_count: *usize,
+    all_verified: *bool,
+) void {
+    if (!all_verified.*) return;
+    switch (expr.*) {
+        .call => |c| {
+            var callee_match = false;
+            if (c.callee.* == .ident and std.mem.eql(u8, c.callee.ident.slice(source), ext_name)) {
+                callee_match = true;
+            } else if (c.callee.* == .field and std.mem.eql(u8, c.callee.field.name.slice(source), ext_name)) {
+                callee_match = true;
+            }
+            if (callee_match) {
+                call_count.* += 1;
+                if (param_idx >= c.args.len or !isExprVerifiedUtf8(source, c.args[param_idx].value, verified_locals)) {
+                    all_verified.* = false;
+                    return;
+                }
+            }
+            scanUtf8ExprCalls(source, c.callee, verified_locals, ext_name, param_idx, call_count, all_verified);
+            for (c.args) |a| {
+                scanUtf8ExprCalls(source, a.value, verified_locals, ext_name, param_idx, call_count, all_verified);
+            }
+        },
+        .binary => |b| {
+            scanUtf8ExprCalls(source, b.left, verified_locals, ext_name, param_idx, call_count, all_verified);
+            scanUtf8ExprCalls(source, b.right, verified_locals, ext_name, param_idx, call_count, all_verified);
+        },
+        .unary => |u| scanUtf8ExprCalls(source, u.operand, verified_locals, ext_name, param_idx, call_count, all_verified),
+        .cast => |c| scanUtf8ExprCalls(source, c.expr, verified_locals, ext_name, param_idx, call_count, all_verified),
+        .field => |f| scanUtf8ExprCalls(source, f.target, verified_locals, ext_name, param_idx, call_count, all_verified),
+        .index => |ix| {
+            scanUtf8ExprCalls(source, ix.target, verified_locals, ext_name, param_idx, call_count, all_verified);
+            scanUtf8ExprCalls(source, ix.idx, verified_locals, ext_name, param_idx, call_count, all_verified);
+        },
+        .if_expr => |ie| {
+            scanUtf8ExprCalls(source, ie.cond, verified_locals, ext_name, param_idx, call_count, all_verified);
+            scanUtf8BlockCalls(source, ie.then_block, verified_locals, ext_name, param_idx, call_count, all_verified);
+            if (ie.else_branch) |eb| scanUtf8ExprCalls(source, eb, verified_locals, ext_name, param_idx, call_count, all_verified);
+        },
+        .block => |b| scanUtf8BlockCalls(source, b, verified_locals, ext_name, param_idx, call_count, all_verified),
+        else => {},
+    }
+}
+
+fn scanUtf8BlockCalls(
+    source: []const u8,
+    blk: ast.Block,
+    outer_verified: []const []const u8,
+    ext_name: []const u8,
+    param_idx: usize,
+    call_count: *usize,
+    all_verified: *bool,
+) void {
+    var buf: [64][]const u8 = undefined;
+    var local_list: std.ArrayList([]const u8) = .empty;
+    var arena_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
+    const local_alloc = fba.allocator();
+    _ = &buf;
+    for (outer_verified) |ov| local_list.append(local_alloc, ov) catch {};
+
+    for (blk.stmts) |st| {
+        switch (st) {
+            .let_stmt => |ls| {
+                scanUtf8ExprCalls(source, ls.value, local_list.items, ext_name, param_idx, call_count, all_verified);
+                if (ls.pattern.* == .ident and isExprVerifiedUtf8(source, ls.value, local_list.items)) {
+                    local_list.append(local_alloc, ls.pattern.ident.name.slice(source)) catch {};
+                }
+            },
+            .assign_stmt => |as| {
+                scanUtf8ExprCalls(source, as.value, local_list.items, ext_name, param_idx, call_count, all_verified);
+                if (as.target.* == .ident) {
+                    const nm = as.target.ident.slice(source);
+                    if (!isExprVerifiedUtf8(source, as.value, local_list.items)) {
+                        removeStr(&local_list, nm);
+                    }
+                }
+            },
+            .return_stmt => |rs| if (rs.value) |v| scanUtf8ExprCalls(source, v, local_list.items, ext_name, param_idx, call_count, all_verified),
+            .expr_stmt => |es| scanUtf8ExprCalls(source, es.expr, local_list.items, ext_name, param_idx, call_count, all_verified),
+            .while_stmt => |ws| {
+                scanUtf8ExprCalls(source, ws.cond, local_list.items, ext_name, param_idx, call_count, all_verified);
+                scanUtf8BlockCalls(source, ws.body, local_list.items, ext_name, param_idx, call_count, all_verified);
+            },
+            .for_stmt => |fs| {
+                scanUtf8ExprCalls(source, fs.iter, local_list.items, ext_name, param_idx, call_count, all_verified);
+                scanUtf8BlockCalls(source, fs.body, local_list.items, ext_name, param_idx, call_count, all_verified);
+            },
+            else => {},
+        }
+    }
+    if (blk.tail) |t| scanUtf8ExprCalls(source, t, local_list.items, ext_name, param_idx, call_count, all_verified);
+}
+
+fn isLocalBridgeExternalAttr(source: []const u8, decl: ast.Decl) bool {
+    for (decl.attrs) |a| {
+        if (!std.mem.eql(u8, a.name.slice(source), "external")) continue;
+        if (a.payload != .args or a.payload.args.len == 0) continue;
+        const args = a.payload.args;
+        const lang = switch (args[0].*) {
+            .ident => |sp| sp.slice(source),
+            .string_lit => |sp| std.mem.trim(u8, sp.slice(source), "\""),
+            else => "",
+        };
+        if (!std.mem.eql(u8, lang, "rust")) continue;
+        if (args.len <= 2) return true;
+        const tgt = switch (args[1].*) {
+            .string_lit => |sp| std.mem.trim(u8, sp.slice(source), "\""),
+            .ident, .upper_ident => |sp| sp.slice(source),
+            else => "",
+        };
+        if (std.mem.eql(u8, tgt, "self") or std.mem.eql(u8, tgt, "bridge")) return true;
+    }
+    return false;
+}
+
+pub fn collectVerifiedUtf8RustStrs(
+    alloc: std.mem.Allocator,
+    tree: *const ast.Ast,
+) ![]const Utf8VerifiedStrSpec {
+    var out: std.ArrayList(Utf8VerifiedStrSpec) = .empty;
+    for (tree.module.decls) |decl| {
+        if (decl.kind != .fn_decl) continue;
+        if (!isLocalBridgeExternalAttr(tree.source, decl)) continue;
+        const ext_fd = decl.kind.fn_decl;
+        const ext_name = ext_fd.name.slice(tree.source);
+        for (ext_fd.params, 0..) |p, pi| {
+            if (!isStringTypeExpr(tree.source, p.ty)) continue;
+            var call_count: usize = 0;
+            var all_verified = true;
+            for (tree.module.decls) |d2| {
+                if (d2.kind != .fn_decl) continue;
+                const fd2 = d2.kind.fn_decl;
+                if (fd2.has_body) {
+                    scanUtf8BlockCalls(tree.source, fd2.body, &.{}, ext_name, pi, &call_count, &all_verified);
+                }
+            }
+            if (call_count > 0 and all_verified) {
+                try out.append(alloc, .{ .ext_fn_name = ext_name, .param_idx = pi });
             }
         }
     }

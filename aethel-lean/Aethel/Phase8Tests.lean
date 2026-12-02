@@ -244,15 +244,36 @@ private def runRustInteropPerfTests : IO Unit := do
   let badLits : List PackedFlagLit := [.pos ⟨0, by decide⟩, .neg ⟨0, by decide⟩]
   require "contradictory flags rejected" (compileBitmask badLits == none)
 
-  let cbMIR := "mir_version 1\ninlined_rust_cb reduce_word scalar\ninlined_rust_cb fma_chunk slice_map\n"
+  let cbMIR := "mir_version 1\ninlined_rust_cb reduce_word scalar\ninlined_rust_cb fma_chunk slice_map\ninlined_rust_cb check_pkt record_mask\ninlined_rust_cb fold_pkts slice_fold\nutf8_str bench_regex 0\n"
   match validateMIRText cbMIR with
   | .ok _ => pure ()
-  | .error e => throw <| IO.userError s!"expected valid inlined_rust_cb MIR, got error: {e}"
+  | .error e => throw <| IO.userError s!"expected valid inlined_rust_cb/utf8_str MIR, got error: {e}"
 
   let badCbMIR := "mir_version 1\ninlined_rust_cb bad_fn unknown_kind\n"
   match validateMIRText badCbMIR with
   | .ok _ => throw <| IO.userError "expected invalid inlined_rust_cb kind to fail"
   | .error _ => pure ()
+
+  let validUtf8Expr : Utf8ProvenanceExpr :=
+    .repeatStr (.concat (.verifiedLit [0x49, 0x4E, 0x46, 0x4F]) (.verifiedLit [0xC3, 0xA9])) 4
+  require "UTF-8 provenance accepts concat+repeat of valid UTF-8"
+    (checkUtf8Provenance validUtf8Expr && isValidUtf8Bytes (evalUtf8ProvenanceExpr validUtf8Expr))
+
+  let badSliceUtf8Expr : Utf8ProvenanceExpr :=
+    .rawSlice (.verifiedLit [0xC3, 0xA9]) 0 1
+  require "UTF-8 provenance rejects mid-codepoint rawSlice"
+    (!checkUtf8Provenance badSliceUtf8Expr && !isValidUtf8Bytes (evalUtf8ProvenanceExpr badSliceUtf8Expr))
+
+  match lowerExtendedCallback (.recordMaskBranch lits (.constU64 42) (.constU64 7)) with
+  | some rk =>
+    require "recordMaskBranch evaluates identically on matching packed byte"
+      (evalExtendedRecordMask (fun _ => 0) (fun _ => 0) 0b00000101#8 rk == some 42)
+    require "recordMaskBranch evaluates identically on non-matching packed byte"
+      (evalExtendedRecordMask (fun _ => 0) (fun _ => 0) 0b00000111#8 rk == some 7)
+  | none => throw <| IO.userError "expected recordMaskBranch to compile"
+
+  require "impure slice fold rejected from callback specialization"
+    (lowerExtendedCallback .impureSliceEscape == none)
 
 def run : IO Unit := do
   runDynamicMemoryTests

@@ -259,3 +259,83 @@ test "4. rust_lift: callback specialization, bitmask fusion, @layout(auto) SoA +
     try std.testing.expect(std.mem.indexOf(u8, rust_txt, "+ Send + Sync") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust_txt, "pub fn matches_mask(") != null);
 }
+
+test "6. rust_lift: UTF-8 provenance gates from_utf8_unchecked and slice_fold specializes bit_packed_iso callbacks" {
+    const alloc = std.testing.allocator;
+    const source: [:0]const u8 =
+        \\import std/str
+        \\
+        \\@derive(rust, "PartialEq", "Debug")
+        \\pub type Packet {
+        \\  pub urgent: bool,
+        \\  pub encrypted: bool,
+        \\  pub compressed: bool,
+        \\  pub ack_req: bool,
+        \\  pub traced: bool,
+        \\  pub payload: u32,
+        \\}
+        \\
+        \\@external(rust, "self", "scan_verified")
+        \\pub fn scan_verified(text: String) -> u64
+        \\
+        \\@external(rust, "self", "scan_sliced")
+        \\pub fn scan_sliced(text: String) -> u64
+        \\
+        \\@external(rust, "self", "stream_packets")
+        \\pub fn stream_packets(batch_cb: fn([Packet]) -> u64) -> u64
+        \\
+        \\pub fn fold_packets(batch: [Packet]) -> u64 {
+        \\  let mut acc: u64 = 0
+        \\  for i in 0..batch.len {
+        \\    let p = batch[i]
+        \\    if p.urgent && p.encrypted && !p.compressed && p.ack_req && p.traced {
+        \\      acc = acc +% (p.payload as u64)
+        \\    } else {
+        \\      acc = acc +% 1
+        \\    }
+        \\  }
+        \\  acc
+        \\}
+        \\
+        \\pub fn main() -> i32 {
+        \\  let verified = str.repeat("INFO:ok=200\n", 4)
+        \\  let sliced = str.slice_bytes(verified, 0, 4)
+        \\  let a = scan_verified(verified)
+        \\  let b = scan_sliced(sliced)
+        \\  let c = stream_packets(fold_packets)
+        \\  if (a +% b +% c) >= 0 { 0 } else { 1 }
+        \\}
+    ;
+
+    var tree = try parser.parse(alloc, source);
+    defer tree.deinit();
+    try std.testing.expect(!tree.hasErrors());
+
+    var checked = try sema.analyzeWithModulesAndManifest(alloc, &tree, &.{}, 0, null, null);
+    defer checked.deinit();
+    try std.testing.expect(!checked.hasErrors());
+
+    var mir_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer mir_buf.deinit();
+    try mir.emitMir(&checked, &mir_buf.writer);
+    const mir_txt = mir_buf.written();
+    try std.testing.expect(std.mem.indexOf(u8, mir_txt, "utf8_str scan_verified 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_txt, "utf8_str scan_sliced 0\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_txt, "inlined_rust_cb fold_packets slice_fold\n") != null);
+
+    var rust_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer rust_buf.deinit();
+    try rust_ffi.emitRustAdapter(&tree, &checked, null, &rust_buf.writer);
+    const rust_txt = rust_buf.written();
+
+    const verified_pos = std.mem.indexOf(u8, rust_txt, "ext_self__scan_verified(").?;
+    const sliced_pos = std.mem.indexOf(u8, rust_txt, "ext_self__scan_sliced(").?;
+    const verified_fn = rust_txt[verified_pos..sliced_pos];
+    const sliced_fn = rust_txt[sliced_pos..];
+    try std.testing.expect(std.mem.indexOf(u8, verified_fn, "core::str::from_utf8_unchecked(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, verified_fn, "core::str::from_utf8(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sliced_fn, "core::str::from_utf8(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sliced_fn, "core::str::from_utf8_unchecked(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust_txt, "fn __aethel_inline_cb_0(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rust_txt, "p.matches_mask(0x") != null);
+}

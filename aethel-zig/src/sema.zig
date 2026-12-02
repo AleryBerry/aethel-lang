@@ -655,6 +655,7 @@ pub const CheckedModule = struct {
     use_result_types: std.AutoHashMapUnmanaged(*const ast.Stmt, *const Ty) = .empty,
     std_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, StdIntrinsicCall) = .empty,
     inlined_rust_cbs: []const rust_lift.InlinedRustCbSpec = &.{},
+    utf8_rust_strs: []const rust_lift.Utf8VerifiedStrSpec = &.{},
 
     pub fn deinit(self: *CheckedModule) void {
         self.arena.deinit();
@@ -942,6 +943,7 @@ const Analyzer = struct {
     call_type_args: std.AutoHashMapUnmanaged(*const ast.Expr, []const *const Ty) = .empty,
     std_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, StdIntrinsicCall) = .empty,
     inlined_rust_cbs: []const rust_lift.InlinedRustCbSpec = &.{},
+    utf8_rust_strs: []const rust_lift.Utf8VerifiedStrSpec = &.{},
     trait_defs: std.ArrayList(TraitDef) = .empty,
     instance_defs: std.ArrayList(InstanceDef) = .empty,
     foreign_contracts: std.ArrayList(ForeignContract) = .empty,
@@ -11887,7 +11889,42 @@ pub fn analyzeWithModulesManifestAndRust(
         };
     }
 
-    const inlined_cbs = try rust_lift.collectInlinedRustCallbacks(alloc, tree);
+    const lift_recs = try alloc.alloc(rust_lift.LiftRecordInfo, records.len);
+    for (records, 0..) |rec, ri| {
+        var min_b: usize = std.math.maxInt(usize);
+        for (rec.record_layout.fields) |fp| {
+            if (fp.bit_offset != null and fp.byte_offset < min_b) {
+                min_b = fp.byte_offset;
+            }
+        }
+        const pack_base: usize = if (min_b == std.math.maxInt(usize)) 0 else min_b;
+        var has_packed = false;
+        const lf_fields = try alloc.alloc(rust_lift.LiftFieldInfo, rec.fields.len);
+        for (rec.fields, 0..) |rf, fi| {
+            const fp = if (fi < rec.record_layout.fields.len) rec.record_layout.fields[fi] else null;
+            const is_p = if (fp) |fpx| fpx.bit_offset != null else false;
+            if (is_p) has_packed = true;
+            const rel_bit: usize = if (fp) |fpx|
+                if (fpx.bit_offset) |bo| (fpx.byte_offset - pack_base) * 8 + bo else 0
+            else
+                0;
+            lf_fields[fi] = .{
+                .name = rf.name,
+                .is_bool = rf.ty.* == .bool,
+                .is_packed = is_p,
+                .rel_bit = rel_bit,
+            };
+        }
+        lift_recs[ri] = .{
+            .name = rec.local_name,
+            .is_bit_packed_iso = rec.rust_lift_strategy != null and rec.rust_lift_strategy.? == .bit_packed_iso,
+            .pack_len = if (has_packed) 1 else 0,
+            .fields = lf_fields,
+        };
+    }
+
+    const inlined_cbs = try rust_lift.collectInlinedRustCallbacks(alloc, tree, lift_recs);
+    const utf8_strs = try rust_lift.collectVerifiedUtf8RustStrs(alloc, tree);
 
     return .{
         .arena = arena,
@@ -11921,5 +11958,6 @@ pub fn analyzeWithModulesManifestAndRust(
         .use_result_types = az.use_result_types,
         .std_intrinsic_calls = az.std_intrinsic_calls,
         .inlined_rust_cbs = inlined_cbs,
+        .utf8_rust_strs = utf8_strs,
     };
 }

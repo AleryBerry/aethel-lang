@@ -1151,3 +1151,15 @@ import Aethel.LitmusCorpus
 #print axioms Aethel.RustInteropPerf.soa_touched_bytes_strictly_less
 #print axioms Aethel.MIRValidator.validateInlinedCb_sound
 #print axioms Aethel.MIRValidator.validateInlinedCbs_sound
+#print axioms Aethel.MIRValidator.validateUtf8Str_sound
+#print axioms Aethel.MIRValidator.validateUtf8Strs_sound
+#print axioms Aethel.RustInteropPerf.utf8_append_closed
+#print axioms Aethel.RustInteropPerf.utf8_repeat_closed
+#print axioms Aethel.RustInteropPerf.checkUtf8Provenance_sound
+#print axioms Aethel.RustInteropPerf.mid_codepoint_slice_breaks_utf8_counterexample
+#print axioms Aethel.RustInteropPerf.lowerRecordMaskCallback_sound
+#print axioms Aethel.RustInteropPerf.lowerSliceFoldKernel_sound
+#print axioms Aethel.RustInteropPerf.impure_slice_fold_rejected
+#print axioms Aethel.RustInteropPerf.chunked_stream_fold_equiv
+#print axioms Aethel.RustInteropPerf.chunk_sync_ops_strictly_less
+#print axioms Aethel.RustInteropPerf.packed_batch_bytes_strictly_less

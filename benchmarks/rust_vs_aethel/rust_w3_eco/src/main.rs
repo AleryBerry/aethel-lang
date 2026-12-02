@@ -58,12 +58,50 @@ fn reduce_word_rs(bits: u32) -> u64 {
     (bits as u64).wrapping_mul(3).wrapping_add(1)
 }
 
-fn on_tokio_msg_rs(v: u32) -> u64 {
-    (v as u64).wrapping_mul(3).wrapping_add(1)
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AsyncPacket {
+    urgent: bool,
+    encrypted: bool,
+    compressed: bool,
+    ack_req: bool,
+    traced: bool,
+    idempotent: bool,
+    region: u8,
+    shard: u16,
+    payload: u32,
 }
 
-fn on_regex_cap_rs(lvl: &str, code: u32) -> u64 {
-    (lvl.len() as u64).wrapping_mul(1000).wrapping_add(code as u64)
+#[derive(Clone, Copy)]
+struct LogEntry {
+    severity: u8,
+    flags: u8,
+    lvl_len: u16,
+    mod_len: u16,
+    pad_tag: u16,
+    code: u32,
+    line_seq: u64,
+    byte_off: u64,
+}
+
+fn on_tokio_batch_rs(batch: &[AsyncPacket]) -> u64 {
+    let mut acc: u64 = 0;
+    for pkt in batch.iter() {
+        if pkt.urgent && pkt.encrypted && !pkt.compressed && pkt.ack_req && pkt.traced {
+            acc = acc
+                .wrapping_add(pkt.payload as u64)
+                .wrapping_add(pkt.shard as u64);
+        } else {
+            acc = acc.wrapping_add(pkt.region as u64);
+        }
+    }
+    acc
+}
+
+fn on_regex_entry_rs(sev: u8, llen: u16, code: u32) -> u64 {
+    (sev as u64)
+        .wrapping_mul(10000)
+        .wrapping_add((llen as u64).wrapping_mul(1000))
+        .wrapping_add(code as u64)
 }
 
 fn bench_serde(events: &[TelemetryEvent], passes: u32) -> (u64, f64) {
@@ -112,28 +150,37 @@ fn bench_rayon(particles: &mut [SimParticle]) -> (u64, f64) {
     (black_box(sum), t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn bench_tokio(msgs_per_producer: u32) -> (u64, f64) {
+fn bench_tokio(packets: &[AsyncPacket], passes: u32) -> (u64, f64) {
     let t0 = Instant::now();
+    let shared: std::sync::Arc<[AsyncPacket]> = std::sync::Arc::from(packets);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
     let total = rt.block_on(async move {
-        let (tx, mut rx) = mpsc::channel::<u32>(256);
+        let (tx, mut rx) = mpsc::channel::<[AsyncPacket; 64]>(256);
         let mut handles = Vec::with_capacity(4);
-        for p in 0u32..4 {
+        let chunk_len = shared.len() / 4;
+        for p in 0usize..4 {
             let ptx = tx.clone();
+            let s = std::sync::Arc::clone(&shared);
             handles.push(tokio::spawn(async move {
-                for k in 0..msgs_per_producer {
-                    ptx.send(p * 1000 + k).await.expect("send");
+                let sub = &s[p * chunk_len..(p + 1) * chunk_len];
+                for _ in 0..passes {
+                    let mut base = 0usize;
+                    while base + 64 <= sub.len() {
+                        let frame: [AsyncPacket; 64] = std::array::from_fn(|j| sub[base + j]);
+                        ptx.send(frame).await.expect("send");
+                        base += 64;
+                    }
                 }
             }));
         }
         drop(tx);
         let mut acc: u64 = 0;
-        while let Some(v) = rx.recv().await {
-            acc = acc.wrapping_add(on_tokio_msg_rs(v));
+        while let Some(frame) = rx.recv().await {
+            acc = acc.wrapping_add(on_tokio_batch_rs(&frame));
         }
         for h in handles {
             h.await.expect("join");
@@ -143,16 +190,34 @@ fn bench_tokio(msgs_per_producer: u32) -> (u64, f64) {
     (black_box(total), t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn bench_regex(log_text: &str) -> (u64, f64) {
+fn bench_regex(log_text: &str, entries: &mut [LogEntry], passes: u32) -> (u64, f64) {
     let t0 = Instant::now();
     let set = RegexSet::new([r"ERROR", r"WARN", r"code=\d+"]).expect("regex set");
     let re = Regex::new(r"(?P<lvl>INFO|WARN|ERROR):(?P<mod>[a-z_]+)=(?P<code>\d+)").expect("regex");
     let set_hits = set.matches(log_text).into_iter().count() as u64;
-    let mut acc = set_hits;
+    let mut count = 0usize;
     for cap in re.captures_iter(log_text) {
+        if count >= entries.len() {
+            break;
+        }
         let lvl = cap.name("lvl").map(|m| m.as_str()).unwrap_or("");
+        let sev: u8 = match lvl.as_bytes().first().copied().unwrap_or(0) {
+            b'E' => 3,
+            b'W' => 2,
+            _ => 1,
+        };
         let code: u32 = cap["code"].parse().unwrap_or(0);
-        acc = acc.wrapping_add(on_regex_cap_rs(lvl, code));
+        entries[count].severity = sev;
+        entries[count].lvl_len = lvl.len() as u16;
+        entries[count].code = code;
+        count += 1;
+    }
+    let mut acc = set_hits;
+    for p in 0..passes {
+        for e in entries[..count].iter_mut() {
+            e.code = e.code.wrapping_add(p & 3);
+            acc = acc.wrapping_add(on_regex_entry_rs(e.severity, e.lvl_len, e.code));
+        }
     }
     (black_box(acc), t0.elapsed().as_secs_f64() * 1000.0)
 }
@@ -212,11 +277,38 @@ fn main() {
     }
     let (rayon_sum, rayon_ms) = bench_rayon(&mut particles);
 
-    let (tokio_sum, tokio_ms) = bench_tokio(2000);
+    let mut packets = Vec::with_capacity(256_000);
+    for i in 0u32..256_000 {
+        packets.push(AsyncPacket {
+            urgent: (i & 1) == 0,
+            encrypted: (i & 2) == 0,
+            compressed: (i & 4) != 0,
+            ack_req: true,
+            traced: (i & 8) == 0,
+            idempotent: (i & 16) != 0,
+            region: (i & 7) as u8,
+            shard: (i & 1023) as u16,
+            payload: i.wrapping_mul(5).wrapping_add(3),
+        });
+    }
+    let (tokio_sum, tokio_ms) = bench_tokio(&packets, 4);
 
     let unit = "INFO:render=200 WARN:audio=404 ERROR:ecs=500 INFO:io=101\n";
-    let log_text = unit.repeat(2500);
-    let (regex_sum, regex_ms) = bench_regex(&log_text);
+    let log_text = unit.repeat(20_000);
+    let mut log_entries = vec![
+        LogEntry {
+            severity: 0,
+            flags: 0,
+            lvl_len: 0,
+            mod_len: 0,
+            pad_tag: 0,
+            code: 0,
+            line_seq: 0,
+            byte_off: 0,
+        };
+        80_000
+    ];
+    let (regex_sum, regex_ms) = bench_regex(&log_text, &mut log_entries, 24);
 
     let total_sum = serde_sum
         .wrapping_add(bytemuck_sum)

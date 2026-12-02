@@ -101,8 +101,14 @@ pub fn emitMir(checked: *const sema.CheckedModule, writer: *Io.Writer) Io.Writer
         const kind_tok = switch (ic.kind) {
             .scalar => "scalar",
             .slice_map => "slice_map",
+            .record_mask => "record_mask",
+            .slice_fold => "slice_fold",
         };
         try writer.print("inlined_rust_cb {s} {s}\n", .{ ic.cb_name, kind_tok });
+    }
+
+    for (checked.utf8_rust_strs) |us| {
+        try writer.print("utf8_str {s} {d}\n", .{ us.ext_fn_name, us.param_idx });
     }
 
     for (checked.collections) |col| {

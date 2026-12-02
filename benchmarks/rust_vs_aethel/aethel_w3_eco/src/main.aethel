@@ -1,6 +1,6 @@
 import std/vec
 import std/str
-import models.{TelemetryEvent}
+import models.{TelemetryEvent, AsyncPacket}
 
 @layout(auto)
 pub type RichVertex {
@@ -25,6 +25,18 @@ pub type SimParticle {
   pub epoch: u64,
 }
 
+@layout(auto)
+pub type LogEntry {
+  pub severity: u8,
+  pub flags: u8,
+  pub lvl_len: u16,
+  pub mod_len: u16,
+  pub pad_tag: u16,
+  pub code: u32,
+  pub line_seq: u64,
+  pub byte_off: u64,
+}
+
 @external(rust, "self", "bench_serde")
 pub fn bench_serde(events: [TelemetryEvent], passes: u32) -> u64
 
@@ -39,10 +51,15 @@ pub fn bench_rayon(
 ) -> u64
 
 @external(rust, "self", "bench_tokio")
-pub fn bench_tokio(msgs_per_producer: u32, on_msg: fn(u32) -> u64) -> u64
+pub fn bench_tokio(packets: [AsyncPacket], passes: u32, on_batch: fn([AsyncPacket]) -> u64) -> u64
 
 @external(rust, "self", "bench_regex")
-pub fn bench_regex(log_text: String, on_cap: fn(String, u32) -> u64) -> u64
+pub fn bench_regex(
+  log_text: String,
+  q: Collection(LogEntry) ~> mut .{ severity, lvl_len, code },
+  passes: u32,
+  on_entry: fn(u8, u16, u32) -> u64,
+) -> u64
 
 pub fn fma_chunk(xs: [mut f32]) {
   for i in 0..xs.len {
@@ -55,15 +72,21 @@ pub fn reduce_word(bits: u32) -> u64 {
   w *% 3 +% 1
 }
 
-pub fn on_tokio_msg(v: u32) -> u64 {
-  let w = v as u64
-  w *% 3 +% 1
+pub fn on_tokio_batch(batch: [AsyncPacket]) -> u64 {
+  let mut acc: u64 = 0
+  for i in 0..batch.len {
+    let pkt = batch[i]
+    if pkt.urgent && pkt.encrypted && !pkt.compressed && pkt.ack_req && pkt.traced {
+      acc = acc +% (pkt.payload as u64) +% (pkt.shard as u64)
+    } else {
+      acc = acc +% (pkt.region as u64)
+    }
+  }
+  acc
 }
 
-pub fn on_regex_cap(lvl: String, code: u32) -> u64 {
-  let l64 = lvl.len as u64
-  let c64 = code as u64
-  l64 *% 1000 +% c64
+pub fn on_regex_entry(sev: u8, llen: u16, code: u32) -> u64 {
+  (sev as u64) *% 10000 +% (llen as u64) *% 1000 +% (code as u64)
 }
 
 pub fn main() -> i32 {
@@ -119,11 +142,40 @@ pub fn main() -> i32 {
   }
   let rayon_sum = bench_rayon(vec.as_collection(particles), fma_chunk, reduce_word)
 
-  let tokio_sum = bench_tokio(2000, on_tokio_msg)
+  let mut packets: Vec(AsyncPacket) = vec.with_capacity(256000)
+  for i in 0..256000 {
+    let iu = i as u32
+    vec.push(packets, AsyncPacket {
+      urgent: (iu & 1) == 0,
+      encrypted: (iu & 2) == 0,
+      compressed: (iu & 4) != 0,
+      ack_req: true,
+      traced: (iu & 8) == 0,
+      idempotent: (iu & 16) != 0,
+      region: (iu & 7) as u8,
+      shard: (iu & 1023) as u16,
+      payload: iu *% 5 +% 3,
+    })
+  }
+  let tokio_sum = bench_tokio(vec.as_slice(packets), 4, on_tokio_batch)
 
   let unit = "INFO:render=200 WARN:audio=404 ERROR:ecs=500 INFO:io=101\n"
-  let log_text = str.repeat(unit, 2500)
-  let regex_sum = bench_regex(log_text, on_regex_cap)
+  let log_text = str.repeat(unit, 20000)
+  let mut log_entries: Vec(LogEntry) = vec.with_capacity(80000)
+  for i in 0..80000 {
+    let _ = i
+    vec.push(log_entries, LogEntry {
+      severity: 0,
+      flags: 0,
+      lvl_len: 0,
+      mod_len: 0,
+      pad_tag: 0,
+      code: 0,
+      line_seq: 0,
+      byte_off: 0,
+    })
+  }
+  let regex_sum = bench_regex(log_text, vec.as_collection(log_entries), 24, on_regex_entry)
 
   let total = serde_sum +% bytemuck_sum +% rayon_sum +% tokio_sum +% regex_sum
   println("w3_aethel_eco checksum=", total)

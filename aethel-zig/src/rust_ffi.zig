@@ -864,7 +864,20 @@ fn emitExternCShimEntry(
         const pname = if (pi < ent.param_names.len) ent.param_names[pi] else "arg";
         const pty: ?*const sema.Ty = if (pi < ent.param_types.len) ent.param_types[pi] else null;
         if (pty != null and pty.?.* == .string) {
-            try writer.print("    let {s}: &str = if {s}_len == 0 {{ \"\" }} else {{ core::str::from_utf8(core::slice::from_raw_parts({s}_ptr, {s}_len)).expect(\"aethel: invalid UTF-8 string across FFI\") }};\n", .{ pname, pname, pname, pname });
+            var utf8_verified = false;
+            if (!ent.is_external_crate_call and ent.aethel_local_name.len > 0) {
+                for (checked.utf8_rust_strs) |us| {
+                    if (us.param_idx == pi and std.mem.eql(u8, us.ext_fn_name, ent.aethel_local_name)) {
+                        utf8_verified = true;
+                        break;
+                    }
+                }
+            }
+            if (utf8_verified) {
+                try writer.print("    let {s}: &str = if {s}_len == 0 {{ \"\" }} else {{ core::str::from_utf8_unchecked(core::slice::from_raw_parts({s}_ptr, {s}_len)) }};\n", .{ pname, pname, pname, pname });
+            } else {
+                try writer.print("    let {s}: &str = if {s}_len == 0 {{ \"\" }} else {{ core::str::from_utf8(core::slice::from_raw_parts({s}_ptr, {s}_len)).expect(\"aethel: invalid UTF-8 string across FFI\") }};\n", .{ pname, pname, pname, pname });
+            }
         } else if (pty != null and pty.?.* == .fn_ty) {
             const ft = pty.?.fn_ty;
             var matched_inline: ?rust_lift.InlinedRustCbSpec = null;
@@ -903,7 +916,7 @@ fn emitExternCShimEntry(
                     try emitRustABITy(checked, ft.ret, writer);
                 }
                 try writer.writeAll(" {\n");
-                try rust_lift.emitInlinedRustCallbackBody(source, ic.cb_decl, ic.kind, writer);
+                try rust_lift.emitInlinedRustCallbackBody(source, ic.cb_decl, ic.kind, ic.records, writer);
                 try writer.writeAll("    }\n");
                 try writer.print("    let {s} = __aethel_inline_cb_{d};\n", .{ pname, pi });
             } else {

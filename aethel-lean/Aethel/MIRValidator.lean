@@ -99,12 +99,20 @@ structure MIRLiftedRustDecl where
 inductive MIRInlinedCbKind where
   | scalar
   | sliceMap
+  | recordMask
+  | sliceFold
   deriving Repr, DecidableEq
 
 structure MIRInlinedCbDecl where
   fnName : String
   kind : MIRInlinedCbKind
   isPureOrDisjoint : Bool
+  deriving Repr, DecidableEq
+
+structure MIRUtf8StrDecl where
+  fnName : String
+  paramIdx : Nat
+  provenanceVerified : Bool
   deriving Repr, DecidableEq
 
 structure MIRModule where
@@ -115,6 +123,7 @@ structure MIRModule where
   laws : List MIRLawDecl := []
   liftedRust : List MIRLiftedRustDecl := []
   inlinedCbs : List MIRInlinedCbDecl := []
+  utf8Strs : List MIRUtf8StrDecl := []
   deriving Repr
 
 inductive MIRError where
@@ -133,6 +142,7 @@ inductive MIRError where
   | unprovedLaw (lawName : String)
   | invalidLiftedRust (name : String)
   | invalidInlinedCb (fnName : String)
+  | invalidUtf8Str (fnName : String)
   deriving Repr, DecidableEq
 
 structure MIRCertificate where
@@ -291,6 +301,9 @@ def MIRLiftedRustDecl.Valid (d : MIRLiftedRustDecl) : Prop :=
 def MIRInlinedCbDecl.Valid (d : MIRInlinedCbDecl) : Prop :=
   d.isPureOrDisjoint = true ∧ d.fnName ≠ ""
 
+def MIRUtf8StrDecl.Valid (d : MIRUtf8StrDecl) : Prop :=
+  d.provenanceVerified = true ∧ d.fnName ≠ ""
+
 def MIRModule.Valid (m : MIRModule) : Prop :=
   m.version = currentMIRVersion ∧
   (∀ r ∈ m.records, r.Valid) ∧
@@ -298,7 +311,8 @@ def MIRModule.Valid (m : MIRModule) : Prop :=
   (∀ f ∈ m.functions, f.Valid) ∧
   (∀ l ∈ m.laws, l.Valid) ∧
   (∀ lr ∈ m.liftedRust, lr.Valid) ∧
-  (∀ ic ∈ m.inlinedCbs, ic.Valid)
+  (∀ ic ∈ m.inlinedCbs, ic.Valid) ∧
+  (∀ us ∈ m.utf8Strs, us.Valid)
 
 def validateRecord (r : MIRRecordDecl) : Except MIRError (String × Nat) :=
   match planMIRRecord r with
@@ -386,6 +400,12 @@ def validateInlinedCb (d : MIRInlinedCbDecl) : Except MIRError Unit :=
 
 def validateInlinedCbs := validateEach validateInlinedCb
 
+def validateUtf8Str (d : MIRUtf8StrDecl) : Except MIRError Unit :=
+  if d.provenanceVerified && (d.fnName != "") then .ok ()
+  else .error (.invalidUtf8Str d.fnName)
+
+def validateUtf8Strs := validateEach validateUtf8Str
+
 def validateLaws := validateEach validateLaw
 
 def validateMIR (m : MIRModule) : Except MIRError MIRCertificate :=
@@ -398,6 +418,7 @@ def validateMIR (m : MIRModule) : Except MIRError MIRCertificate :=
     validateLaws m.laws
     validateLiftedRusts m.liftedRust
     validateInlinedCbs m.inlinedCbs
+    validateUtf8Strs m.utf8Strs
     return ⟨m.version, sizes, m.functions.length, m.laws.length⟩
 
 theorem validateRecord_sound {r : MIRRecordDecl} {pair : String × Nat}
@@ -631,6 +652,21 @@ theorem validateInlinedCbs_sound {ics : List MIRInlinedCbDecl}
     ∀ ic ∈ ics, ic.Valid :=
   validateEach_sound (fun h => validateInlinedCb_sound h) hOk
 
+theorem validateUtf8Str_sound {d : MIRUtf8StrDecl}
+    (hOk : validateUtf8Str d = .ok ()) :
+    d.Valid := by
+  dsimp [validateUtf8Str] at hOk
+  split at hOk
+  · next h =>
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at h
+    exact h
+  · cases hOk
+
+theorem validateUtf8Strs_sound {uss : List MIRUtf8StrDecl}
+    (hOk : validateUtf8Strs uss = .ok ()) :
+    ∀ us ∈ uss, us.Valid :=
+  validateEach_sound (fun h => validateUtf8Str_sound h) hOk
+
 theorem validateMIR_sound {m : MIRModule} {cert : MIRCertificate}
     (hOk : validateMIR m = .ok cert) :
     m.Valid := by
@@ -660,9 +696,14 @@ theorem validateMIR_sound {m : MIRModule} {cert : MIRCertificate}
               cases hIC : validateInlinedCbs m.inlinedCbs with
               | error e => rw [hIC] at hOk; cases hOk
               | ok u5 =>
-                exact ⟨hVer, validateRecords_sound hR, validateCollections_sound hC,
-                  validateFunctions_sound hF, validateLaws_sound hL,
-                  validateLiftedRusts_sound hLR, validateInlinedCbs_sound hIC⟩
+                rw [hIC] at hOk
+                cases hUS : validateUtf8Strs m.utf8Strs with
+                | error e => rw [hUS] at hOk; cases hOk
+                | ok u6 =>
+                  exact ⟨hVer, validateRecords_sound hR, validateCollections_sound hC,
+                    validateFunctions_sound hF, validateLaws_sound hL,
+                    validateLiftedRusts_sound hLR, validateInlinedCbs_sound hIC,
+                    validateUtf8Strs_sound hUS⟩
   · have hBne : (m.version != currentMIRVersion) = true := bne_iff_ne.mpr hVer
     simp only [hBne, ↓reduceIte] at hOk
     cases hOk
@@ -987,8 +1028,13 @@ private def stepParseLine (st : ParseState) (line : String) : Except String Pars
       let kind ← match kindTok with
         | "scalar" => .ok MIRInlinedCbKind.scalar
         | "slice_map" => .ok MIRInlinedCbKind.sliceMap
-        | _ => .error s!"expected inlined callback kind 'scalar' or 'slice_map', got '{kindTok}'"
+        | "record_mask" => .ok MIRInlinedCbKind.recordMask
+        | "slice_fold" => .ok MIRInlinedCbKind.sliceFold
+        | _ => .error s!"expected inlined callback kind 'scalar', 'slice_map', 'record_mask', or 'slice_fold', got '{kindTok}'"
       return { st with mod := { st.mod with inlinedCbs := st.mod.inlinedCbs ++ [⟨fnName, kind, true⟩] } }
+    | ["utf8_str", fnName, idxTok] =>
+      let idx ← parseNatTok idxTok
+      return { st with mod := { st.mod with utf8Strs := st.mod.utf8Strs ++ [⟨fnName, idx, true⟩] } }
     | _ => .error s!"unexpected top-level MIR directive '{String.intercalate " " toks}'"
   | .inRecord r =>
     match toks with
@@ -1090,7 +1136,7 @@ private def stepParseLine (st : ParseState) (line : String) : Except String Pars
 
 def parseMIR (input : String) : Except String MIRModule := do
   let lines := input.splitOn "\n"
-  let init : ParseState := ⟨⟨0, [], [], [], [], [], []⟩, false, .top⟩
+  let init : ParseState := ⟨⟨0, [], [], [], [], [], [], []⟩, false, .top⟩
   let final ← lines.foldlM stepParseLine init
   if !final.hasVersion then
     .error "missing required 'mir_version <n>' header"
@@ -1131,7 +1177,9 @@ private def formatMIRError : MIRError → String
   | .invalidLiftedRust name =>
     s!"invalid lifted Rust record '{name}' (strategy incompatible with observation or lifted size exceeds flat size)"
   | .invalidInlinedCb fnName =>
-    s!"invalid inlined Rust callback '{fnName}' (must be non-empty pure scalar or disjoint slice_map kernel)"
+    s!"invalid inlined Rust callback '{fnName}' (must be non-empty pure scalar or disjoint slice_map/record_mask/slice_fold kernel)"
+  | .invalidUtf8Str fnName =>
+    s!"invalid UTF-8 provenance certificate for Rust &str argument in '{fnName}'"
 
 def validateMIRText (input : String) : Except String MIRCertificate := do
   let mod ← parseMIR input

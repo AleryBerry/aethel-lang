@@ -1,10 +1,12 @@
 import Aethel.RustDataLifting
 import Aethel.IntInference
 import Aethel.CategoricalFusion
+import Aethel.CargoInterop
 
 namespace Aethel.RustInteropPerf
 
 open Aethel Aethel.Core Aethel.RustDataLifting Aethel.IntInference Aethel.CategoricalFusion
+open Aethel.CargoInterop
 
 /-!
 ## Library-Agnostic Rust Interop Performance Formalization
@@ -364,5 +366,284 @@ theorem soa_touched_bytes_strictly_less (n hotSz coldSz : Nat)
   rw [Nat.mul_add]
   have hPos : 0 < n * coldSz := Nat.mul_pos hn hcold
   omega
+
+/-! ## Part D: UTF-8 Closure Provenance for Zero-Cost `&str` FFI (`UTF8Provenance`) -/
+
+theorem utf8_append_closed :
+    ∀ (xs ys : List UInt8),
+      isValidUtf8Bytes xs = true →
+      isValidUtf8Bytes ys = true →
+      isValidUtf8Bytes (xs ++ ys) = true := by
+  intro xs ys
+  refine (Nat.strongRecOn (motive := fun n =>
+    ∀ (xs ys : List UInt8), xs.length = n →
+      isValidUtf8Bytes xs = true → isValidUtf8Bytes ys = true →
+      isValidUtf8Bytes (xs ++ ys) = true) xs.length ?_) xs ys rfl
+  intro n ih xs ys hLen hxs hys
+  subst hLen
+  cases xs with
+  | nil => simpa using hys
+  | cons b0 rest =>
+    unfold isValidUtf8Bytes at hxs
+    rw [List.cons_append]
+    unfold isValidUtf8Bytes
+    split at hxs
+    · rename_i h1
+      simp only [h1, ↓reduceIte]
+      exact ih rest.length (by simp only [List.length_cons]; omega) rest ys rfl hxs hys
+    · rename_i h1
+      simp only [h1, ↓reduceIte]
+      split at hxs
+      · rename_i h2
+        simp only [h2, ↓reduceIte]
+        cases rest with
+        | nil => simp at hxs
+        | cons b1 rest' =>
+          simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+          exact ⟨hxs.1, ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys⟩
+      · rename_i h2
+        simp only [h2]
+        split at hxs
+        · rename_i h3
+          simp only [h3, ↓reduceIte]
+          cases rest with
+          | nil => simp at hxs
+          | cons b1 r1 =>
+            cases r1 with
+            | nil => simp at hxs
+            | cons b2 rest' =>
+              simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+              simp only [hxs.1]
+              exact ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys
+        · rename_i h3
+          simp only [h3]
+          split at hxs
+          · rename_i h4
+            simp only [h4, ↓reduceIte]
+            cases rest with
+            | nil => simp at hxs
+            | cons b1 r1 =>
+              cases r1 with
+              | nil => simp at hxs
+              | cons b2 rest' =>
+                simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+                simp only [hxs.1]
+                exact ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys
+          · rename_i h4
+            simp only [h4]
+            split at hxs
+            · rename_i h5
+              simp only [h5, ↓reduceIte]
+              cases rest with
+              | nil => simp at hxs
+              | cons b1 r1 =>
+                cases r1 with
+                | nil => simp at hxs
+                | cons b2 rest' =>
+                  simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+                  simp only [hxs.1]
+                  exact ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys
+            · rename_i h5
+              simp only [h5]
+              split at hxs
+              · rename_i h6
+                simp only [h6, ↓reduceIte]
+                cases rest with
+                | nil => simp at hxs
+                | cons b1 r1 =>
+                  cases r1 with
+                  | nil => simp at hxs
+                  | cons b2 r2 =>
+                    cases r2 with
+                    | nil => simp at hxs
+                    | cons b3 rest' =>
+                      simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+                      simp only [hxs.1]
+                      exact ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys
+              · rename_i h6
+                simp only [h6]
+                split at hxs
+                · rename_i h7
+                  simp only [h7, ↓reduceIte]
+                  cases rest with
+                  | nil => simp at hxs
+                  | cons b1 r1 =>
+                    cases r1 with
+                    | nil => simp at hxs
+                    | cons b2 r2 =>
+                      cases r2 with
+                      | nil => simp at hxs
+                      | cons b3 rest' =>
+                        simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+                        simp only [hxs.1]
+                        exact ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys
+                · rename_i h7
+                  simp only [h7]
+                  split at hxs
+                  · rename_i h8
+                    simp only [h8, ↓reduceIte]
+                    cases rest with
+                    | nil => simp at hxs
+                    | cons b1 r1 =>
+                      cases r1 with
+                      | nil => simp at hxs
+                      | cons b2 r2 =>
+                        cases r2 with
+                        | nil => simp at hxs
+                        | cons b3 rest' =>
+                          simp only [List.cons_append, Bool.and_eq_true] at hxs ⊢
+                          simp only [hxs.1]
+                          exact ih rest'.length (by simp only [List.length_cons]; omega) rest' ys rfl hxs.2 hys
+                  · cases hxs
+
+def repeatUtf8Bytes (xs : List UInt8) : Nat → List UInt8
+  | 0 => []
+  | n + 1 => xs ++ repeatUtf8Bytes xs n
+
+theorem utf8_repeat_closed (xs : List UInt8) (n : Nat)
+    (hxs : isValidUtf8Bytes xs = true) :
+    isValidUtf8Bytes (repeatUtf8Bytes xs n) = true := by
+  induction n with
+  | zero => rfl
+  | succ k ih => exact utf8_append_closed xs (repeatUtf8Bytes xs k) hxs ih
+
+inductive Utf8ProvenanceExpr where
+  | verifiedLit (bytes : List UInt8)
+  | concat (a b : Utf8ProvenanceExpr)
+  | repeatStr (a : Utf8ProvenanceExpr) (count : Nat)
+  | rawSlice (a : Utf8ProvenanceExpr) (lo hi : Nat)
+  deriving Repr, DecidableEq
+
+def evalUtf8ProvenanceExpr : Utf8ProvenanceExpr → List UInt8
+  | .verifiedLit bs => bs
+  | .concat a b => evalUtf8ProvenanceExpr a ++ evalUtf8ProvenanceExpr b
+  | .repeatStr a n => repeatUtf8Bytes (evalUtf8ProvenanceExpr a) n
+  | .rawSlice a lo hi => ((evalUtf8ProvenanceExpr a).drop lo).take (hi - lo)
+
+def checkUtf8Provenance : Utf8ProvenanceExpr → Bool
+  | .verifiedLit bs => isValidUtf8Bytes bs
+  | .concat a b => checkUtf8Provenance a && checkUtf8Provenance b
+  | .repeatStr a _ => checkUtf8Provenance a
+  | .rawSlice _ _ _ => false
+
+theorem checkUtf8Provenance_sound (e : Utf8ProvenanceExpr)
+    (h : checkUtf8Provenance e = true) :
+    isValidUtf8Bytes (evalUtf8ProvenanceExpr e) = true := by
+  induction e with
+  | verifiedLit bs => exact h
+  | concat a b iha ihb =>
+    simp only [checkUtf8Provenance, Bool.and_eq_true] at h
+    exact utf8_append_closed _ _ (iha h.1) (ihb h.2)
+  | repeatStr a n iha =>
+    exact utf8_repeat_closed _ n (iha h)
+  | rawSlice _ _ _ => cases h
+
+theorem mid_codepoint_slice_breaks_utf8_counterexample :
+    let eAcute : List UInt8 := [0xC3, 0xA9]
+    isValidUtf8Bytes eAcute = true ∧
+    checkUtf8Provenance (.rawSlice (.verifiedLit eAcute) 0 1) = false ∧
+    isValidUtf8Bytes (evalUtf8ProvenanceExpr (.rawSlice (.verifiedLit eAcute) 0 1)) = false := by
+  decide
+
+/-! ## Part E: Packed-Record Mask & Immutable `slice_fold` Callback Specialization -/
+
+inductive ExtendedCbCandidate where
+  | recordMaskBranch (lits : List PackedFlagLit) (thenExpr elseExpr : AethelCallbackExpr)
+  | sliceFoldWrap (elemExpr : AethelCallbackExpr)
+  | impureSliceEscape
+  deriving Repr, DecidableEq
+
+inductive ExtendedRustKernel where
+  | compiledMaskBranch (mask expected : BitVec 8) (thenExpr elseExpr : AethelCallbackExpr)
+  | iterFoldWrap (elemExpr : AethelCallbackExpr)
+  deriving Repr, DecidableEq
+
+def lowerExtendedCallback : ExtendedCbCandidate → Option ExtendedRustKernel
+  | .recordMaskBranch lits t e =>
+    match compileBitmask lits with
+    | some (mask, expected) => some (.compiledMaskBranch mask expected t e)
+    | none => none
+  | .sliceFoldWrap e => some (.iterFoldWrap e)
+  | .impureSliceEscape => none
+
+def evalExtendedRecordMask (env : Nat → UInt64) (strLens : Nat → UInt64)
+    (packByte : BitVec 8) : ExtendedRustKernel → Option UInt64
+  | .compiledMaskBranch mask expected t e =>
+    some (if (packByte &&& mask) == expected then evalCallbackExpr env strLens t
+          else evalCallbackExpr env strLens e)
+  | .iterFoldWrap _ => none
+
+def evalExtendedSliceFold (strLens : Nat → UInt64) (xs : List UInt64) :
+    ExtendedRustKernel → Option UInt64
+  | .compiledMaskBranch _ _ _ _ => none
+  | .iterFoldWrap elemExpr =>
+    some (xs.foldl (fun acc x => acc + evalCallbackExpr (fun _ => x) strLens elemExpr) 0)
+
+theorem lowerRecordMaskCallback_sound (lits : List PackedFlagLit)
+    (t e : AethelCallbackExpr) (rk : ExtendedRustKernel)
+    (h : lowerExtendedCallback (.recordMaskBranch lits t e) = some rk)
+    (env : Nat → UInt64) (strLens : Nat → UInt64) (packByte : BitVec 8) :
+    evalExtendedRecordMask env strLens packByte rk =
+      some (if evalFlagConj packByte lits then evalCallbackExpr env strLens t
+            else evalCallbackExpr env strLens e) := by
+  dsimp [lowerExtendedCallback] at h
+  cases hMask : compileBitmask lits with
+  | none => rw [hMask] at h; cases h
+  | some pair =>
+    rw [hMask] at h
+    simp only [Option.some.injEq] at h
+    subst h
+    dsimp [evalExtendedRecordMask]
+    rw [compileBitmask_sound lits pair.1 pair.2 hMask packByte]
+
+theorem lowerSliceFoldKernel_sound (elemExpr : AethelCallbackExpr)
+    (rk : ExtendedRustKernel)
+    (h : lowerExtendedCallback (.sliceFoldWrap elemExpr) = some rk)
+    (strLens : Nat → UInt64) (xs : List UInt64) :
+    evalExtendedSliceFold strLens xs rk =
+      some (xs.foldl (fun acc x => acc + evalCallbackExpr (fun _ => x) strLens elemExpr) 0) := by
+  simp only [lowerExtendedCallback, Option.some.injEq] at h
+  subst h
+  rfl
+
+theorem impure_slice_fold_rejected :
+    lowerExtendedCallback .impureSliceEscape = none := rfl
+
+/-! ## Part F: Chunked Stream Equivalence & Bandwidth/Sync Bounds (`StreamBatchInterop`) -/
+
+private theorem foldl_add_append {α : Type} (f : α → Nat) (xs ys : List α) (init : Nat) :
+    (xs ++ ys).foldl (fun a x => a + f x) init =
+      ys.foldl (fun a x => a + f x) (xs.foldl (fun a x => a + f x) init) := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.cons_append, List.foldl_cons]
+    exact ih (init + f x)
+
+private theorem chunked_stream_fold_equiv_aux {α : Type} (f : α → Nat)
+    (chunks : List (List α)) (init : Nat) :
+    chunks.foldl (fun acc batch => batch.foldl (fun a x => a + f x) acc) init =
+      (chunks.flatten).foldl (fun a x => a + f x) init := by
+  induction chunks generalizing init with
+  | nil => rfl
+  | cons batch rest ih =>
+    simp only [List.foldl_cons, List.flatten_cons]
+    rw [ih, foldl_add_append]
+
+theorem chunked_stream_fold_equiv {α : Type} (f : α → Nat) (chunks : List (List α)) :
+    chunks.foldl (fun acc batch => batch.foldl (fun a x => a + f x) acc) 0 =
+      (chunks.flatten).foldl (fun a x => a + f x) 0 :=
+  chunked_stream_fold_equiv_aux f chunks 0
+
+theorem chunk_sync_ops_strictly_less (numChunks chunkSize : Nat)
+    (hc : 0 < numChunks) (hsz : 1 < chunkSize) :
+    numChunks < numChunks * chunkSize := by
+  have h : numChunks * 1 < numChunks * chunkSize := Nat.mul_lt_mul_of_pos_left hsz hc
+  simpa using h
+
+theorem packed_batch_bytes_strictly_less (batchLen packedBytes unpackedBytes : Nat)
+    (hb : 0 < batchLen) (hp : packedBytes < unpackedBytes) :
+    batchLen * packedBytes < batchLen * unpackedBytes :=
+  Nat.mul_lt_mul_of_pos_left hp hb
 
 end Aethel.RustInteropPerf

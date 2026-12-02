@@ -68,28 +68,41 @@ pub fn bench_rayon(
     black_box(sum)
 }
 
-pub fn bench_tokio(msgs_per_producer: u32, on_msg: impl Fn(u32) -> u64) -> u64 {
+pub fn bench_tokio(
+    packets: &[AsyncPacket],
+    passes: u32,
+    on_batch: impl Fn(&[AsyncPacket]) -> u64,
+) -> u64 {
     let t0 = Instant::now();
+    let shared: ::std::sync::Arc<[AsyncPacket]> = ::std::sync::Arc::from(packets);
     let rt = ::tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
     let total = rt.block_on(async move {
-        let (tx, mut rx) = mpsc::channel::<u32>(256);
+        let (tx, mut rx) = mpsc::channel::<[AsyncPacket; 64]>(256);
         let mut handles = Vec::with_capacity(4);
-        for p in 0u32..4 {
+        let chunk_len = shared.len() / 4;
+        for p in 0usize..4 {
             let ptx = tx.clone();
+            let s = ::std::sync::Arc::clone(&shared);
             handles.push(::tokio::spawn(async move {
-                for k in 0..msgs_per_producer {
-                    ptx.send(p * 1000 + k).await.expect("send");
+                let sub = &s[p * chunk_len..(p + 1) * chunk_len];
+                for _ in 0..passes {
+                    let mut base = 0usize;
+                    while base + 64 <= sub.len() {
+                        let frame: [AsyncPacket; 64] = ::core::array::from_fn(|j| sub[base + j]);
+                        ptx.send(frame).await.expect("send");
+                        base += 64;
+                    }
                 }
             }));
         }
         drop(tx);
         let mut acc: u64 = 0;
-        while let Some(v) = rx.recv().await {
-            acc = acc.wrapping_add(on_msg(v));
+        while let Some(frame) = rx.recv().await {
+            acc = acc.wrapping_add(on_batch(&frame));
         }
         for h in handles {
             h.await.expect("join");
@@ -101,16 +114,44 @@ pub fn bench_tokio(msgs_per_producer: u32, on_msg: impl Fn(u32) -> u64) -> u64 {
     black_box(total)
 }
 
-pub fn bench_regex(log_text: &str, on_cap: impl Fn(&str, u32) -> u64) -> u64 {
+pub fn bench_regex(
+    log_text: &str,
+    q: LogEntry_severity_lvl_len_codeQuery<'_>,
+    passes: u32,
+    on_entry: impl Fn(u8, u16, u32) -> u64,
+) -> u64 {
     let t0 = Instant::now();
     let set = RegexSet::new([r"ERROR", r"WARN", r"code=\d+"]).expect("regex set");
     let re = Regex::new(r"(?P<lvl>INFO|WARN|ERROR):(?P<mod>[a-z_]+)=(?P<code>\d+)").expect("regex");
     let set_hits = set.matches(log_text).into_iter().count() as u64;
-    let mut acc = set_hits;
+    let mut count = 0usize;
+    let max_len = q.len;
     for cap in re.captures_iter(log_text) {
+        if count >= max_len {
+            break;
+        }
         let lvl = cap.name("lvl").map(|m| m.as_str()).unwrap_or("");
+        let sev: u8 = match lvl.as_bytes().first().copied().unwrap_or(0) {
+            b'E' => 3,
+            b'W' => 2,
+            _ => 1,
+        };
         let code: u32 = cap["code"].parse().unwrap_or(0);
-        acc = acc.wrapping_add(on_cap(lvl, code));
+        q.severity[count] = sev;
+        q.lvl_len[count] = lvl.len() as u16;
+        q.code[count] = code;
+        count += 1;
+    }
+    let sevs = &q.severity[..count];
+    let llens = &q.lvl_len[..count];
+    let codes = &mut q.code[..count];
+    let mut acc = set_hits;
+    for p in 0..passes {
+        for i in 0..count {
+            let c = codes[i].wrapping_add(p & 3);
+            codes[i] = c;
+            acc = acc.wrapping_add(on_entry(sevs[i], llens[i], c));
+        }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     eprintln!("stage regex_ms={:.3}", ms);

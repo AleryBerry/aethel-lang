@@ -27,7 +27,11 @@ pub fn emitMir(checked: *const sema.CheckedModule, writer: *Io.Writer) Io.Writer
 
     for (checked.records) |rec| {
         if (!allFieldsScalarRepresentable(rec.fields)) continue;
-        try writer.print("record {s} {d}\n", .{ rec.name, rec.record_layout.size });
+        if (rec.rust_lift_strategy != null and rec.rust_lift_strategy.? == .permuted_zero_pad) {
+            try writer.print("record {s}\n", .{rec.name});
+        } else {
+            try writer.print("record {s} {d}\n", .{ rec.name, rec.record_layout.size });
+        }
         for (rec.fields) |f| {
             const prefix: u8 = if (f.signed) 'i' else 'u';
             const bits: u16 = @max(@as(u16, 1), f.bits);
@@ -35,6 +39,9 @@ pub fn emitMir(checked: *const sema.CheckedModule, writer: *Io.Writer) Io.Writer
         }
         if (rec.is_flat_c) {
             try writer.writeAll("  flat\n");
+            if (rec.has_pod_derive) {
+                try writer.writeAll("  pod\n");
+            }
         } else {
             for (rec.record_layout.fields, 0..) |fp, fi| {
                 const bits: u16 = @max(@as(u16, 1), rec.fields[fi].bits);
@@ -56,6 +63,46 @@ pub fn emitMir(checked: *const sema.CheckedModule, writer: *Io.Writer) Io.Writer
             try writer.print("  conflict {d} {d}\n", .{ c.a, c.b });
         }
         try writer.writeAll("end_record\n");
+    }
+
+    for (checked.records) |rec| {
+        if (rec.rust_lift_strategy) |strat| {
+            const strat_tok = switch (strat) {
+                .bit_packed_iso => "bit_packed",
+                .permuted_zero_pad => "permuted_flat",
+                .flat_pinned => "flat_pinned",
+            };
+            const obs_tok = switch (rec.rust_obs) {
+                .closed_opaque => "closed_opaque",
+                .trait_only => "trait_only",
+                .field_projected => "field_projected",
+                .c_abi_pinned => "c_abi_pinned",
+            };
+            const flat_sz = @max(rec.flat_c_size, rec.record_layout.size);
+            try writer.print("lifted_rust {s} {s} {s} {d} {d}\n", .{
+                rec.name,
+                strat_tok,
+                obs_tok,
+                flat_sz,
+                rec.record_layout.size,
+            });
+        }
+    }
+
+    for (checked.inlined_rust_cbs, 0..) |ic, ii| {
+        var dup = false;
+        for (checked.inlined_rust_cbs[0..ii]) |prev| {
+            if (std.mem.eql(u8, prev.cb_name, ic.cb_name) and prev.kind == ic.kind) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        const kind_tok = switch (ic.kind) {
+            .scalar => "scalar",
+            .slice_map => "slice_map",
+        };
+        try writer.print("inlined_rust_cb {s} {s}\n", .{ ic.cb_name, kind_tok });
     }
 
     for (checked.collections) |col| {
@@ -130,6 +177,7 @@ pub fn emitMir(checked: *const sema.CheckedModule, writer: *Io.Writer) Io.Writer
         try emitPermTrace(checked, fun.perm_trace, writer);
         try emitDisjointCerts(fun.disjoint_certs, writer);
         try emitDecreasesCerts(fun.decreases_certs, writer);
+        try emitForkCerts(checked, fun.fork_certs, writer);
 
         try writer.writeAll("end_fn\n");
     }
@@ -167,6 +215,111 @@ fn emitDecreasesCerts(certs: []const law_verifier.DecreasesCertEmit, writer: *Io
         try law_verifier.emitLawExprMir(writer, dc.cur_measure);
         try writer.writeByte(' ');
         try law_verifier.emitLawExprMir(writer, dc.next_measure);
+        try writer.writeByte('\n');
+    }
+}
+
+const ForkOwnerKey = struct {
+    root_name: []const u8,
+    index_slot: usize,
+};
+
+const ForkLoc = struct {
+    owner: usize,
+    offset: usize,
+};
+
+fn appendUniqueForkLoc(list: *[256]ForkLoc, len: *usize, loc: ForkLoc) void {
+    for (list[0..len.*]) |prev| {
+        if (prev.owner == loc.owner and prev.offset == loc.offset) return;
+    }
+    if (len.* < list.len) {
+        list[len.*] = loc;
+        len.* += 1;
+    }
+}
+
+fn emitForkLocList(writer: *Io.Writer, locs: []const ForkLoc) Io.Writer.Error!void {
+    if (locs.len == 0) {
+        try writer.writeByte('-');
+        return;
+    }
+    for (locs, 0..) |loc, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.print("{d}:{d}", .{ loc.owner, loc.offset });
+    }
+}
+
+fn emitForkCerts(
+    checked: *const sema.CheckedModule,
+    certs: []const sema.ForkCertEmit,
+    writer: *Io.Writer,
+) Io.Writer.Error!void {
+    for (certs) |fc| {
+        if (fc.tasks.len == 0) continue;
+        var owners_buf: [64]ForkOwnerKey = undefined;
+        var owners_len: usize = 0;
+
+        try writer.writeAll("  fork_cert");
+        for (fc.tasks) |task| {
+            var reads_buf: [256]ForkLoc = undefined;
+            var reads_len: usize = 0;
+            var writes_buf: [256]ForkLoc = undefined;
+            var writes_len: usize = 0;
+
+            for (task.accesses) |acc| {
+                var owner_id: usize = 0;
+                var found = false;
+                for (owners_buf[0..owners_len], 0..) |ok, oi| {
+                    if (ok.index_slot == acc.index_slot and std.mem.eql(u8, ok.root_name, acc.root_name)) {
+                        owner_id = oi;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    if (owners_len < owners_buf.len) {
+                        owner_id = owners_len;
+                        owners_buf[owners_len] = .{ .root_name = acc.root_name, .index_slot = acc.index_slot };
+                        owners_len += 1;
+                    }
+                }
+                const target_buf = if (acc.is_write) &writes_buf else &reads_buf;
+                const target_len = if (acc.is_write) &writes_len else &reads_len;
+
+                if (acc.record_idx) |ridx| {
+                    if (ridx < checked.records.len) {
+                        const rec = checked.records[ridx];
+                        if (acc.field_idx) |fidx| {
+                            if (fidx < rec.record_layout.fields.len) {
+                                const fp = rec.record_layout.fields[fidx];
+                                const byte_width: usize = if (fp.bit_offset) |bo|
+                                    (@as(usize, bo) + fp.bits + 7) / 8
+                                else
+                                    @max(@as(usize, 1), fp.size);
+                                var off = fp.byte_offset;
+                                while (off < fp.byte_offset + byte_width) : (off += 1) {
+                                    appendUniqueForkLoc(target_buf, target_len, .{ .owner = owner_id, .offset = off });
+                                }
+                                continue;
+                            }
+                        }
+                        const rec_sz = @max(@as(usize, 1), rec.record_layout.size);
+                        var off: usize = 0;
+                        while (off < rec_sz) : (off += 1) {
+                            appendUniqueForkLoc(target_buf, target_len, .{ .owner = owner_id, .offset = off });
+                        }
+                        continue;
+                    }
+                }
+                appendUniqueForkLoc(target_buf, target_len, .{ .owner = owner_id, .offset = 0 });
+            }
+
+            try writer.writeAll(" r:");
+            try emitForkLocList(writer, reads_buf[0..reads_len]);
+            try writer.writeAll("/w:");
+            try emitForkLocList(writer, writes_buf[0..writes_len]);
+        }
         try writer.writeByte('\n');
     }
 }

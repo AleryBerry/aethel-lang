@@ -38,6 +38,39 @@ fn expectSemaError(source: [:0]const u8, expected_kind: sema.SemaDiagnostic.Kind
     try std.testing.expect(matched);
 }
 
+test "bitwise intervals reject impossible constrained results" {
+    try expectSemaError(
+        \\fn bad_or(a: Int(4..=4), b: Int(3..=3)) -> Int(0..=4) { a | b }
+    , .potential_overflow);
+    try expectSemaError(
+        \\fn bad_xor(a: Int(4..=4), b: Int(3..=3)) -> Int(0..=4) { a ^ b }
+    , .potential_overflow);
+    try expectSemaError(
+        \\fn bad_and(a: Int(4..=4), b: Int(8..=8)) -> Int(4..=8) { a & b }
+    , .potential_overflow);
+}
+
+test "bitwise intervals cover signed and wide operands" {
+    const rneg = int_range.IntRange{ .bounded = .{ .lo = -1, .hi = -1 } };
+    const rpos = int_range.IntRange{ .bounded = .{ .lo = 2, .hi = 2 } };
+    const signed = rneg.bitwise(rpos, .bit_xor, .{ .signed = true, .bits = 3 });
+    try std.testing.expect(signed.containsRange(int_range.IntRange.singleton(-3)));
+
+    const wide = int_range.IntRange.ofType(.{ .signed = false, .bits = 65535 });
+    const wide_result = wide.bitwise(int_range.IntRange.singleton(1), .bit_or, .{ .signed = false, .bits = 65535 });
+    try std.testing.expectEqual(wide, wide_result);
+
+    var checked = try analyzeOk(
+        \\fn signed_bits(a: i8, b: i8) -> i8 { a ^ b }
+        \\fn unsigned_bits(a: Int(4..=4), b: Int(3..=3)) -> Int(0..=7) { a | b }
+    );
+    defer checked.deinit();
+
+    try expectSemaError(
+        \\fn impossible_common_width(a: u65535, b: i1) -> i65535 { a & b }
+    , .width_exceeded);
+}
+
 test "1. arbitrary-width literal checks (i7, u3, u65535)" {
     var ok = try analyzeOk(
         \\fn valid_lits() -> i7 {
@@ -911,4 +944,79 @@ test "lossless auto-widening, Integer(..) alias, field-path guard narrowing, and
 
     // Lossy int -> f32 rejected without `as`
     try expectSemaError("fn bad(x: u32) -> f32 { x }", .type_mismatch);
+}
+
+test "use <- rejects non-monadic values, missing Monad trait, and destructuring patterns" {
+    // No Monad trait in scope without importing std/traits.
+    try expectSemaError(
+        \\fn bad(m: Option(i32)) -> Option(i32) {
+        \\  use x <- m
+        \\  Some(x)
+        \\}
+    , .type_mismatch);
+
+    // i32 has no Monad witness.
+    try expectSemaError(
+        \\pub trait Monad(f(_)) {
+        \\  fn bind(ma: f(a), k: fn(a) -> f(b)) -> f(b)
+        \\}
+        \\fn bad(m: i32) -> i32 {
+        \\  use x <- m
+        \\  x
+        \\}
+    , .type_mismatch);
+
+    // Destructuring patterns are not supported in `use`.
+    try expectSemaError(
+        \\pub trait Monad(f(_)) {
+        \\  fn bind(ma: f(a), k: fn(a) -> f(b)) -> f(b)
+        \\}
+        \\fn bad(m: Option((i32, i32))) -> Option(i32) {
+        \\  use (a, b) <- m
+        \\  Some(a)
+        \\}
+    , .type_mismatch);
+}
+
+test "use <- checks monadic chains and callback arity" {
+    var checked = try analyzeOk(
+        \\pub trait Monad(f(_)) {
+        \\  fn bind(ma: f(a), k: fn(a) -> f(b)) -> f(b)
+        \\}
+        \\pub default instance opt_monad: Monad(Option) {
+        \\  fn bind(ma: Option(a), k: fn(a) -> Option(b)) -> Option(b) {
+        \\    case ma {
+        \\      None -> None
+        \\      Some(v) -> k(v)
+        \\    }
+        \\  }
+        \\}
+        \\fn chain(m: Option(i32)) -> Option(i32) {
+        \\  use x <- m
+        \\  use y <- Some(x)
+        \\  Some(x +% y)
+        \\}
+        \\fn seq(m: Option(i32), n: Option(i32)) -> Option(i32) {
+        \\  use _ <- m
+        \\  n
+        \\}
+    );
+    checked.deinit();
+}
+
+test "field-path guard narrowing covers all 6 comparison ops, else inversion, and flipped literals" {
+    var checked = try analyzeOk(
+        \\type Stats { x: u8, y: u8 }
+        \\fn test_all_cmp(s: Stats) -> u8 {
+        \\  let a: u8 = if s.x < 100 { s.x + 150 } else { 0 }
+        \\  let b: u8 = if s.x <= 100 { s.x + 155 } else { 0 }
+        \\  let c: u8 = if s.x > 0 { 100 / s.x } else { 0 }
+        \\  let d: u8 = if s.x >= 100 { 0 } else { s.x + 150 }
+        \\  let e: u8 = if s.x == 50 { s.x + 200 } else { 0 }
+        \\  let f: u8 = if s.x != 0 { 255 / s.x } else { 0 }
+        \\  let g: u8 = if 100 > s.y { s.y + 150 } else { 0 }
+        \\  a +| b +| c +| d +| e +| f +| g
+        \\}
+    );
+    checked.deinit();
 }

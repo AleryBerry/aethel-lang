@@ -1,0 +1,27 @@
+fn checked_pair(a: i8, b: i8) -> Option(i8) {
+  let q = a /? b
+  q
+}
+
+fn unwrap_i8(opt: Option(i8), fallback: i8) -> i8 {
+  case opt {
+    Some(v) -> v
+    None -> fallback
+  }
+}
+
+fn unwrap_u8(opt: Option(u8), fallback: u8) -> u8 {
+  case opt {
+    Some(v) -> v
+    None -> fallback
+  }
+}
+
+fn main() -> u8 {
+  let q_zero = unwrap_i8(checked_pair(42, 0), 99)
+  let q_min = unwrap_i8(-128 /? -1, 88)
+  let r_min = unwrap_i8(-128 %? -1, 77)
+  let q_ok = unwrap_i8(42 /? -6, 0)
+  let r_ok = unwrap_u8(23 %? 5, 0)
+  if q_zero == 99 && q_min == 88 && r_min == 0 && q_ok == -7 && r_ok == 3 { 0 } else { 1 }
+}

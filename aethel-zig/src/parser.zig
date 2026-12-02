@@ -1923,6 +1923,8 @@ const Parser = struct {
             .star => .{ .op = .mul, .prec = 11, .right_assoc = false },
             .slash => .{ .op = .div, .prec = 11, .right_assoc = false },
             .percent => .{ .op = .rem, .prec = 11, .right_assoc = false },
+            .slash_question => .{ .op = .div_checked, .prec = 11, .right_assoc = false },
+            .percent_question => .{ .op = .rem_checked, .prec = 11, .right_assoc = false },
             .star_percent => .{ .op = .mul_wrap, .prec = 11, .right_assoc = false },
             .star_pipe => .{ .op = .mul_sat, .prec = 11, .right_assoc = false },
             else => null,

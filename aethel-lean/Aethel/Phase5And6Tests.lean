@@ -167,6 +167,75 @@ private def runMIRTests : IO Unit := do
   | .error _ => pure ()
   | .ok _ => throw (IO.userError "falsifiable constitutional law in MIR was not rejected")
 
+  let validForkAndPod :=
+    "mir_version 1\n" ++
+    "record PodVec2 8\n" ++
+    "  field u32\n" ++
+    "  field u32\n" ++
+    "  flat\n" ++
+    "  pod\n" ++
+    "end_record\n" ++
+    "fn par_tick\n" ++
+    "  fork_cert r:0:0/w:0:1,0:2 r:0:0/w:0:3,0:4\n" ++
+    "end_fn\n"
+  match validateMIRText validForkAndPod with
+  | .ok cert =>
+    require "valid pod record and fork_cert accepted" (cert == ⟨1, [("PodVec2", 8)], 1, 0⟩)
+  | .error err =>
+    throw (IO.userError s!"valid pod + fork_cert failed: {err}")
+
+  let badForkOverlap :=
+    "mir_version 1\n" ++
+    "fn par_race\n" ++
+    "  fork_cert r:0:0/w:0:1 r:-/w:0:1\n" ++
+    "end_fn\n"
+  match validateMIRText badForkOverlap with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "overlapping write-write fork_cert was not rejected")
+
+  let badForkReadWrite :=
+    "mir_version 1\n" ++
+    "fn par_rw\n" ++
+    "  fork_cert r:0:2/w:- r:-/w:0:2\n" ++
+    "end_fn\n"
+  match validateMIRText badForkReadWrite with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "overlapping read-write fork_cert was not rejected")
+
+  let badPodPadded :=
+    "mir_version 1\n" ++
+    "record PaddedPod 8\n" ++
+    "  field u8\n" ++
+    "  field u32\n" ++
+    "  flat\n" ++
+    "  pod\n" ++
+    "end_record\n"
+  match validateMIRText badPodPadded with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "padded pod record was not rejected")
+
+  let badPodNonFlat :=
+    "mir_version 1\n" ++
+    "record NonFlatPod\n" ++
+    "  field u32\n" ++
+    "  field u32\n" ++
+    "  pod\n" ++
+    "end_record\n"
+  match validateMIRText badPodNonFlat with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "non-flat pod record was not rejected")
+
+  let badPodBool :=
+    "mir_version 1\n" ++
+    "record BoolPod 1\n" ++
+    "  field u1\n" ++
+    "  flat\n" ++
+    "  pod\n" ++
+    "end_record\n"
+  match validateMIRText badPodBool with
+  | .error _ => pure ()
+  | .ok _ => throw (IO.userError "u1/bool pod record was not rejected")
+
 private def runForkJoinTests : IO Unit := do
   let fpA : TaskFootprint := ⟨[⟨0, 0⟩], [⟨0, 1⟩]⟩
   let fpB : TaskFootprint := ⟨[⟨0, 0⟩], [⟨0, 2⟩]⟩

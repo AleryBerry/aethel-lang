@@ -1,0 +1,7 @@
+fn bad_shl(x: u8, s: u3) -> u8 {
+  x << s
+}
+
+fn main() -> u8 {
+  bad_shl(200, 3)
+}

@@ -1,0 +1,12 @@
+fn bad_signed_div(x: i8, y: i8) -> i8 {
+  if y < 0 {
+    x / y
+  } else {
+    0
+  }
+}
+
+fn main() -> u8 {
+  let _ = bad_signed_div(-128, -1)
+  0
+}

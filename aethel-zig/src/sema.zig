@@ -4,6 +4,7 @@ const ast = @import("ast.zig");
 const int_range = @import("int_range.zig");
 const layout = @import("layout.zig");
 const law_verifier = @import("law_verifier.zig");
+const rust_lift = @import("rust_lift.zig");
 
 pub const IntType = int_range.IntType;
 pub const IntRange = int_range.IntRange;
@@ -228,6 +229,7 @@ pub const CheckedField = struct {
 
 pub const CheckedRecord = struct {
     name: []const u8,
+    local_name: []const u8 = "",
     span: ast.Span,
     fields: []const CheckedField,
     conflicts: []const layout.ConflictPair,
@@ -239,6 +241,9 @@ pub const CheckedRecord = struct {
     rust_derives: []const []const u8 = &.{},
     rust_attrs: []const []const u8 = &.{},
     has_pod_derive: bool = false,
+    rust_lift_strategy: ?rust_lift.RustLiftStrategy = null,
+    rust_obs: rust_lift.RustObs = .closed_opaque,
+    flat_c_size: usize = 0,
 };
 
 pub const CheckedADTVariant = struct {
@@ -350,6 +355,21 @@ pub const AccessIndex = union(enum) {
     unknown,
 };
 
+fn accessIndexEql(a: AccessIndex, b: AccessIndex) bool {
+    return switch (a) {
+        .elem => |ea| switch (b) {
+            .elem => |eb| ea.eqlVar(eb) and ea.offset == eb.offset,
+            else => false,
+        },
+        .slice => |sa| switch (b) {
+            .slice => |sb| sa.lo.eqlVar(sb.lo) and sa.lo.offset == sb.lo.offset and
+                sa.hi.eqlVar(sb.hi) and sa.hi.offset == sb.hi.offset,
+            else => false,
+        },
+        .unknown => b == .unknown,
+    };
+}
+
 pub const OrderFact = struct {
     lhs: AffineForm,
     rhs: AffineForm,
@@ -366,6 +386,22 @@ pub const DisjointCertEmit = struct {
         idx_ne: struct { a: AffineForm, b: AffineForm },
         slice_disjoint: struct { s1: SymbolicSlice, s2: SymbolicSlice },
     };
+};
+
+pub const ForkAccessEmit = struct {
+    root_name: []const u8,
+    record_idx: ?usize,
+    field_idx: ?usize,
+    index_slot: usize,
+    is_write: bool,
+};
+
+pub const ForkTaskEmit = struct {
+    accesses: []const ForkAccessEmit,
+};
+
+pub const ForkCertEmit = struct {
+    tasks: []const ForkTaskEmit,
 };
 
 pub const CheckedFunction = struct {
@@ -385,6 +421,7 @@ pub const CheckedFunction = struct {
     perm_trace: []const PermTraceOp,
     disjoint_certs: []const DisjointCertEmit,
     decreases_certs: []const law_verifier.DecreasesCertEmit = &.{},
+    fork_certs: []const ForkCertEmit = &.{},
     returned_origin: ?usize,
 };
 
@@ -612,7 +649,12 @@ pub const CheckedModule = struct {
     call_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Expr, CallTraitResolution) = .empty,
     numeral_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Expr, ResolvedWitness) = .empty,
     assign_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Stmt, CallTraitResolution) = .empty,
+    use_desugared_calls: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
+    use_bind_resolutions: std.AutoHashMapUnmanaged(*const ast.Stmt, CallTraitResolution) = .empty,
+    use_bind_lambdas: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
+    use_result_types: std.AutoHashMapUnmanaged(*const ast.Stmt, *const Ty) = .empty,
     std_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, StdIntrinsicCall) = .empty,
+    inlined_rust_cbs: []const rust_lift.InlinedRustCbSpec = &.{},
 
     pub fn deinit(self: *CheckedModule) void {
         self.arena.deinit();
@@ -876,11 +918,13 @@ const Analyzer = struct {
     current_accesses: ?*std.ArrayList(AccessRecord),
     current_perm_trace: ?*std.ArrayList(PermTraceOp),
     current_disjoint_certs: ?*std.ArrayList(DisjointCertEmit),
+    current_fork_certs: ?*std.ArrayList(ForkCertEmit) = null,
     next_view_id: usize = 0,
     next_ssa_version: u32 = 1,
     inferred_return_origins_mask: u64 = 0,
     branch_depth: usize = 0,
     suppress_index_access: bool = false,
+    user_rust_source: ?[]const u8 = null,
     in_projection_base: bool = false,
     in_dead_branch: bool = false,
     in_scoped_callback_arg: bool = false,
@@ -897,6 +941,7 @@ const Analyzer = struct {
     const_types: std.StringHashMapUnmanaged(*const Ty),
     call_type_args: std.AutoHashMapUnmanaged(*const ast.Expr, []const *const Ty) = .empty,
     std_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, StdIntrinsicCall) = .empty,
+    inlined_rust_cbs: []const rust_lift.InlinedRustCbSpec = &.{},
     trait_defs: std.ArrayList(TraitDef) = .empty,
     instance_defs: std.ArrayList(InstanceDef) = .empty,
     foreign_contracts: std.ArrayList(ForeignContract) = .empty,
@@ -904,6 +949,10 @@ const Analyzer = struct {
     call_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Expr, CallTraitResolution) = .empty,
     numeral_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Expr, ResolvedWitness) = .empty,
     assign_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Stmt, CallTraitResolution) = .empty,
+    use_desugared_calls: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
+    use_bind_resolutions: std.AutoHashMapUnmanaged(*const ast.Stmt, CallTraitResolution) = .empty,
+    use_bind_lambdas: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
+    use_result_types: std.AutoHashMapUnmanaged(*const ast.Stmt, *const Ty) = .empty,
     active_hkt_params: std.ArrayList([]const u8) = .empty,
     active_constraints: []const ResolvedConstraint = &.{},
     active_using_stack: std.ArrayList([]const usize) = .empty,
@@ -954,6 +1003,8 @@ const Analyzer = struct {
         observed_collection_len: ?usize = null,
         is_flat_c: bool = false,
         is_packed_attr: bool = false,
+        participates_in_rust: bool = false,
+        has_rust_soa_query: bool = false,
         rust_derives: []const []const u8 = &.{},
         rust_attrs: []const []const u8 = &.{},
         has_pod_derive: bool = false,
@@ -1369,7 +1420,8 @@ const Analyzer = struct {
                                     }
                                 }
                             }
-                            const rec_rust = try self.parseRustRecordAttrs(decl.attrs, is_flat);
+                            const allows_rust_attrs = is_flat or (col_lay == null and !is_packed);
+                            const rec_rust = try self.parseRustRecordAttrs(decl.attrs, allows_rust_attrs);
                             var tps = try self.alloc.alloc([]const u8, td.type_params.len);
                             for (td.type_params, 0..) |tp, ti| tps[ti] = tp.slice(self.source);
                             if (tps.len > 0) try self.type_decl_params.put(self.alloc, self.record_defs.items.len, tps);
@@ -1403,6 +1455,7 @@ const Analyzer = struct {
                                 .address_taken_fields = aslice,
                                 .is_flat_c = is_flat,
                                 .is_packed_attr = is_packed,
+                                .participates_in_rust = is_flat or rec_rust.derives.len > 0 or rec_rust.attrs.len > 0,
                                 .rust_derives = rec_rust.derives,
                                 .rust_attrs = rec_rust.attrs,
                                 .has_pod_derive = rec_rust.has_pod_derive,
@@ -2579,11 +2632,13 @@ const Analyzer = struct {
                         .record => |fields| {
                             if (self.findRecordInModule(self.current_module_id, name)) |ridx| {
                                 self.record_defs.items[ridx].constraints = cs_slice;
-                                const is_flat = self.record_defs.items[ridx].is_flat_c;
+                                const rdef_ptr = &self.record_defs.items[ridx];
+                                const allows_rust_attrs = rdef_ptr.is_flat_c or (rdef_ptr.collection_layout == null and !rdef_ptr.is_packed_attr);
                                 for (fields, 0..) |rf, fi| {
                                     const fty = try self.resolveType(rf.ty);
                                     const info = self.typeBitInfo(fty);
-                                    const fattrs = try self.parseRustHelperAttrs(rf.attrs, is_flat);
+                                    const fattrs = try self.parseRustHelperAttrs(rf.attrs, allows_rust_attrs);
+                                    if (fattrs.len > 0) rdef_ptr.participates_in_rust = true;
                                     self.record_defs.items[ridx].fields[fi] = .{
                                         .name = rf.name.slice(self.source),
                                         .ty = fty,
@@ -2818,7 +2873,7 @@ const Analyzer = struct {
                 for (rdef.fields) |f| {
                     if (!self.isFlatCABIScalarOrRecord(span, f.ty, depth + 1)) break :blk false;
                 }
-                rdef.is_flat_c = true;
+                rdef.participates_in_rust = true;
                 break :blk true;
             },
             else => false,
@@ -2999,6 +3054,12 @@ const Analyzer = struct {
         };
     }
 
+    fn isRustBridgeableRecord(rdef: *const RecordDef) bool {
+        if (rdef.is_flat_c) return true;
+        return !rdef.is_packed_attr and rdef.collection_layout == null and rdef.fields.len > 0 and
+            (rdef.rust_derives.len > 0 or rdef.rust_attrs.len > 0);
+    }
+
     fn isPodBitPatternSafeTy(self: *const Analyzer, ty: *const Ty, depth: u8) bool {
         if (depth > 8) return false;
         return switch (ty.*) {
@@ -3006,7 +3067,7 @@ const Analyzer = struct {
             .int => |it| it.bits == 8 or it.bits == 16 or it.bits == 32 or it.bits == 64 or it.bits == 128,
             .record => |ridx| blk: {
                 const rdef = &self.record_defs.items[ridx];
-                if (!rdef.is_flat_c or rdef.fields.len == 0) break :blk false;
+                if (!isRustBridgeableRecord(rdef) or rdef.fields.len == 0) break :blk false;
                 for (rdef.fields) |f| {
                     if (!self.isPodBitPatternSafeTy(f.ty, depth + 1)) break :blk false;
                 }
@@ -3064,8 +3125,10 @@ const Analyzer = struct {
             .f32, .f64 => true,
             .record => |ridx| blk: {
                 const rdef = &self.record_defs.items[ridx];
-                if (!rdef.is_flat_c) break :blk false;
-                break :blk self.isFlatCABIScalarOrRecord(span, elem, 0);
+                if (!isRustBridgeableRecord(rdef)) break :blk false;
+                const ok = self.isFlatCABIScalarOrRecord(span, elem, 0);
+                if (ok) rdef.participates_in_rust = true;
+                break :blk ok;
             },
             else => false,
         };
@@ -3081,19 +3144,21 @@ const Analyzer = struct {
             },
             .record => |ridx| {
                 const rdef = &self.record_defs.items[ridx];
-                if (!rdef.is_flat_c) {
-                    self.addError(.invalid_ffi_type, span, "Rust FFI callback record parameter requires @layout(flat)");
+                if (!isRustBridgeableRecord(rdef)) {
+                    self.addError(.invalid_ffi_type, span, "Rust FFI callback record parameter requires @layout(flat) or liftable record");
                     return;
                 }
+                rdef.participates_in_rust = true;
                 _ = self.isFlatCABIScalarOrRecord(span, ty, 0);
             },
             .view => |v| {
                 if (v.target.* == .record) {
                     const rdef = &self.record_defs.items[v.target.record];
-                    if (!rdef.is_flat_c) {
-                        self.addError(.invalid_ffi_type, span, "Rust FFI callback View parameter requires @layout(flat) record");
+                    if (!isRustBridgeableRecord(rdef)) {
+                        self.addError(.invalid_ffi_type, span, "Rust FFI callback View parameter requires @layout(flat) or liftable record");
                         return;
                     }
+                    rdef.participates_in_rust = true;
                     _ = self.isFlatCABIScalarOrRecord(span, v.target, 0);
                     return;
                 }
@@ -3145,9 +3210,10 @@ const Analyzer = struct {
                     },
                     .record => |ridx| {
                         const rdef = &self.record_defs.items[ridx];
-                        if (!rdef.is_flat_c) {
-                            self.addError(.invalid_ffi_type, span, "Rust FFI callback return record requires @layout(flat)");
+                        if (!isRustBridgeableRecord(rdef)) {
+                            self.addError(.invalid_ffi_type, span, "Rust FFI callback return record requires @layout(flat) or liftable record");
                         } else {
+                            rdef.participates_in_rust = true;
                             _ = self.isFlatCABIScalarOrRecord(span, ft.ret, 0);
                         }
                     },
@@ -3171,18 +3237,19 @@ const Analyzer = struct {
             },
             .record => |ridx| {
                 const rdef = &self.record_defs.items[ridx];
-                if (!rdef.is_flat_c) {
-                    self.addError(.invalid_ffi_type, span, "Rust FFI record parameter requires @layout(flat) for deterministic C-ABI layout");
+                if (!isRustBridgeableRecord(rdef)) {
+                    self.addError(.invalid_ffi_type, span, "Rust FFI record parameter requires @layout(flat) or liftable record");
                     return;
                 }
+                rdef.participates_in_rust = true;
                 _ = self.isFlatCABIScalarOrRecord(span, ty, 0);
             },
             .collection => |c| {
                 if (c.elem_record) |ridx| {
                     const rdef = &self.record_defs.items[ridx];
                     const has_phys_col = rdef.collection_layout != null and (rdef.collection_layout.? == .soa or rdef.collection_layout.? == .aosoa);
-                    if (!rdef.is_flat_c and !has_phys_col) {
-                        self.addError(.invalid_ffi_type, span, "Rust FFI Collection requires @layout(flat), @layout(soa), or @layout(aosoa(W)) element record");
+                    if (!rdef.is_flat_c and !has_phys_col and !rdef.auto_layout_requested) {
+                        self.addError(.invalid_ffi_type, span, "Rust FFI Collection requires @layout(flat), @layout(auto), @layout(soa), or @layout(aosoa(W)) element record");
                         return;
                     }
                     const was_flat = rdef.is_flat_c;
@@ -3195,15 +3262,29 @@ const Analyzer = struct {
             },
             .path_borrow => |pb| {
                 if (pb.base.* == .collection) {
+                    if (pb.base.collection.elem_record) |ridx| {
+                        const rdef = &self.record_defs.items[ridx];
+                        if (rdef.auto_layout_requested) rdef.has_rust_soa_query = true;
+                        for (pb.paths) |fp| {
+                            if (fp.len == 0) continue;
+                            const fnm = fp[0].slice(self.source);
+                            for (rdef.fields, 0..) |rf, fi| {
+                                if (std.mem.eql(u8, rf.name, fnm) and fi < rdef.hot_fields.len) {
+                                    rdef.hot_fields[fi] = true;
+                                }
+                            }
+                        }
+                    }
                     self.validateRustFFIType(span, pb.base, is_return);
                     return;
                 }
                 if (recordOfType(pb.base)) |ridx| {
                     const rdef = &self.record_defs.items[ridx];
-                    if (!rdef.is_flat_c) {
-                        self.addError(.invalid_ffi_type, span, "Rust FFI record borrow requires @layout(flat)");
+                    if (!isRustBridgeableRecord(rdef)) {
+                        self.addError(.invalid_ffi_type, span, "Rust FFI record borrow requires @layout(flat) or liftable record");
                         return;
                     }
+                    rdef.participates_in_rust = true;
                     _ = self.isFlatCABIScalarOrRecord(span, pb.base, 0);
                     return;
                 }
@@ -4026,6 +4107,7 @@ const Analyzer = struct {
         var perm_trace: std.ArrayList(PermTraceOp) = .empty;
         var disjoint_certs: std.ArrayList(DisjointCertEmit) = .empty;
         var decreases_certs: std.ArrayList(law_verifier.DecreasesCertEmit) = .empty;
+        var fork_certs: std.ArrayList(ForkCertEmit) = .empty;
         var fn_param_names = try self.alloc.alloc([]const u8, f.params.len);
         for (f.params, 0..) |p, pi| fn_param_names[pi] = p.name.slice(self.source);
         if (f.decreases) |dec| _ = try self.checkExpr(dec, null);
@@ -4034,6 +4116,7 @@ const Analyzer = struct {
         const prev_pt = self.current_perm_trace;
         const prev_dc = self.current_disjoint_certs;
         const prev_dec_certs = self.current_decreases_certs;
+        const prev_fc = self.current_fork_certs;
         const prev_fn_name = self.current_fn_name;
         const prev_fn_params = self.current_fn_params;
         const prev_fn_dec = self.current_fn_decreases;
@@ -4046,6 +4129,7 @@ const Analyzer = struct {
         self.current_perm_trace = &perm_trace;
         self.current_disjoint_certs = &disjoint_certs;
         self.current_decreases_certs = &decreases_certs;
+        self.current_fork_certs = &fork_certs;
         self.current_fn_name = fname;
         self.current_fn_params = fn_param_names;
         self.current_fn_decreases = f.decreases;
@@ -4060,6 +4144,7 @@ const Analyzer = struct {
             self.current_perm_trace = prev_pt;
             self.current_disjoint_certs = prev_dc;
             self.current_decreases_certs = prev_dec_certs;
+            self.current_fork_certs = prev_fc;
             self.current_fn_name = prev_fn_name;
             self.current_fn_params = prev_fn_params;
             self.current_fn_decreases = prev_fn_dec;
@@ -4139,6 +4224,7 @@ const Analyzer = struct {
             .perm_trace = try perm_trace.toOwnedSlice(self.alloc),
             .disjoint_certs = try disjoint_certs.toOwnedSlice(self.alloc),
             .decreases_certs = try decreases_certs.toOwnedSlice(self.alloc),
+            .fork_certs = try fork_certs.toOwnedSlice(self.alloc),
             .returned_origin = fsig.returned_origin,
         });
     }
@@ -4168,10 +4254,13 @@ const Analyzer = struct {
 
         var extra_releases: std.ArrayList(EarlyReleaseTrigger) = .empty;
 
-        for (blk.stmts, 0..) |st, si| {
+        for (blk.stmts, 0..) |*st, si| {
             const scopes_before = self.scopes.items.len;
-            try self.checkStmt(&st);
-            if (st == .let_stmt and self.scopes.items.len > scopes_before) {
+            if (st.* == .use_stmt) {
+                return try self.checkUseStmtDesugar(st, blk.stmts[si + 1 ..], blk.tail, if (enforce_tail) expected else null);
+            }
+            try self.checkStmt(st);
+            if (st.* == .let_stmt and self.scopes.items.len > scopes_before) {
                 const last_b = self.scopes.items[self.scopes.items.len - 1];
                 if (last_b.view_id) |ret_vid| {
                     if (self.lastUseStmtAfter(blk, si, last_b.name)) |rel_idx| {
@@ -4203,6 +4292,137 @@ const Analyzer = struct {
         enforce_tail: bool,
     ) std.mem.Allocator.Error!ExprResult {
         return try self.checkBlockWithViewRelease(blk, expected, enforce_tail, null, null);
+    }
+
+    /// Desugar `use p1, ..., pn <- expr; <rest>` into `expr(..., fn(p1, ..., pn) { <rest> })`
+    /// (callback form, when `expr` is a call) or `Monad.bind(expr, fn(p1, ...) { <rest> })`
+    /// (monadic form, otherwise). The continuation is the remaining statements plus the
+    /// block tail, checked as the body of a synthetic lambda.
+    fn checkUseStmtDesugar(
+        self: *Analyzer,
+        stmt: *const ast.Stmt,
+        rest: []const ast.Stmt,
+        tail: ?*const ast.Expr,
+        expected: ?*const Ty,
+    ) std.mem.Allocator.Error!ExprResult {
+        const us = stmt.use_stmt;
+        const lam_params = try self.alloc.alloc(ast.Param, us.patterns.len);
+        var patterns_ok = true;
+        for (us.patterns, 0..) |pat, pi| {
+            switch (pat.*) {
+                .ident => |id| lam_params[pi] = .{ .span = id.span, .label = null, .mutable = id.mutable, .name = id.name, .ty = null },
+                .wildcard => |ws| lam_params[pi] = .{ .span = ws, .label = null, .mutable = false, .name = ws, .ty = null },
+                else => {
+                    self.addError(.type_mismatch, pat.getSpan(), "'use' patterns must be identifiers or '_'");
+                    patterns_ok = false;
+                    lam_params[pi] = .{ .span = us.span, .label = null, .mutable = false, .name = us.span, .ty = null };
+                },
+            }
+        }
+        if (!patterns_ok) return .{ .ty = try self.allocTy(.err), .range = null };
+
+        const cont_body = ast.Block{ .span = us.span, .attrs = &.{}, .stmts = rest, .tail = tail };
+        const lam_expr = try self.alloc.create(ast.Expr);
+        lam_expr.* = .{ .lambda = .{ .span = us.span, .params = lam_params, .ret = null, .body = cont_body } };
+
+        if (us.expr.* == .call) {
+            const c = us.expr.call;
+            // Disambiguate callback form (`use x <- f(args)` = `f(args, fn(x) {...})`)
+            // from a plain call that returns a monad (`use x <- inc_opt(v)` = `bind(inc_opt(v), ...)`):
+            // the callee must be a known function whose last parameter is a callback of matching arity.
+            const diag_mark = self.diagnostics.items.len;
+            const callee_res = try self.checkExpr(c.callee, null);
+            const callee_bad = self.diagnostics.items.len != diag_mark;
+            self.diagnostics.shrinkRetainingCapacity(diag_mark);
+            var is_callback = false;
+            if (!callee_bad and callee_res.ty.* == .fn_ty) {
+                const ft = callee_res.ty.fn_ty;
+                if (ft.params.len > 0 and ft.params[ft.params.len - 1].* == .fn_ty) {
+                    is_callback = ft.params[ft.params.len - 1].fn_ty.params.len == us.patterns.len;
+                }
+            } else if (callee_bad) {
+                // e.g. a trait-method callee such as `bind(m)` — let normal call checking resolve it.
+                is_callback = true;
+            }
+            if (is_callback) {
+                const args = try self.alloc.alloc(ast.CallArg, c.args.len + 1);
+                @memcpy(args[0..c.args.len], c.args);
+                args[c.args.len] = .{ .span = us.span, .label = null, .value = lam_expr };
+                const call_expr = try self.alloc.create(ast.Expr);
+                call_expr.* = .{ .call = .{ .span = us.span, .callee = c.callee, .args = args } };
+                const res = try self.checkExpr(call_expr, expected);
+                try self.use_desugared_calls.put(self.alloc, stmt, call_expr);
+                try self.use_result_types.put(self.alloc, stmt, res.ty);
+                return res;
+            }
+        }
+
+        if (us.patterns.len == 0) {
+            self.addError(.type_mismatch, us.span, "monadic 'use <-' requires a pattern; write 'use _ <- m' to discard the payload");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const m_res = try self.checkExpr(us.expr, null);
+        const tidx = self.resolveVisibleTraitIndex("Monad", us.span) orelse {
+            self.addError(.type_mismatch, us.span, "no 'Monad' trait in scope for monadic 'use <-' desugaring");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        };
+        const tr = self.trait_defs.items[tidx];
+        var bind_opt: ?TraitMethodDef = null;
+        for (tr.methods) |mm| {
+            if (std.mem.eql(u8, mm.name, "bind")) {
+                bind_opt = mm;
+                break;
+            }
+        }
+        const m = bind_opt orelse {
+            self.addError(.type_mismatch, us.span, "'Monad' trait has no 'bind' method");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        };
+        if (m.params.len != 2) {
+            self.addError(.type_mismatch, us.span, "'Monad.bind' must take exactly two parameters");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        var subst: std.StringHashMapUnmanaged(*const Ty) = .empty;
+        if (expected) |exp| {
+            if (exp.* != .err) _ = self.unifyType(m.ret, exp, &subst) catch false;
+        }
+        if (!(self.unifyType(m.params[0], m_res.ty, &subst) catch false)) {
+            self.addError(.type_mismatch, us.expr.getSpan(), "'use <-' value type does not match any 'Monad.bind' receiver");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const k_ty = try self.substituteType(m.params[1], &subst);
+        const lam_res = try self.checkExpr(lam_expr, k_ty);
+        if (!(self.unifyType(m.params[1], lam_res.ty, &subst) catch false)) {
+            self.addError(.type_mismatch, us.span, "'use <-' continuation does not match the 'Monad.bind' callback signature");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const t_args = try self.alloc.alloc(*const Ty, tr.params.len);
+        const t_hkts = try self.alloc.alloc(?[]const u8, tr.params.len);
+        for (tr.params, 0..) |tp, pi| {
+            if (tp.arity >= 1) {
+                const hkey = try std.fmt.allocPrint(self.alloc, "__hkt__{s}", .{tp.name});
+                t_hkts[pi] = if (subst.get(hkey)) |hty| self.hktNameFromTy(hty) else if (self.isHKTActive(tp.name)) tp.name else null;
+                t_args[pi] = try self.allocTy(.{ .type_var = tp.name });
+            } else {
+                t_hkts[pi] = null;
+                t_args[pi] = subst.get(tp.name) orelse try self.allocTy(.{ .type_var = tp.name });
+            }
+        }
+        const witness = self.resolveTraitWitness(tidx, t_args, t_hkts, us.span, true) orelse
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        const m_targs = try self.alloc.alloc(*const Ty, m.type_params.len);
+        for (m.type_params, 0..) |tp, ti| {
+            m_targs[ti] = subst.get(tp) orelse try self.allocTy(.{ .type_var = tp });
+        }
+        try self.use_bind_resolutions.put(self.alloc, stmt, .{
+            .kind = .{ .trait_method = .{ .method_name = "bind", .witness = witness } },
+            .witnesses = &.{},
+            .type_args = m_targs,
+        });
+        try self.use_bind_lambdas.put(self.alloc, stmt, lam_expr);
+        const res_ty = try self.substituteType(m.ret, &subst);
+        try self.use_result_types.put(self.alloc, stmt, res_ty);
+        return .{ .ty = res_ty, .range = null };
     }
 
     fn releaseActiveViewById(self: *Analyzer, vid: usize) void {
@@ -4310,10 +4530,7 @@ const Analyzer = struct {
                 }
             },
             .use_stmt => |us| {
-                const rhs_res = try self.checkExpr(us.expr, null);
-                for (us.patterns) |pat| {
-                    try self.bindPattern(pat, rhs_res.ty, rhs_res.range, false);
-                }
+                self.addError(.type_mismatch, us.span, "'use <-' is only supported as a statement directly inside a block");
             },
             .assign_stmt => |asg| {
                 const prev_wv = self.pending_write_val;
@@ -4409,7 +4626,9 @@ const Analyzer = struct {
                             }
                         } else if (vb.view_root) |vr| {
                             self.invalidateRootFieldRanges(vr);
-                        } else if (asg.value.* == .record_lit) {
+                        } else {
+                            vb.range = post_range orelse vb.ty.rangeOf();
+                            if (asg.value.* == .record_lit) {
                             if (recordOfType(vb.ty)) |ridx| {
                                 const rdef = self.record_defs.items[ridx];
                                 for (asg.value.record_lit.fields) |rf_init| {
@@ -4423,6 +4642,7 @@ const Analyzer = struct {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 } else if (self.extractPureFieldPath(asg.target)) |fp| {
@@ -4469,15 +4689,17 @@ const Analyzer = struct {
                     try self.verifyWhileDecreasesStmt(ws.span, ws.cond, dec, ws.body);
                 }
                 const saved_ranges = try self.alloc.alloc(?IntRange, self.scopes.items.len);
-                for (self.scopes.items, 0..) |sb, si| saved_ranges[si] = sb.range;
-                const saved_field_ranges = try self.alloc.dupe(FieldRangeEntry, self.field_ranges.items);
-                defer {
-                    for (0..saved_ranges.len) |si| {
-                        if (si < self.scopes.items.len) self.scopes.items[si].range = saved_ranges[si];
+                const mutated_in_loop = try self.alloc.alloc(bool, self.scopes.items.len);
+                for (self.scopes.items, 0..) |*sb, si| {
+                    saved_ranges[si] = sb.range;
+                    const mut = sb.mutable and self.blockMutatesIdent(&ws.body, sb.name);
+                    mutated_in_loop[si] = mut;
+                    if (mut) {
+                        sb.range = sb.ty.rangeOf();
+                        self.invalidateRootFieldRanges(sb.name);
                     }
-                    self.field_ranges.clearRetainingCapacity();
-                    self.field_ranges.appendSlice(self.alloc, saved_field_ranges) catch {};
                 }
+                const saved_field_ranges = try self.alloc.dupe(FieldRangeEntry, self.field_ranges.items);
                 {
                     const saved_ssa = try self.alloc.alloc(u32, self.scopes.items.len);
                     for (self.scopes.items, 0..) |*sb, si| {
@@ -4497,6 +4719,23 @@ const Analyzer = struct {
                     try self.applyBranchGuard(ws.cond, true);
                     _ = try self.checkBlock(&ws.body, null, false);
                 }
+                for (0..saved_ranges.len) |si| {
+                    if (si < self.scopes.items.len) {
+                        if (mutated_in_loop[si]) {
+                            self.scopes.items[si].range = self.scopes.items[si].ty.rangeOf();
+                        } else {
+                            self.scopes.items[si].range = saved_ranges[si];
+                        }
+                    }
+                }
+                self.field_ranges.clearRetainingCapacity();
+                self.field_ranges.appendSlice(self.alloc, saved_field_ranges) catch {};
+                for (0..mutated_in_loop.len) |si| {
+                    if (si < self.scopes.items.len and mutated_in_loop[si]) {
+                        self.invalidateRootFieldRanges(self.scopes.items[si].name);
+                    }
+                }
+                try self.applyBranchGuard(ws.cond, false);
             },
             .for_stmt => |fs| {
                 const iter_res = try self.checkExpr(fs.iter, null);
@@ -4544,8 +4783,18 @@ const Analyzer = struct {
                 if (is_zero_trip) self.in_dead_branch = true;
                 defer self.in_dead_branch = prev_dead;
                 const loop_acc_start = if (self.current_accesses) |al| al.items.len else 0;
-                for (fs.body.stmts) |st| try self.checkStmt(&st);
-                if (fs.body.tail) |tail| _ = try self.checkExpr(tail, null);
+                var body_use = false;
+                for (fs.body.stmts, 0..) |*st, si| {
+                    if (st.* == .use_stmt) {
+                        body_use = true;
+                        _ = try self.checkUseStmtDesugar(st, fs.body.stmts[si + 1 ..], fs.body.tail, null);
+                        break;
+                    }
+                    try self.checkStmt(st);
+                }
+                if (!body_use) {
+                    if (fs.body.tail) |tail| _ = try self.checkExpr(tail, null);
+                }
                 if (iter_res.ty.* == .collection) {
                     if (recordOfType(elem_ty)) |ridx| {
                         self.markHotFieldsSince(ridx, loop_acc_start);
@@ -5782,7 +6031,7 @@ const Analyzer = struct {
                         else => null,
                     };
                     lr = try self.checkExpr(b.left, l_exp);
-                    const r_hint: ?*const Ty = if (r_lit and lr.ty.* != .int_range and lr.ty.* != .err) lr.ty else null;
+                    const r_hint: ?*const Ty = if (r_lit and b.op != .shl and b.op != .shr and lr.ty.* != .int_range and lr.ty.* != .err) lr.ty else null;
                     rr = try self.checkExpr(b.right, r_hint);
                 }
                 switch (b.op) {
@@ -6277,8 +6526,15 @@ const Analyzer = struct {
                     defer self.popScope();
                     try self.applyBranchGuard(ie.cond, true);
                     try self.current_sym_guards.append(self.alloc, ie.cond);
-                    for (ie.then_block.stmts) |st| try self.checkStmt(&st);
-                    then_res = if (ie.then_block.tail) |t|
+                    var then_use: ?ExprResult = null;
+                    for (ie.then_block.stmts, 0..) |*st, si| {
+                        if (st.* == .use_stmt) {
+                            then_use = try self.checkUseStmtDesugar(st, ie.then_block.stmts[si + 1 ..], ie.then_block.tail, expected);
+                            break;
+                        }
+                        try self.checkStmt(st);
+                    }
+                    then_res = then_use orelse if (ie.then_block.tail) |t|
                         try self.checkExpr(t, expected)
                     else
                         .{ .ty = try self.allocTy(.unit), .range = null };
@@ -6674,6 +6930,7 @@ const Analyzer = struct {
                 self.active_fork_start = prev_fork_start;
 
                 // Pairwise disjointness check (ScopedForkJoin.lean + AffineIndex.lean).
+                var had_race = false;
                 var i: usize = 0;
                 while (i < branch_lists.len) : (i += 1) {
                     var j: usize = i + 1;
@@ -6687,6 +6944,7 @@ const Analyzer = struct {
                                 }
                                 const same_field = fieldsMayOverlap(a.field_idx, b.field_idx);
                                 if (same_field) {
+                                    had_race = true;
                                     self.addError(.fork_data_race, b.span, "fork/join data race: concurrent branches share conflicting read/write or write/write access");
                                 } else if (a.record_idx != null and a.field_idx != null and b.field_idx != null) {
                                     // Distinct sibling fields written concurrently forbid same-byte packing!
@@ -6694,6 +6952,43 @@ const Analyzer = struct {
                                 }
                             }
                         }
+                    }
+                }
+
+                if (!had_race) {
+                    if (self.current_fork_certs) |fc_list| {
+                        var idx_keys: std.ArrayList(AccessIndex) = .empty;
+                        const tasks = try self.alloc.alloc(ForkTaskEmit, branch_lists.len);
+                        for (branch_lists, 0..) |bl, bi| {
+                            const task_acc = try self.alloc.alloc(ForkAccessEmit, bl.items.len);
+                            for (bl.items, 0..) |acc, ai| {
+                                var idx_slot: usize = 0;
+                                if (acc.index_key) |ik| {
+                                    var found: ?usize = null;
+                                    for (idx_keys.items, 0..) |prev_ik, ki| {
+                                        if (accessIndexEql(prev_ik, ik)) {
+                                            found = ki + 1;
+                                            break;
+                                        }
+                                    }
+                                    if (found) |fslot| {
+                                        idx_slot = fslot;
+                                    } else {
+                                        try idx_keys.append(self.alloc, ik);
+                                        idx_slot = idx_keys.items.len;
+                                    }
+                                }
+                                task_acc[ai] = .{
+                                    .root_name = acc.root_name,
+                                    .record_idx = acc.record_idx,
+                                    .field_idx = acc.field_idx,
+                                    .index_slot = idx_slot,
+                                    .is_write = acc.is_write,
+                                };
+                            }
+                            tasks[bi] = .{ .accesses = task_acc };
+                        }
+                        try fc_list.append(self.alloc, .{ .tasks = tasks });
                     }
                 }
 
@@ -8972,6 +9267,40 @@ const Analyzer = struct {
                 }
                 return .{ .ty = target_ty, .range = res_range };
             },
+            .div_checked, .rem_checked => {
+                if (lr.ty.* == .f32 or lr.ty.* == .f64 or rr.ty.* == .f32 or rr.ty.* == .f64) {
+                    self.addError(.type_mismatch, span, "'/?' and '%?' require integer operands");
+                    return .{ .ty = try self.allocTy(.err), .range = null };
+                }
+                const r1 = lr.range orelse lr.ty.rangeOf();
+                const r2 = rr.range orelse rr.ty.rangeOf();
+                var inner_it: ?IntType = null;
+                if (expected) |exp| {
+                    if (exp.* == .option) {
+                        if (exp.option.isInteger()) |eit| {
+                            if (r1 != null and r2 != null and r1.?.fitsType(eit) and r2.?.fitsType(eit)) {
+                                inner_it = eit;
+                            }
+                        }
+                    }
+                }
+                if (inner_it == null and r1 != null and r2 != null) {
+                    inner_it = int_range.inferIntegerType(r1.?.join(r2.?));
+                }
+                const final_it = inner_it orelse blk: {
+                    const li = lr.ty.isInteger();
+                    const ri = rr.ty.isInteger();
+                    if (li != null and ri != null) {
+                        const signed = li.?.signed or ri.?.signed;
+                        const a_need: u16 = if (signed and !li.?.signed) @min(lexer.max_int_bits, li.?.bits +| 1) else li.?.bits;
+                        const b_need: u16 = if (signed and !ri.?.signed) @min(lexer.max_int_bits, ri.?.bits +| 1) else ri.?.bits;
+                        break :blk IntType{ .signed = signed, .bits = @max(a_need, b_need) };
+                    }
+                    break :blk li orelse ri orelse IntType{ .signed = false, .bits = 64 };
+                };
+                const inner_ty = try self.allocTy(.{ .int = final_it });
+                return .{ .ty = try self.allocTy(.{ .option = inner_ty }), .range = null };
+            },
             .add, .sub, .mul, .div, .rem, .bit_or, .bit_xor, .bit_and, .shl, .shr => {
                 if (lr.ty.* == .f32 or lr.ty.* == .f64 or rr.ty.* == .f32 or rr.ty.* == .f64) {
                     const joined = try self.joinLosslessScalarTy(lr.ty, rr.ty);
@@ -8988,7 +9317,32 @@ const Analyzer = struct {
                         .add => r1.?.add(r2.?),
                         .sub => r1.?.sub(r2.?),
                         .mul => r1.?.mul(r2.?),
-                        else => r1.?.join(r2.?),
+                        .div, .rem => blk: {
+                            if (!r2.?.excludesZero()) {
+                                self.addError(.potential_overflow, span, "division or remainder by a divisor whose range includes 0; guard with '!= 0' / '> 0' or use '/?' / '%?'");
+                                return .{ .ty = try self.allocTy(.err), .range = null };
+                            }
+                            break :blk if (op == .div) r1.?.div(r2.?) else r1.?.rem(r2.?);
+                        },
+                        .shl, .shr => blk: {
+                            if (r2.? != .bounded or r2.?.bounded.lo < 0 or r2.?.bounded.hi >= lexer.max_int_bits) {
+                                self.addError(.invalid_int_range, span, "shift amount must be proven non-negative and less than 65535");
+                                return .{ .ty = try self.allocTy(.err), .range = null };
+                            }
+                            break :blk if (op == .shl) r1.?.shl(r2.?) else r1.?.shr(r2.?);
+                        },
+                        .bit_and, .bit_or, .bit_xor => blk: {
+                            const operation_type = int_range.inferIntegerType(r1.?.join(r2.?)) orelse break :blk null;
+                            if (!r1.?.fitsType(operation_type) or !r2.?.fitsType(operation_type)) break :blk null;
+                            const bit_op: IntRange.BitwiseOp = switch (op) {
+                                .bit_and => .bit_and,
+                                .bit_or => .bit_or,
+                                .bit_xor => .bit_xor,
+                                else => unreachable,
+                            };
+                            break :blk r1.?.bitwise(r2.?, bit_op, operation_type);
+                        },
+                        else => unreachable,
                     };
                     if (out_range == null) {
                         self.addError(.width_exceeded, span, "arithmetic interval exceeds maximum supported bit width (65535 bits)");
@@ -10180,6 +10534,65 @@ const Analyzer = struct {
         return false;
     }
 
+    fn assignTargetRootIdent(self: *const Analyzer, target: *const ast.Expr) ?[]const u8 {
+        return switch (target.*) {
+            .ident => |sp| sp.slice(self.source),
+            .field => |fld| self.assignTargetRootIdent(fld.target),
+            .index => |ix| self.assignTargetRootIdent(ix.target),
+            else => null,
+        };
+    }
+
+    fn exprMutatesIdent(self: *const Analyzer, expr: *const ast.Expr, name: []const u8) bool {
+        return switch (expr.*) {
+            .block => |b| self.blockMutatesIdent(&b, name),
+            .if_expr => |ie| self.blockMutatesIdent(&ie.then_block, name) or
+                (if (ie.else_branch) |eb| self.exprMutatesIdent(eb, name) else false),
+            .case_expr => |ce| blk: {
+                for (ce.arms) |arm| {
+                    if (self.exprMutatesIdent(arm.body, name)) break :blk true;
+                }
+                break :blk false;
+            },
+            .view_expr => |vw| self.blockMutatesIdent(&vw.body, name),
+            .fork_expr => |fk| blk: {
+                for (fk.branches) |*br| {
+                    if (self.blockMutatesIdent(br, name)) break :blk true;
+                }
+                break :blk false;
+            },
+            .using_expr => |ue| self.exprMutatesIdent(ue.target, name),
+            else => false,
+        };
+    }
+
+    fn stmtMutatesIdent(self: *const Analyzer, stmt: *const ast.Stmt, name: []const u8) bool {
+        return switch (stmt.*) {
+            .let_stmt => |ls| self.exprMutatesIdent(ls.value, name),
+            .use_stmt => |us| self.exprMutatesIdent(us.expr, name),
+            .assign_stmt => |asg| blk: {
+                if (self.assignTargetRootIdent(asg.target)) |root| {
+                    if (std.mem.eql(u8, root, name)) break :blk true;
+                }
+                break :blk self.exprMutatesIdent(asg.value, name);
+            },
+            .return_stmt => |rs| if (rs.value) |v| self.exprMutatesIdent(v, name) else false,
+            .while_stmt => |ws| self.blockMutatesIdent(&ws.body, name),
+            .for_stmt => |fs| self.blockMutatesIdent(&fs.body, name),
+            .expr_stmt => |es| self.exprMutatesIdent(es.expr, name),
+        };
+    }
+
+    fn blockMutatesIdent(self: *const Analyzer, blk: *const ast.Block, name: []const u8) bool {
+        for (blk.stmts) |*st| {
+            if (self.stmtMutatesIdent(st, name)) return true;
+        }
+        if (blk.tail) |t| {
+            if (self.exprMutatesIdent(t, name)) return true;
+        }
+        return false;
+    }
+
     fn lastUseStmtInBlock(self: *const Analyzer, blk: *const ast.Block, name: []const u8) ?usize {
         if (blk.tail) |t| {
             if (self.exprMentionsIdent(t, name)) return null;
@@ -10493,8 +10906,9 @@ const Analyzer = struct {
                 .is_packable = info.packable and !addr_taken and rdef.type_params.len == 0,
             };
         }
+        const flat_naive = try layout.planFlatCLayout(self.alloc, schemas);
         const base_naive = if (rdef.is_flat_c)
-            try layout.planFlatCLayout(self.alloc, schemas)
+            flat_naive
         else
             try layout.planRecordLayout(self.alloc, schemas, rdef.conflicts.items);
         var unpacked_any = false;
@@ -10526,16 +10940,20 @@ const Analyzer = struct {
 
         var auto_decision: ?layout.AutoLayoutDecision = null;
         if (rdef.auto_layout_requested) {
-            const decision = layout.selectAutoCollectionLayout(.{
-                .total_record_bytes = @max(@as(usize, 1), base_planned.size),
-                .hot_record_bytes = hot_bytes,
-                .hot_field_count = hot_count,
-                .total_field_count = rdef.fields.len,
-                .has_simd_loop = rdef.simd_loop_seen,
-                .observed_len = rdef.observed_collection_len,
-            });
-            auto_decision = decision;
-            rdef.collection_layout = decision.selected;
+            if (rdef.has_rust_soa_query) {
+                rdef.collection_layout = .soa;
+            } else {
+                const decision = layout.selectAutoCollectionLayout(.{
+                    .total_record_bytes = @max(@as(usize, 1), base_planned.size),
+                    .hot_record_bytes = hot_bytes,
+                    .hot_field_count = hot_count,
+                    .total_field_count = rdef.fields.len,
+                    .has_simd_loop = rdef.simd_loop_seen,
+                    .observed_len = rdef.observed_collection_len,
+                });
+                auto_decision = decision;
+                rdef.collection_layout = decision.selected;
+            }
         }
 
         var final_planned = base_planned;
@@ -10565,6 +10983,49 @@ const Analyzer = struct {
             };
         }
 
+        var lift_strat: ?rust_lift.RustLiftStrategy = null;
+        var lift_obs: rust_lift.RustObs = .closed_opaque;
+        if (rdef.is_flat_c) {
+            if (rdef.participates_in_rust or rdef.rust_derives.len > 0) {
+                lift_strat = .flat_pinned;
+                lift_obs = .c_abi_pinned;
+            }
+        } else if (rdef.participates_in_rust and rdef.collection_layout == null and !rdef.is_packed_attr and rdef.fields.len > 0) {
+            const permuted = try layout.planPermutedFlatLayout(self.alloc, schemas);
+            var has_subbyte_or_bool = false;
+            var all_scalar = true;
+            for (rdef.fields) |f| {
+                switch (f.ty.*) {
+                    .bool => has_subbyte_or_bool = true,
+                    .int => |it| {
+                        if (it.bits < 8 or it.bits % 8 != 0) has_subbyte_or_bool = true;
+                    },
+                    .f32, .f64 => {},
+                    else => all_scalar = false,
+                }
+            }
+            const slice_projected = if (self.user_rust_source) |urs|
+                rust_lift.anyFnProjectsSliceElemField(urs, rdef.local_name)
+            else
+                false;
+            if (!rdef.has_pod_derive and all_scalar and has_subbyte_or_bool and !slice_projected) {
+                const compact = try layout.forceCompactLayout(self.alloc, schemas);
+                if (compact.size < permuted.size) {
+                    lift_strat = .bit_packed_iso;
+                    lift_obs = if (rdef.rust_derives.len > 0) .trait_only else .closed_opaque;
+                    final_planned = compact;
+                } else {
+                    lift_strat = .permuted_zero_pad;
+                    lift_obs = .field_projected;
+                    final_planned = permuted;
+                }
+            } else {
+                lift_strat = .permuted_zero_pad;
+                lift_obs = .field_projected;
+                final_planned = permuted;
+            }
+        }
+
         if (rdef.has_pod_derive) {
             var sum_sizes: usize = 0;
             var all_pod_safe = rdef.fields.len > 0;
@@ -10581,6 +11042,7 @@ const Analyzer = struct {
 
         out[ridx] = .{
             .name = rdef.name,
+            .local_name = rdef.local_name,
             .span = rdef.span,
             .fields = rdef.fields,
             .conflicts = try rdef.conflicts.toOwnedSlice(self.alloc),
@@ -10592,6 +11054,9 @@ const Analyzer = struct {
             .rust_derives = rdef.rust_derives,
             .rust_attrs = rdef.rust_attrs,
             .has_pod_derive = rdef.has_pod_derive,
+            .rust_lift_strategy = lift_strat,
+            .rust_obs = lift_obs,
+            .flat_c_size = flat_naive.size,
         };
         if (rdef.collection_layout) |cl| {
             if (!self.hasCollectionNamed(rdef.name)) {
@@ -11290,6 +11755,26 @@ pub fn analyzeWithModulesAndManifest(
     project_pkg_name: ?[]const u8,
     declared_rust_crates: ?[]const []const u8,
 ) std.mem.Allocator.Error!CheckedModule {
+    return analyzeWithModulesManifestAndRust(
+        allocator,
+        tree,
+        modules,
+        entry_module_id,
+        project_pkg_name,
+        declared_rust_crates,
+        null,
+    );
+}
+
+pub fn analyzeWithModulesManifestAndRust(
+    allocator: std.mem.Allocator,
+    tree: *const ast.Ast,
+    modules: []const ModuleSliceInfo,
+    entry_module_id: usize,
+    project_pkg_name: ?[]const u8,
+    declared_rust_crates: ?[]const []const u8,
+    user_rust_source: ?[]const u8,
+) std.mem.Allocator.Error!CheckedModule {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const alloc = arena.allocator();
@@ -11328,6 +11813,7 @@ pub fn analyzeWithModulesAndManifest(
         .current_fn_ret = null,
         .project_pkg_name = project_pkg_name,
         .declared_rust_crates = declared_rust_crates,
+        .user_rust_source = user_rust_source,
     };
 
     try az.registerImports();
@@ -11401,6 +11887,8 @@ pub fn analyzeWithModulesAndManifest(
         };
     }
 
+    const inlined_cbs = try rust_lift.collectInlinedRustCallbacks(alloc, tree);
+
     return .{
         .arena = arena,
         .source = tree.source,
@@ -11427,6 +11915,11 @@ pub fn analyzeWithModulesAndManifest(
         .call_trait_resolutions = az.call_trait_resolutions,
         .numeral_trait_resolutions = az.numeral_trait_resolutions,
         .assign_trait_resolutions = az.assign_trait_resolutions,
+        .use_desugared_calls = az.use_desugared_calls,
+        .use_bind_resolutions = az.use_bind_resolutions,
+        .use_bind_lambdas = az.use_bind_lambdas,
+        .use_result_types = az.use_result_types,
         .std_intrinsic_calls = az.std_intrinsic_calls,
+        .inlined_rust_cbs = inlined_cbs,
     };
 }

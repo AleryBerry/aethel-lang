@@ -1,0 +1,7 @@
+fn narrowed(a: Int(4..=4), b: Int(8..=8)) -> Int(0..=4) {
+  a & b
+}
+
+fn main() -> u8 {
+  narrowed(4, 8)
+}

@@ -1,0 +1,40 @@
+// `use ... <-` do-notation: flat monadic sequencing over the `Monad` trait
+// without writing nested `bind` callbacks by hand.
+import std/traits
+
+// Monadic form: `use x <- m` desugars to `Monad.bind(m, fn(x) { <rest> })`.
+fn inc_opt(m: Option(i32)) -> Option(i32) {
+  use x <- m
+  Some(x +% 1)
+}
+
+// Chained uses stay flat; the compiler nests the continuations.
+fn chain_opt(m: Option(i32)) -> Option(i32) {
+  use x <- m
+  use y <- inc_opt(Some(x))
+  Some(x +% y)
+}
+
+// `use _ <- m` sequences and discards the payload (short-circuits on None).
+fn second_or_none(m: Option(i32), n: Option(i32)) -> Option(i32) {
+  use _ <- m
+  use y <- n
+  Some(y)
+}
+
+// Callback form (Gleam-style): `use x <- f(args)` desugars to
+// `f(args, fn(x) { <rest> })` when the callee's last parameter is a callback.
+fn with_val(v: i32, k: fn(i32) -> i32) -> i32 {
+  k(v)
+}
+
+fn callback_add_one() -> i32 {
+  use x <- with_val(41)
+  x +% 1
+}
+
+fn main() {
+  println("chain=", chain_opt(Some(10)))
+  println("short-circuit=", second_or_none(None, Some(7)))
+  println("callback=", callback_add_one())
+}

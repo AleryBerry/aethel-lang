@@ -152,13 +152,15 @@ fn runCli(
         }
 
         const mod_infos = try slicesToModuleInfos(arena, loaded.slices);
-        var checked = try aethel.checkWithModulesAndManifest(
+        const merged_rust_src = try mergeRustSources(io, arena, resolved.user_rust_bridge, loaded.imported_rust_sources);
+        var checked = try aethel.sema.analyzeWithModulesManifestAndRust(
             arena,
             &tree,
             mod_infos,
             loaded.entry_module_id,
             resolved.pkg_name,
             resolved.declared_crates,
+            merged_rust_src,
         );
         defer checked.deinit();
         if (checked.hasErrors()) {
@@ -181,13 +183,9 @@ fn runCli(
         }
         if (emit_rust) {
             if (resolved.manifest != null) {
-                var user_src: ?[]const u8 = null;
-                if (resolved.user_rust_bridge) |bp| {
-                    user_src = Io.Dir.cwd().readFileAllocOptions(io, bp, arena, .limited(16 * 1024 * 1024), .of(u8), 0) catch null;
-                }
-                try aethel.rust_ffi.emitCargoProjectAdapter(&tree, &checked, user_src, resolved.pkg_name, stdout);
+                try aethel.rust_ffi.emitCargoProjectAdapter(&tree, &checked, merged_rust_src, resolved.pkg_name, stdout);
             } else {
-                try aethel.rust_ffi.emitRustAdapter(&tree, &checked, null, stdout);
+                try aethel.rust_ffi.emitRustAdapter(&tree, &checked, merged_rust_src, stdout);
             }
             try stdout.flush();
             return 0;
@@ -425,13 +423,15 @@ fn handleBuildOrRun(
     }
 
     const mod_infos = try slicesToModuleInfos(arena, loaded.slices);
-    var checked = try aethel.checkWithModulesAndManifest(
+    const merged_rust_src = try mergeRustSources(io, arena, resolved.user_rust_bridge, loaded.imported_rust_sources);
+    var checked = try aethel.sema.analyzeWithModulesManifestAndRust(
         arena,
         &tree,
         mod_infos,
         loaded.entry_module_id,
         resolved.pkg_name,
         resolved.declared_crates,
+        merged_rust_src,
     );
     defer checked.deinit();
     if (checked.hasErrors()) {
@@ -510,7 +510,7 @@ fn handleBuildOrRun(
     if (rust_path_opt) |rp| {
         rust_lib_opt = (try aethel.rust_ffi.compileRustStaticlib(io, arena, &tree, &checked, rp, raw_stem, stderr)) orelse return 1;
     } else if (resolved.manifest) |*pm| {
-        if (pm.rust_deps.len > 0 or resolved.user_rust_bridge != null) {
+        if (pm.rust_deps.len > 0 or resolved.user_rust_bridge != null or loaded.imported_rust_sources.len > 0) {
             cargo_pm_opt = pm;
             const cargo_release = release_flag or opt_level != .debug;
             const want_cross_lto = (backend == .llvm) and (release_flag or opt_level == .fast or opt_level == .small);
@@ -525,7 +525,7 @@ fn handleBuildOrRun(
                     resolved.user_rust_bridge,
                     cargo_release,
                     offline,
-                    .{ .use_cross_lto = true, .quiet_on_fail = true },
+                    .{ .use_cross_lto = true, .quiet_on_fail = true, .extra_rust_sources = loaded.imported_rust_sources },
                     stderr,
                 )) |cargo_out| {
                     rust_lib_opt = cargo_out.staticlib_path;
@@ -544,13 +544,22 @@ fn handleBuildOrRun(
                     resolved.user_rust_bridge,
                     cargo_release,
                     offline,
-                    .{ .use_cross_lto = false, .quiet_on_fail = false },
+                    .{ .use_cross_lto = false, .quiet_on_fail = false, .extra_rust_sources = loaded.imported_rust_sources },
                     stderr,
                 )) orelse return 1;
                 rust_lib_opt = cargo_out.staticlib_path;
                 link_flags = cargo_out.link_flags;
             }
         }
+    } else if (loaded.imported_rust_sources.len > 0) {
+        Io.Dir.cwd().createDirPath(io, ".aethel-build") catch {};
+        const imported_rs_path = try std.fmt.allocPrint(arena, ".aethel-build/{s}_imported.rs", .{raw_stem});
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = imported_rs_path, .data = merged_rust_src orelse "" }) catch |err| {
+            try stderr.print("error: failed to write merged imported Rust source '{s}': {s}\n", .{ imported_rs_path, @errorName(err) });
+            try stderr.flush();
+            return 1;
+        };
+        rust_lib_opt = (try aethel.rust_ffi.compileRustStaticlib(io, arena, &tree, &checked, imported_rs_path, raw_stem, stderr)) orelse return 1;
     }
 
     var build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, true, tried_cross_lto, stderr) orelse return 1;
@@ -568,7 +577,7 @@ fn handleBuildOrRun(
                 resolved.user_rust_bridge,
                 release_flag or opt_level != .debug,
                 offline,
-                .{ .use_cross_lto = false, .quiet_on_fail = false },
+                .{ .use_cross_lto = false, .quiet_on_fail = false, .extra_rust_sources = loaded.imported_rust_sources },
                 stderr,
             )) orelse return 1;
             rust_lib_opt = cargo_out.staticlib_path;
@@ -736,13 +745,15 @@ fn handleVerify(
     }
 
     const mod_infos = try slicesToModuleInfos(arena, loaded.slices);
-    var checked = try aethel.checkWithModulesAndManifest(
+    const merged_rust_src = try mergeRustSources(io, arena, resolved.user_rust_bridge, loaded.imported_rust_sources);
+    var checked = try aethel.sema.analyzeWithModulesManifestAndRust(
         arena,
         &tree,
         mod_infos,
         loaded.entry_module_id,
         resolved.pkg_name,
         resolved.declared_crates,
+        merged_rust_src,
     );
     defer checked.deinit();
 
@@ -1044,6 +1055,29 @@ fn resolveCliTarget(
         .declared_crates = null,
         .user_rust_bridge = null,
     };
+}
+
+fn mergeRustSources(
+    io: Io,
+    arena: std.mem.Allocator,
+    user_rust_bridge: ?[]const u8,
+    imported_rust_sources: []const []const u8,
+) !?[]const u8 {
+    var bridge_src: ?[]const u8 = null;
+    if (user_rust_bridge) |bp| {
+        bridge_src = Io.Dir.cwd().readFileAllocOptions(io, bp, arena, .limited(16 * 1024 * 1024), .of(u8), 0) catch null;
+    }
+    if (bridge_src == null and imported_rust_sources.len == 0) return null;
+    var buf: std.ArrayList(u8) = .empty;
+    for (imported_rust_sources) |rs| {
+        try buf.appendSlice(arena, rs);
+        if (rs.len > 0 and rs[rs.len - 1] != '\n') try buf.append(arena, '\n');
+    }
+    if (bridge_src) |bs| {
+        try buf.appendSlice(arena, bs);
+        if (bs.len > 0 and bs[bs.len - 1] != '\n') try buf.append(arena, '\n');
+    }
+    return try buf.toOwnedSlice(arena);
 }
 
 fn runZigBuildExe(

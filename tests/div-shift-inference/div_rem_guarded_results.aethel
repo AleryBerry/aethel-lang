@@ -1,0 +1,37 @@
+fn half_sum(a: i7, b: i7) -> i7 {
+  (a + b) / 2
+}
+
+fn mod4(x: u8) -> u2 {
+  x % 4
+}
+
+fn loop_until_zero(n: u8) -> u8 {
+  let mut v: u8 = n
+  let mut acc: u8 = 0
+  while v > 0 decreases v {
+    let q = 100 / v
+    acc = acc +| (q % 4)
+    v = v - 1
+  }
+  acc
+}
+
+fn loop_until_one(n: u8) -> u8 {
+  let mut v: u8 = n
+  let mut acc: u8 = 0
+  while v > 1 decreases v {
+    v = v - 1
+    let q = 10 / v
+    acc = acc +| (q % 4)
+  }
+  acc
+}
+
+fn main() -> u8 {
+  let hs = half_sum(60, 62)
+  let m: u2 = mod4(23)
+  let a = loop_until_zero(3)
+  let b = loop_until_one(3)
+  if hs == 61 && m == 3 && a == 3 && b == 3 { 0 } else { 1 }
+}

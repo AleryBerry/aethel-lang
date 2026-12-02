@@ -3,9 +3,11 @@ const Io = std.Io;
 const ast = @import("ast.zig");
 const sema = @import("sema.zig");
 const manifest = @import("manifest.zig");
+const rust_lift = @import("rust_lift.zig");
 
 const RustFFIEntry = struct {
     sym_name: []const u8,
+    aethel_local_name: []const u8 = "",
     call_path: []const u8,
     is_external_crate_call: bool = false,
     param_names: []const []const u8,
@@ -155,6 +157,7 @@ fn emitRustAdapterInner(
         for (fd.params, 0..) |p, pi| pnames[pi] = p.name.slice(tree.source);
         entries[entries_len] = .{
             .sym_name = sym,
+            .aethel_local_name = local_name,
             .call_path = call_path,
             .is_external_crate_call = is_ext_crate,
             .param_names = pnames,
@@ -202,6 +205,31 @@ fn emitRustAdapterInner(
             break;
         }
     }
+    for (checked.records) |rec| {
+        if (rec.rust_lift_strategy != null and rec.rust_lift_strategy.? != .flat_pinned) {
+            any_needs_shim = true;
+            break;
+        }
+    }
+
+    var stripped_struct_types: std.ArrayList([]const u8) = .empty;
+    var bit_packed_types: std.ArrayList([]const u8) = .empty;
+    for (checked.records) |rec| {
+        if (!rec.is_flat_c and rec.rust_lift_strategy == null) continue;
+        const lname = if (rec.local_name.len > 0) rec.local_name else rec.name;
+        if (cargo_crate_ident == null) {
+            stripped_struct_types.append(alloc, lname) catch {};
+            if (!std.mem.eql(u8, lname, rec.name)) {
+                stripped_struct_types.append(alloc, rec.name) catch {};
+            }
+        }
+        if (rec.rust_lift_strategy != null and rec.rust_lift_strategy.? == .bit_packed_iso) {
+            bit_packed_types.append(alloc, lname) catch {};
+            if (!std.mem.eql(u8, lname, rec.name)) {
+                bit_packed_types.append(alloc, rec.name) catch {};
+            }
+        }
+    }
 
     // Collect SoA / AoSoA wrapper structs needed by FFI entries.
     var soa_specs: std.ArrayList(SoaQuerySpec) = .empty;
@@ -212,40 +240,32 @@ fn emitRustAdapterInner(
         }
     }
 
-    // Emit shared C-ABI #[repr(C)] mirror structs, SoA queries, and AoSoA tiles before `mod aethel_rust_user`.
+    // Emit shared C-ABI #[repr(C)] mirror structs, lifted structs, SoA queries, and AoSoA tiles before `mod aethel_rust_user`.
     var emitted_header = false;
     for (checked.records) |rec| {
-        if (!rec.is_flat_c) continue;
-        if (cargo_crate_ident == null and user_rust_source != null and hasRustStructDef(user_rust_source.?, rec.name)) continue;
+        if (!rec.is_flat_c and rec.rust_lift_strategy == null) continue;
         if (!emitted_header) {
-            try writer.writeAll("\n// Verified flat C-ABI mirror structs (RustComplexABI.lean / ProcMacroInterop.lean)\n");
+            try writer.writeAll("\n// Verified flat C-ABI and lifted Rust mirror structs (RustComplexABI.lean / ProcMacroInterop.lean / RustDataLifting.lean)\n");
             emitted_header = true;
         }
-        try writer.writeAll("#[repr(C)]\n#[derive(Copy, Clone, Debug");
-        for (rec.rust_derives) |raw_drv| {
-            if (std.mem.eql(u8, raw_drv, "Copy") or std.mem.eql(u8, raw_drv, "Clone") or std.mem.eql(u8, raw_drv, "Debug")) {
-                continue;
-            }
-            if (std.mem.indexOf(u8, raw_drv, "::") != null and !std.mem.startsWith(u8, raw_drv, "::")) {
-                try writer.print(", ::{s}", .{raw_drv});
-            } else {
-                try writer.print(", {s}", .{raw_drv});
+        const strat = rec.rust_lift_strategy orelse .flat_pinned;
+        switch (strat) {
+            .flat_pinned => {
+                try emitRustFlatStruct(checked, &rec, false, writer);
+            },
+            .permuted_zero_pad => {
+                try emitRustFlatStruct(checked, &rec, true, writer);
+            },
+            .bit_packed_iso => {
+                try emitRustBitPackedIsoStruct(alloc, checked, &rec, writer);
+            },
+        }
+        if (rec.local_name.len > 0 and !std.mem.eql(u8, rec.local_name, rec.name)) {
+            try writer.print("#[allow(non_camel_case_types, dead_code)]\npub type {s} = {s};\n", .{ rec.local_name, rec.name });
+            if (strat == .bit_packed_iso) {
+                try writer.print("#[allow(non_camel_case_types, dead_code)]\npub type {s}Unpacked = {s}Unpacked;\n", .{ rec.local_name, rec.name });
             }
         }
-        try writer.writeAll(")]\n");
-        for (rec.rust_attrs) |ra| {
-            try writer.print("#[{s}]\n", .{ra});
-        }
-        try writer.print("pub struct {s} {{\n", .{rec.name});
-        for (rec.fields) |f| {
-            for (f.rust_attrs) |fa| {
-                try writer.print("    #[{s}]\n", .{fa});
-            }
-            try writer.print("    pub {s}: ", .{f.name});
-            try emitRustABITy(checked, f.ty, writer);
-            try writer.writeAll(",\n");
-        }
-        try writer.writeAll("}\n");
     }
 
     for (soa_specs.items) |qs| {
@@ -259,6 +279,9 @@ fn emitRustAdapterInner(
             try writer.writeAll("],\n");
         }
         try writer.writeAll("    pub len: usize,\n}\n");
+        if (!qs.is_mut) {
+            try writer.print("#[allow(dead_code)]\nimpl<'a> {s}<'a> {{\n    pub fn len(&self) -> usize {{ self.len }}\n    pub fn is_empty(&self) -> bool {{ self.len == 0 }}\n    pub fn iter_indices(&self) -> core::ops::Range<usize> {{ 0..self.len }}\n}}\n", .{qs.struct_name});
+        }
     }
 
     var emitted_tiles = std.StringHashMapUnmanaged(void).empty;
@@ -278,18 +301,27 @@ fn emitRustAdapterInner(
         try writer.print("\n#[allow(dead_code)]\npub struct {s}<'a> {{\n", .{as.view_name});
         try writer.print("    pub tiles: {s}{s}],\n", .{ ref_pre, as.tile_name });
         try writer.writeAll("    pub base_elem: usize,\n    pub len: usize,\n}\n");
+        if (!as.is_mut) {
+            try writer.print("#[allow(dead_code)]\nimpl<'a> {s}<'a> {{\n    pub fn len(&self) -> usize {{ self.len }}\n    pub fn is_empty(&self) -> bool {{ self.len == 0 }}\n    pub fn iter_indices(&self) -> core::ops::Range<usize> {{ 0..self.len }}\n}}\n", .{as.view_name});
+        }
     }
 
     if (cargo_crate_ident) |cid| {
         try writer.print("\nextern crate {s} as aethel_rust_user;\n\n", .{cid});
-    } else if (user_rust_source) |user_src| {
+    } else if (user_rust_source) |raw_user_src| {
         if (!any_needs_shim) {
-            try writer.writeAll(user_src);
-            if (user_src.len > 0 and user_src[user_src.len - 1] != '\n') {
+            try writer.writeAll(raw_user_src);
+            if (raw_user_src.len > 0 and raw_user_src[raw_user_src.len - 1] != '\n') {
                 try writer.writeByte('\n');
             }
             return;
         }
+        const user_src = rust_lift.rewriteUserRustSource(
+            alloc,
+            raw_user_src,
+            bit_packed_types.items,
+            stripped_struct_types.items,
+        ) catch raw_user_src;
         var line_it = std.mem.splitScalar(u8, user_src, '\n');
         while (line_it.next()) |line| {
             const trimmed = std.mem.trimStart(u8, line, " \t\r");
@@ -315,7 +347,7 @@ fn emitRustAdapterInner(
         if (user_rust_source != null and hasExplicitExternCExport(user_rust_source.?, ent.sym_name)) {
             continue;
         }
-        try emitExternCShimEntry(alloc, tree.source, checked, ent, cargo_crate_ident != null, use_cross_lto, writer);
+        try emitExternCShimEntry(alloc, tree.source, checked, ent, cargo_crate_ident != null, use_cross_lto, user_rust_source, writer);
         try writer.writeByte('\n');
     }
 }
@@ -458,6 +490,262 @@ fn emitRustCallbackFnPtrTy(
     }
 }
 
+fn hasRustDeriveTrait(derives: []const []const u8, needle: []const u8) bool {
+    for (derives) |d| {
+        if (std.mem.eql(u8, d, needle)) return true;
+        if (std.mem.endsWith(u8, d, needle) and d.len > needle.len and d[d.len - needle.len - 1] == ':') return true;
+    }
+    return false;
+}
+
+fn emitRustFlatStruct(
+    checked: *const sema.CheckedModule,
+    rec: *const sema.CheckedRecord,
+    sort_by_offset: bool,
+    writer: *Io.Writer,
+) Io.Writer.Error!void {
+    try writer.writeAll("#[allow(non_camel_case_types)]\n#[repr(C)]\n#[derive(Copy, Clone, Debug");
+    for (rec.rust_derives) |raw_drv| {
+        if (std.mem.eql(u8, raw_drv, "Copy") or std.mem.eql(u8, raw_drv, "Clone") or std.mem.eql(u8, raw_drv, "Debug")) {
+            continue;
+        }
+        if (std.mem.indexOf(u8, raw_drv, "::") != null and !std.mem.startsWith(u8, raw_drv, "::")) {
+            try writer.print(", ::{s}", .{raw_drv});
+        } else {
+            try writer.print(", {s}", .{raw_drv});
+        }
+    }
+    try writer.writeAll(")]\n");
+    for (rec.rust_attrs) |ra| {
+        try writer.print("#[{s}]\n", .{ra});
+    }
+    try writer.print("pub struct {s} {{\n", .{rec.name});
+    var order_buf: [256]usize = undefined;
+    const count = @min(rec.fields.len, order_buf.len);
+    for (0..count) |i| order_buf[i] = i;
+    if (sort_by_offset and count == rec.record_layout.fields.len) {
+        var a: usize = 0;
+        while (a < count) : (a += 1) {
+            var b: usize = a + 1;
+            while (b < count) : (b += 1) {
+                const off_a = rec.record_layout.fields[order_buf[a]].byte_offset;
+                const off_b = rec.record_layout.fields[order_buf[b]].byte_offset;
+                if (off_b < off_a) {
+                    const tmp = order_buf[a];
+                    order_buf[a] = order_buf[b];
+                    order_buf[b] = tmp;
+                }
+            }
+        }
+    }
+    for (0..count) |oi| {
+        const fi = order_buf[oi];
+        const f = rec.fields[fi];
+        for (f.rust_attrs) |fa| {
+            try writer.print("    #[{s}]\n", .{fa});
+        }
+        try writer.print("    pub {s}: ", .{f.name});
+        try emitRustABITy(checked, f.ty, writer);
+        try writer.writeAll(",\n");
+    }
+    try writer.writeAll("}\n");
+}
+
+fn emitRustBitPackedIsoStruct(
+    alloc: std.mem.Allocator,
+    checked: *const sema.CheckedModule,
+    rec: *const sema.CheckedRecord,
+    writer: *Io.Writer,
+) Io.Writer.Error!void {
+    _ = alloc;
+    // 1. Emit logical `<Name>Unpacked` struct in original declaration order with all derives & field attrs.
+    try writer.writeAll("#[allow(non_camel_case_types)]\n#[derive(Copy, Clone, Debug");
+    for (rec.rust_derives) |raw_drv| {
+        if (std.mem.eql(u8, raw_drv, "Copy") or std.mem.eql(u8, raw_drv, "Clone") or std.mem.eql(u8, raw_drv, "Debug")) {
+            continue;
+        }
+        if (std.mem.indexOf(u8, raw_drv, "::") != null and !std.mem.startsWith(u8, raw_drv, "::")) {
+            try writer.print(", ::{s}", .{raw_drv});
+        } else {
+            try writer.print(", {s}", .{raw_drv});
+        }
+    }
+    try writer.writeAll(")]\n");
+    for (rec.rust_attrs) |ra| {
+        try writer.print("#[{s}]\n", .{ra});
+    }
+    try writer.print("pub struct {s}Unpacked {{\n", .{rec.name});
+    for (rec.fields) |f| {
+        for (f.rust_attrs) |fa| {
+            try writer.print("    #[{s}]\n", .{fa});
+        }
+        try writer.print("    pub {s}: ", .{f.name});
+        try emitRustABITy(checked, f.ty, writer);
+        try writer.writeAll(",\n");
+    }
+    try writer.writeAll("}\n");
+
+    // 2. Compute pack region matching `codegen_zig.zig`'s `recordPackRegion` and `extern struct`.
+    var has_packed = false;
+    var min_b: usize = std.math.maxInt(usize);
+    var max_b: usize = 0;
+    for (rec.record_layout.fields) |fp| {
+        if (fp.bit_offset != null) {
+            has_packed = true;
+            if (fp.byte_offset < min_b) min_b = fp.byte_offset;
+            const end_b = fp.byte_offset + fp.size;
+            if (end_b > max_b) max_b = end_b;
+        }
+    }
+    const pack_base: usize = if (has_packed) min_b else 0;
+    const pack_len: usize = if (has_packed) @max(@as(usize, 1), max_b - min_b) else 0;
+
+    var order_buf: [256]usize = undefined;
+    const count = @min(rec.fields.len, order_buf.len);
+    for (0..count) |i| order_buf[i] = i;
+    if (count == rec.record_layout.fields.len) {
+        var a: usize = 0;
+        while (a < count) : (a += 1) {
+            var b: usize = a + 1;
+            while (b < count) : (b += 1) {
+                const off_a = rec.record_layout.fields[order_buf[a]].byte_offset;
+                const off_b = rec.record_layout.fields[order_buf[b]].byte_offset;
+                if (off_b < off_a) {
+                    const tmp = order_buf[a];
+                    order_buf[a] = order_buf[b];
+                    order_buf[b] = tmp;
+                }
+            }
+        }
+    }
+
+    // 3. Emit physical `#[repr(C)] pub struct <Name>` matching Zig `extern struct` byte-for-byte.
+    try writer.print("#[allow(non_camel_case_types)]\n#[repr(C)]\n#[derive(Copy, Clone)]\npub struct {s} {{\n", .{rec.name});
+    for (0..count) |oi| {
+        const fi = order_buf[oi];
+        if (fi < rec.record_layout.fields.len and rec.record_layout.fields[fi].bit_offset != null) continue;
+        const f = rec.fields[fi];
+        try writer.print("    pub {s}: ", .{f.name});
+        try emitRustABITy(checked, f.ty, writer);
+        try writer.writeAll(",\n");
+    }
+    if (has_packed) {
+        try writer.print("    pub __aethel_pack: [u8; {d}],\n", .{pack_len});
+    }
+    try writer.writeAll("}\n");
+
+    // 4. Emit bitfield getters/setters + canonical `to_unpacked` / `from_unpacked`.
+    try writer.print("#[allow(dead_code)]\nimpl {s} {{\n", .{rec.name});
+    for (rec.fields, 0..) |f, fi| {
+        if (fi >= rec.record_layout.fields.len) continue;
+        const fp = rec.record_layout.fields[fi];
+        const bit_off = fp.bit_offset orelse continue;
+        const rel_bit: usize = (fp.byte_offset - pack_base) * 8 + bit_off;
+        const bits: u16 = @max(@as(u16, 1), f.bits);
+        try writer.print("    #[inline(always)]\n    pub fn {s}(&self) -> ", .{f.name});
+        try emitRustABITy(checked, f.ty, writer);
+        try writer.writeAll(" {\n");
+        if (f.ty.* == .bool) {
+            try writer.print("        ((self.__aethel_pack[{d}] >> {d}) & 1) != 0\n", .{ rel_bit / 8, rel_bit % 8 });
+        } else {
+            const byte_start = rel_bit / 8;
+            const shift = rel_bit % 8;
+            const span = (shift + bits + 7) / 8;
+            try writer.writeAll("        let mut raw: u64 = 0;\n");
+            for (0..span) |si| {
+                try writer.print("        raw |= (self.__aethel_pack[{d}] as u64) << {d};\n", .{ byte_start + si, si * 8 });
+            }
+            const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(bits)) - 1);
+            try writer.print("        ((raw >> {d}) & {d}) as ", .{ shift, mask });
+            try emitRustABITy(checked, f.ty, writer);
+            try writer.writeByte('\n');
+        }
+        try writer.writeAll("    }\n");
+
+        try writer.print("    #[inline(always)]\n    pub fn set_{s}(&mut self, val: ", .{f.name});
+        try emitRustABITy(checked, f.ty, writer);
+        try writer.writeAll(") {\n");
+        if (f.ty.* == .bool) {
+            const bidx = rel_bit / 8;
+            const bsh = rel_bit % 8;
+            try writer.print("        let mask: u8 = 1u8 << {d};\n", .{bsh});
+            try writer.print("        if val {{ self.__aethel_pack[{d}] |= mask; }} else {{ self.__aethel_pack[{d}] &= !mask; }}\n", .{ bidx, bidx });
+        } else {
+            const byte_start = rel_bit / 8;
+            const shift = rel_bit % 8;
+            const span = (shift + bits + 7) / 8;
+            const mask: u64 = if (bits >= 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(bits)) - 1);
+            try writer.writeAll("        let mut raw: u64 = 0;\n");
+            for (0..span) |si| {
+                try writer.print("        raw |= (self.__aethel_pack[{d}] as u64) << {d};\n", .{ byte_start + si, si * 8 });
+            }
+            try writer.print("        let mask: u64 = ({d}u64) << {d};\n", .{ mask, shift });
+            try writer.print("        raw = (raw & !mask) | (((val as u64) & {d}u64) << {d});\n", .{ mask, shift });
+            for (0..span) |si| {
+                try writer.print("        self.__aethel_pack[{d}] = (raw >> {d}) as u8;\n", .{ byte_start + si, si * 8 });
+            }
+        }
+        try writer.writeAll("    }\n");
+    }
+
+    try writer.print("    #[inline(always)]\n    pub fn to_unpacked(&self) -> {s}Unpacked {{\n        {s}Unpacked {{\n", .{ rec.name, rec.name });
+    for (rec.fields, 0..) |f, fi| {
+        const is_p = fi < rec.record_layout.fields.len and rec.record_layout.fields[fi].bit_offset != null;
+        if (is_p) {
+            try writer.print("            {s}: self.{s}(),\n", .{ f.name, f.name });
+        } else {
+            try writer.print("            {s}: self.{s},\n", .{ f.name, f.name });
+        }
+    }
+    try writer.writeAll("        }\n    }\n");
+
+    try writer.print("    #[inline(always)]\n    pub fn from_unpacked(u: {s}Unpacked) -> Self {{\n        let mut out = Self {{\n", .{rec.name});
+    for (0..count) |oi| {
+        const fi = order_buf[oi];
+        if (fi < rec.record_layout.fields.len and rec.record_layout.fields[fi].bit_offset != null) continue;
+        const f = rec.fields[fi];
+        try writer.print("            {s}: u.{s},\n", .{ f.name, f.name });
+    }
+    if (has_packed) {
+        try writer.print("            __aethel_pack: [0u8; {d}],\n", .{pack_len});
+    }
+    try writer.writeAll("        };\n");
+    for (rec.fields, 0..) |f, fi| {
+        if (fi < rec.record_layout.fields.len and rec.record_layout.fields[fi].bit_offset != null) {
+            try writer.print("        out.set_{s}(u.{s});\n", .{ f.name, f.name });
+        }
+    }
+    try writer.writeAll("        out\n    }\n");
+    if (has_packed) {
+        try writer.writeAll("    #[inline(always)]\n    pub fn matches_mask(&self, mask: u8, expected: u8) -> bool {\n        (self.__aethel_pack[0] & mask) == expected\n    }\n");
+    }
+    try writer.writeAll("}\n");
+
+    // 5. Canonical trait impls delegating via `RepIso` (`to_unpacked` / `from_unpacked`).
+    try writer.print("impl core::fmt::Debug for {s} {{\n    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ self.to_unpacked().fmt(f) }}\n}}\n", .{rec.name});
+    if (hasRustDeriveTrait(rec.rust_derives, "PartialEq")) {
+        try writer.print("impl PartialEq for {s} {{\n    #[inline(always)]\n    fn eq(&self, other: &Self) -> bool {{ self.to_unpacked() == other.to_unpacked() }}\n}}\n", .{rec.name});
+    }
+    if (hasRustDeriveTrait(rec.rust_derives, "Eq")) {
+        try writer.print("impl Eq for {s} {{}}\n", .{rec.name});
+    }
+    if (hasRustDeriveTrait(rec.rust_derives, "Hash")) {
+        try writer.print("impl core::hash::Hash for {s} {{\n    #[inline(always)]\n    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {{ self.to_unpacked().hash(state); }}\n}}\n", .{rec.name});
+    }
+    if (hasRustDeriveTrait(rec.rust_derives, "PartialOrd")) {
+        try writer.print("impl PartialOrd for {s} {{\n    #[inline(always)]\n    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {{ self.to_unpacked().partial_cmp(&other.to_unpacked()) }}\n}}\n", .{rec.name});
+    }
+    if (hasRustDeriveTrait(rec.rust_derives, "Ord")) {
+        try writer.print("impl Ord for {s} {{\n    #[inline(always)]\n    fn cmp(&self, other: &Self) -> core::cmp::Ordering {{ self.to_unpacked().cmp(&other.to_unpacked()) }}\n}}\n", .{rec.name});
+    }
+    if (hasRustDeriveTrait(rec.rust_derives, "Serialize")) {
+        try writer.print("impl ::serde::Serialize for {s} {{\n    #[inline(always)]\n    fn serialize<S: ::serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{ self.to_unpacked().serialize(s) }}\n}}\n", .{rec.name});
+    }
+    if (hasRustDeriveTrait(rec.rust_derives, "Deserialize")) {
+        try writer.print("impl<'de> ::serde::Deserialize<'de> for {s} {{\n    #[inline(always)]\n    fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {{ <{s}Unpacked as ::serde::Deserialize<'de>>::deserialize(d).map(Self::from_unpacked) }}\n}}\n", .{ rec.name, rec.name });
+    }
+}
+
 fn emitRustClosureParamAndRet(
     checked: *const sema.CheckedModule,
     ft: sema.FnTy,
@@ -494,6 +782,7 @@ fn emitExternCShimEntry(
     ent: RustFFIEntry,
     is_cargo_crate: bool,
     use_cross_lto: bool,
+    orig_user_rust_source: ?[]const u8,
     writer: *Io.Writer,
 ) Io.Writer.Error!void {
     try writer.print("#[allow(improper_ctypes_definitions)]\n#[no_mangle]\npub unsafe extern \"C\" fn {s}(\n", .{ent.sym_name});
@@ -578,43 +867,84 @@ fn emitExternCShimEntry(
             try writer.print("    let {s}: &str = if {s}_len == 0 {{ \"\" }} else {{ core::str::from_utf8(core::slice::from_raw_parts({s}_ptr, {s}_len)).expect(\"aethel: invalid UTF-8 string across FFI\") }};\n", .{ pname, pname, pname, pname });
         } else if (pty != null and pty.?.* == .fn_ty) {
             const ft = pty.?.fn_ty;
-            try writer.print("    let {s} = move |", .{pname});
-            for (ft.params, 0..) |cp, ci| {
-                if (ci > 0) try writer.writeAll(", ");
-                if (cp.* == .string) {
-                    try writer.print("__c_{d}: &str", .{ci});
-                } else if (isSliceTy(cp)) {
-                    const sl = unwrapSliceTy(cp);
-                    try writer.print("__c_{d}: {s}", .{ ci, if (sl.mutable) "&mut [" else "&[" });
-                    try emitRustABITy(checked, sl.elem, writer);
-                    try writer.writeByte(']');
-                } else if (cp.* == .view and (cp.view.target.* == .record or cp.view.target.* == .applied)) {
-                    try writer.print("__c_{d}: {s}", .{ ci, if (cp.view.mode == .shared) "&" else "&mut " });
-                    try emitRustABITy(checked, cp.view.target, writer);
-                } else {
-                    try writer.print("__c_{d}: ", .{ci});
-                    try emitRustABITy(checked, cp, writer);
-                }
-            }
-            try writer.print("| {{ unsafe {{ {s}_cb(", .{pname});
-            for (ft.params, 0..) |cp, ci| {
-                if (ci > 0) try writer.writeAll(", ");
-                if (cp.* == .string) {
-                    try writer.print("if __c_{d}.is_empty() {{ core::ptr::NonNull::<u8>::dangling().as_ptr() }} else {{ __c_{d}.as_ptr() }}, __c_{d}.len()", .{ ci, ci, ci });
-                } else if (isSliceTy(cp)) {
-                    const sl = unwrapSliceTy(cp);
-                    if (sl.mutable) {
-                        try writer.print("if __c_{d}.is_empty() {{ core::ptr::NonNull::dangling().as_ptr() }} else {{ __c_{d}.as_mut_ptr() }}, __c_{d}.len()", .{ ci, ci, ci });
-                    } else {
-                        try writer.print("if __c_{d}.is_empty() {{ core::ptr::NonNull::dangling().as_ptr() }} else {{ __c_{d}.as_ptr() }}, __c_{d}.len()", .{ ci, ci, ci });
+            var matched_inline: ?rust_lift.InlinedRustCbSpec = null;
+            if (!ent.is_external_crate_call and ent.aethel_local_name.len > 0) {
+                for (checked.inlined_rust_cbs) |ic| {
+                    if (ic.param_idx == pi and std.mem.eql(u8, ic.ext_fn_name, ent.aethel_local_name)) {
+                        matched_inline = ic;
+                        break;
                     }
-                } else if (cp.* == .view and (cp.view.target.* == .record or cp.view.target.* == .applied)) {
-                    try writer.print("__c_{d} as {s}_", .{ ci, if (cp.view.mode == .shared) "*const " else "*mut " });
-                } else {
-                    try writer.print("__c_{d}", .{ci});
                 }
             }
-            try writer.writeAll(") } };\n");
+            if (matched_inline) |ic| {
+                try writer.print("    let _ = {s}_cb;\n", .{pname});
+                try writer.print("    #[inline(always)]\n    fn __aethel_inline_cb_{d}(", .{pi});
+                for (ft.params, 0..) |cp, ci| {
+                    if (ci > 0) try writer.writeAll(", ");
+                    const cb_pname = if (ci < ic.cb_decl.params.len) ic.cb_decl.params[ci].name.slice(source) else "arg";
+                    if (cp.* == .string) {
+                        try writer.print("{s}: &str", .{cb_pname});
+                    } else if (isSliceTy(cp)) {
+                        const sl = unwrapSliceTy(cp);
+                        try writer.print("{s}: {s}", .{ cb_pname, if (sl.mutable) "&mut [" else "&[" });
+                        try emitRustABITy(checked, sl.elem, writer);
+                        try writer.writeByte(']');
+                    } else if (cp.* == .view and (cp.view.target.* == .record or cp.view.target.* == .applied)) {
+                        try writer.print("{s}: {s}", .{ cb_pname, if (cp.view.mode == .shared) "&" else "&mut " });
+                        try emitRustABITy(checked, cp.view.target, writer);
+                    } else {
+                        try writer.print("{s}: ", .{cb_pname});
+                        try emitRustABITy(checked, cp, writer);
+                    }
+                }
+                try writer.writeByte(')');
+                if (ft.ret.* != .unit and ft.ret.* != .err) {
+                    try writer.writeAll(" -> ");
+                    try emitRustABITy(checked, ft.ret, writer);
+                }
+                try writer.writeAll(" {\n");
+                try rust_lift.emitInlinedRustCallbackBody(source, ic.cb_decl, ic.kind, writer);
+                try writer.writeAll("    }\n");
+                try writer.print("    let {s} = __aethel_inline_cb_{d};\n", .{ pname, pi });
+            } else {
+                try writer.print("    let {s} = move |", .{pname});
+                for (ft.params, 0..) |cp, ci| {
+                    if (ci > 0) try writer.writeAll(", ");
+                    if (cp.* == .string) {
+                        try writer.print("__c_{d}: &str", .{ci});
+                    } else if (isSliceTy(cp)) {
+                        const sl = unwrapSliceTy(cp);
+                        try writer.print("__c_{d}: {s}", .{ ci, if (sl.mutable) "&mut [" else "&[" });
+                        try emitRustABITy(checked, sl.elem, writer);
+                        try writer.writeByte(']');
+                    } else if (cp.* == .view and (cp.view.target.* == .record or cp.view.target.* == .applied)) {
+                        try writer.print("__c_{d}: {s}", .{ ci, if (cp.view.mode == .shared) "&" else "&mut " });
+                        try emitRustABITy(checked, cp.view.target, writer);
+                    } else {
+                        try writer.print("__c_{d}: ", .{ci});
+                        try emitRustABITy(checked, cp, writer);
+                    }
+                }
+                try writer.print("| {{ unsafe {{ {s}_cb(", .{pname});
+                for (ft.params, 0..) |cp, ci| {
+                    if (ci > 0) try writer.writeAll(", ");
+                    if (cp.* == .string) {
+                        try writer.print("if __c_{d}.is_empty() {{ core::ptr::NonNull::<u8>::dangling().as_ptr() }} else {{ __c_{d}.as_ptr() }}, __c_{d}.len()", .{ ci, ci, ci });
+                    } else if (isSliceTy(cp)) {
+                        const sl = unwrapSliceTy(cp);
+                        if (sl.mutable) {
+                            try writer.print("if __c_{d}.is_empty() {{ core::ptr::NonNull::dangling().as_ptr() }} else {{ __c_{d}.as_mut_ptr() }}, __c_{d}.len()", .{ ci, ci, ci });
+                        } else {
+                            try writer.print("if __c_{d}.is_empty() {{ core::ptr::NonNull::dangling().as_ptr() }} else {{ __c_{d}.as_ptr() }}, __c_{d}.len()", .{ ci, ci, ci });
+                        }
+                    } else if (cp.* == .view and (cp.view.target.* == .record or cp.view.target.* == .applied)) {
+                        try writer.print("__c_{d} as {s}_", .{ ci, if (cp.view.mode == .shared) "*const " else "*mut " });
+                    } else {
+                        try writer.print("__c_{d}", .{ci});
+                    }
+                }
+                try writer.writeAll(") } };\n");
+            }
         } else if (pty != null and isSliceTy(pty.?)) {
             const sl = unwrapSliceTy(pty.?);
             const slice_ref = if (sl.mutable) "&mut [" else "&[";
@@ -709,6 +1039,7 @@ fn emitExternCShimEntry(
             if (pty != null and pty.?.* == .fn_ty) {
                 try writer.print(", F{d}: Fn", .{pi});
                 try emitRustClosureParamAndRet(checked, pty.?.fn_ty, writer);
+                try writer.writeAll(" + Send + Sync");
             }
         }
         try writer.writeAll(">(\n");
@@ -780,6 +1111,63 @@ fn emitExternCShimEntry(
         try writer.writeAll("    ");
     }
 
+    const MutLensWriteback = struct { pname: []const u8, rname: []const u8 };
+    var mut_lens_writebacks: std.ArrayList(MutLensWriteback) = .empty;
+    var param_call_exprs: std.ArrayList([]const u8) = .empty;
+    if (!has_soa_param) {
+        for (0..pcount) |pi| {
+            const pname = if (pi < ent.param_names.len) ent.param_names[pi] else "arg";
+            const pty: ?*const sema.Ty = if (pi < ent.param_types.len) ent.param_types[pi] else null;
+            var call_expr: []const u8 = pname;
+            if (pty != null and pty.?.* == .view and (pty.?.view.target.* == .record or pty.?.view.target.* == .applied)) {
+                const ridx_opt: ?usize = switch (pty.?.view.target.*) {
+                    .record => |ri| ri,
+                    .applied => |ap| if (ap.kind == .record) ap.decl_idx else null,
+                    else => null,
+                };
+                if (ridx_opt) |ridx| {
+                    const rec = checked.records[ridx];
+                    const uses_field = orig_user_rust_source != null and
+                        rust_lift.fnUsesFieldSyntaxOnParam(orig_user_rust_source.?, ent.call_path, pname);
+                    if (rec.rust_lift_strategy != null and rec.rust_lift_strategy.? == .bit_packed_iso and uses_field) {
+                        if (pty.?.view.mode == .shared) {
+                            try writer.print("    let __lens_{s} = (*{s}).to_unpacked();\n", .{ pname, pname });
+                            call_expr = std.fmt.allocPrint(alloc, "&__lens_{s}", .{pname}) catch pname;
+                        } else {
+                            try writer.print("    let mut __lens_{s} = (*{s}).to_unpacked();\n", .{ pname, pname });
+                            call_expr = std.fmt.allocPrint(alloc, "&mut __lens_{s}", .{pname}) catch pname;
+                            mut_lens_writebacks.append(alloc, .{ .pname = pname, .rname = rec.name }) catch {};
+                        }
+                    } else if (orig_user_rust_source != null and rust_lift.fnParamIsRefInRust(orig_user_rust_source.?, ent.call_path, pi)) {
+                        call_expr = std.fmt.allocPrint(alloc, "{s}{s}", .{
+                            if (pty.?.view.mode == .shared) "&*" else "&mut *",
+                            pname,
+                        }) catch pname;
+                    }
+                }
+            } else if (pty != null and (pty.?.* == .record or pty.?.* == .applied)) {
+                const ridx_opt: ?usize = switch (pty.?.*) {
+                    .record => |ri| ri,
+                    .applied => |ap| if (ap.kind == .record) ap.decl_idx else null,
+                    else => null,
+                };
+                if (ridx_opt) |ridx| {
+                    const rec = checked.records[ridx];
+                    const uses_field = orig_user_rust_source != null and
+                        rust_lift.fnUsesFieldSyntaxOnParam(orig_user_rust_source.?, ent.call_path, pname);
+                    if (rec.rust_lift_strategy != null and rec.rust_lift_strategy.? == .bit_packed_iso and uses_field) {
+                        call_expr = std.fmt.allocPrint(alloc, "{s}.to_unpacked()", .{pname}) catch pname;
+                    }
+                }
+            }
+            param_call_exprs.append(alloc, call_expr) catch {};
+        }
+    }
+
+    const has_mut_lens = !has_soa_param and mut_lens_writebacks.items.len > 0;
+    if (has_mut_lens) {
+        try writer.writeAll("    let __aethel_ret = ");
+    }
     if (wrap_ret) {
         if (ent.is_external_crate_call) {
             try writer.print("    core::mem::transmute({s}(", .{ent.call_path});
@@ -794,17 +1182,26 @@ fn emitExternCShimEntry(
     for (0..pcount) |pi| {
         if (pi > 0) try writer.writeAll(", ");
         const pname = if (pi < ent.param_names.len) ent.param_names[pi] else "arg";
+        const cexpr = if (!has_soa_param and pi < param_call_exprs.items.len) param_call_exprs.items[pi] else pname;
         const pty: ?*const sema.Ty = if (pi < ent.param_types.len) ent.param_types[pi] else null;
         if (is_cargo_crate and pty != null and (pty.?.* == .record or pty.?.* == .applied)) {
-            try writer.print("core::mem::transmute({s})", .{pname});
+            try writer.print("core::mem::transmute({s})", .{cexpr});
         } else {
-            try writer.writeAll(pname);
+            try writer.writeAll(cexpr);
         }
     }
     if (wrap_ret) {
         try writer.writeAll(")");
     }
-    try writer.writeAll(")\n");
+    if (has_mut_lens) {
+        try writer.writeAll(");\n");
+        for (mut_lens_writebacks.items) |wb| {
+            try writer.print("    *{s} = {s}::from_unpacked(__lens_{s});\n", .{ wb.pname, wb.rname, wb.pname });
+        }
+        try writer.writeAll("    __aethel_ret\n");
+    } else {
+        try writer.writeAll(")\n");
+    }
 
     if (has_soa_param) {
         try writer.writeAll("    }\n    __aethel_soa_noalias_call(");
@@ -1239,6 +1636,7 @@ pub fn parseNativeStaticLibs(alloc: std.mem.Allocator, stderr_text: []const u8) 
 pub const CargoBuildOptions = struct {
     use_cross_lto: bool = false,
     quiet_on_fail: bool = false,
+    extra_rust_sources: []const []const u8 = &.{},
 };
 
 pub fn compileCargoProjectStaticlib(
@@ -1299,7 +1697,11 @@ pub fn compileCargoProjectStaticlibOpts(
     try tw.writeAll("[package]\nname = \"aethel_cargo_bridge\"\nversion = \"0.1.0\"\nedition = ");
     try writeCargoTomlQuoted(tw, proj_manifest.rust_edition);
     try tw.writeAll("\n\n[workspace]\n\n[lib]\nname = \"aethel_cargo_bridge\"\npath = \"src/lib.rs\"\ncrate-type = [\"staticlib\"]\n\n");
-    try tw.writeAll("[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = 3\ncodegen-units = 1\npanic = \"abort\"\n\n[dependencies]\n");
+    try tw.writeAll("[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = 3\ncodegen-units = 1\npanic = \"abort\"\n");
+    if (!opts.use_cross_lto) {
+        try tw.writeAll("lto = \"thin\"\n");
+    }
+    try tw.writeAll("\n[dependencies]\n");
 
     for (proj_manifest.rust_deps) |rd| {
         var resolved_dep = rd;
@@ -1330,12 +1732,25 @@ pub fn compileCargoProjectStaticlibOpts(
     }
 
     var user_rust_src: ?[]const u8 = null;
+    var bridge_src_opt: ?[]const u8 = null;
     if (user_bridge_path) |bp| {
-        user_rust_src = Io.Dir.cwd().readFileAllocOptions(io, bp, arena, .limited(16 * 1024 * 1024), .of(u8), 0) catch |err| {
+        bridge_src_opt = Io.Dir.cwd().readFileAllocOptions(io, bp, arena, .limited(16 * 1024 * 1024), .of(u8), 0) catch |err| {
             try stderr.print("error: failed to read Rust bridge '{s}': {s}\n", .{ bp, @errorName(err) });
             try stderr.flush();
             return null;
         };
+    }
+    if (bridge_src_opt != null or opts.extra_rust_sources.len > 0) {
+        var merged_buf: std.ArrayList(u8) = .empty;
+        for (opts.extra_rust_sources) |extra| {
+            try merged_buf.appendSlice(arena, extra);
+            if (extra.len > 0 and extra[extra.len - 1] != '\n') try merged_buf.append(arena, '\n');
+        }
+        if (bridge_src_opt) |bs| {
+            try merged_buf.appendSlice(arena, bs);
+            if (bs.len > 0 and bs[bs.len - 1] != '\n') try merged_buf.append(arena, '\n');
+        }
+        user_rust_src = try merged_buf.toOwnedSlice(arena);
     }
 
     var adapter_buf: Io.Writer.Allocating = .init(arena);

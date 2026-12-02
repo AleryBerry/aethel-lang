@@ -5,12 +5,17 @@ import Aethel.LawFrameDischarge
 import Aethel.ConstitutionalLaws
 import Aethel.InterprocBorrow
 import Aethel.Iteration
+import Aethel.ScopedForkJoin
+import Aethel.ProcMacroInterop
+import Aethel.RustDataLifting
+import Aethel.RustInteropPerf
 
 namespace Aethel.MIRValidator
 
 open Aethel Aethel.Core Aethel.AutomaticLayout Aethel.CoBorrowPacking
 open Aethel.CacheLayout Aethel.LawFrameDischarge Aethel.Permissions Aethel.InterprocBorrow
-open Aethel.LawAutoProver
+open Aethel.LawAutoProver Aethel.ScopedForkJoin Aethel.ProcMacroInterop Aethel.RustComplexABI
+open Aethel.RustDataLifting Aethel.RustInteropPerf
 
 /-!
 ## Versioned MIR Certificate Validator (Phase 5 Lean Gate)
@@ -29,6 +34,7 @@ structure MIRRecordDecl where
   conflicts : List (Nat × Nat) := []
   addressable : List Nat := []
   isFlat : Bool := false
+  isPod : Bool := false
   claimedSize : Option Nat := none
   deriving Repr
 
@@ -66,6 +72,10 @@ structure MIRLawDecl where
   goal : LawProp
   deriving Repr, DecidableEq
 
+structure MIRForkCert where
+  tasks : List TaskFootprint
+  deriving Repr, DecidableEq
+
 structure MIRFunctionDecl where
   name : String
   effects : Effect
@@ -75,7 +85,27 @@ structure MIRFunctionDecl where
   permTrace : List PermInstr := []
   disjointCerts : List MIRDisjointCert := []
   decreasesCerts : List MIRDecreasesCert := []
+  forkCerts : List MIRForkCert := []
   deriving Repr
+
+structure MIRLiftedRustDecl where
+  name : String
+  strategy : LiftStrategy
+  obs : RustObs
+  flatSize : Nat
+  liftedSize : Nat
+  deriving Repr, DecidableEq
+
+inductive MIRInlinedCbKind where
+  | scalar
+  | sliceMap
+  deriving Repr, DecidableEq
+
+structure MIRInlinedCbDecl where
+  fnName : String
+  kind : MIRInlinedCbKind
+  isPureOrDisjoint : Bool
+  deriving Repr, DecidableEq
 
 structure MIRModule where
   version : Nat
@@ -83,11 +113,14 @@ structure MIRModule where
   collections : List MIRCollectionDecl := []
   functions : List MIRFunctionDecl := []
   laws : List MIRLawDecl := []
+  liftedRust : List MIRLiftedRustDecl := []
+  inlinedCbs : List MIRInlinedCbDecl := []
   deriving Repr
 
 inductive MIRError where
   | unsupportedVersion (actual expected : Nat)
   | invalidRecordLayout (name : String)
+  | invalidPodRecord (name : String)
   | staleLayoutSize (name : String) (claimed actual : Nat)
   | invalidCollectionLayout (name : String)
   | invalidResources (fnName : String)
@@ -95,8 +128,11 @@ inductive MIRError where
   | invalidPermTrace (fnName : String)
   | invalidDisjointCert (fnName : String)
   | invalidDecreasesCert (fnName : String)
+  | invalidForkCert (fnName : String)
   | lawCounterexample (lawName witness : String)
   | unprovedLaw (lawName : String)
+  | invalidLiftedRust (name : String)
+  | invalidInlinedCb (fnName : String)
   deriving Repr, DecidableEq
 
 structure MIRCertificate where
@@ -127,6 +163,25 @@ theorem planMIRRecord_sound {r : MIRRecordDecl} {lay : Layout}
     rw [hFlat] at hNotFlat
     contradiction
 
+def podFlatFieldSpec? : Schema → Option FlatFieldSpec
+  | .integer ty =>
+    match ty.bits with
+    | 8 => some ⟨1, 1, by decide, by decide, by decide, by decide⟩
+    | 16 => some ⟨2, 2, by decide, by decide, by decide, by decide⟩
+    | 32 => some ⟨4, 4, by decide, by decide, by decide, by decide⟩
+    | 64 => some ⟨8, 8, by decide, by decide, by decide, by decide⟩
+    | 128 => some ⟨16, 16, by decide, by decide, by decide, by decide⟩
+    | _ => none
+  | _ => none
+
+def checkMIRPodRecord (r : MIRRecordDecl) (lay : Layout) : Bool :=
+  if !r.isPod then true
+  else
+    r.isFlat &&
+      match r.fields.mapM podFlatFieldSpec? with
+      | none => false
+      | some specs => checkPodRecord specs true && decide (lay.size = (planFlatStruct specs).size)
+
 /-- Independent mathematical specification of a valid MIR module. -/
 def MIRRecordDecl.Valid (r : MIRRecordDecl) : Prop :=
   let g : CoBorrowGraph := ⟨r.fields.length, r.conflicts⟩
@@ -134,6 +189,9 @@ def MIRRecordDecl.Valid (r : MIRRecordDecl) : Prop :=
     Conforms .natural (applyPolicies g r.fields r.addressable) lay ∧
     (r.isFlat = true → lay.RespectsFlat [[]]) ∧
     (∀ size alignment placed, lay = .record size alignment placed → PackingConflictFree g placed) ∧
+    (r.isPod = true → r.isFlat = true ∧
+      ∃ specs, r.fields.mapM podFlatFieldSpec? = some specs ∧
+        PodRecordValid specs true ∧ lay.size = (planFlatStruct specs).size) ∧
     (∀ sz, r.claimedSize = some sz → lay.size = sz)
 
 def MIRCollectionDecl.Valid (c : MIRCollectionDecl) : Prop :=
@@ -170,29 +228,91 @@ def MIRLawDecl.Valid (l : MIRLawDecl) : Prop :=
   | .always => ∀ env : Nat → Nat, (∀ h ∈ l.hyps, h.Holds env) → l.goal.Holds env
   | .never => ∀ env : Nat → Nat, (∀ h ∈ l.hyps, h.Holds env) → ¬ l.goal.Holds env
 
+def MIRForkCert.Valid (c : MIRForkCert) : Prop :=
+  c.tasks.Pairwise ForkDisjoint
+
+private def checkTasksPairwise : List TaskFootprint → Bool
+  | [] => true
+  | t :: rest => rest.all (fun u => checkForkDisjoint t u) && checkTasksPairwise rest
+
+def checkForkCert (c : MIRForkCert) : Bool :=
+  checkTasksPairwise c.tasks
+
+private theorem checkTasksPairwise_sound :
+    ∀ {ts : List TaskFootprint}, checkTasksPairwise ts = true → ts.Pairwise ForkDisjoint
+  | [], _ => .nil
+  | t :: rest, hOk => by
+    simp only [checkTasksPairwise, Bool.and_eq_true, List.all_eq_true] at hOk
+    rw [List.pairwise_cons]
+    exact ⟨fun u hu => (checkForkDisjoint_correct t u).mp (hOk.1 u hu),
+      checkTasksPairwise_sound hOk.2⟩
+
+theorem checkForkCert_sound {c : MIRForkCert} (hOk : checkForkCert c = true) :
+    c.Valid :=
+  checkTasksPairwise_sound hOk
+
+private theorem pairwise_map_footprint :
+    ∀ {sched : List ForkTask} {ts : List TaskFootprint},
+      sched.map (·.footprint) = ts → ts.Pairwise ForkDisjoint →
+      PairwiseForkDisjoint sched
+  | [], _, _, _ => .nil
+  | _ :: _, [], hMap, _ => by simp at hMap
+  | t :: rest, _ :: ts, hMap, hPair => by
+    simp only [List.map_cons, List.cons.injEq] at hMap
+    obtain ⟨rfl, hTail⟩ := hMap
+    rw [List.pairwise_cons] at hPair
+    dsimp [PairwiseForkDisjoint]
+    rw [List.pairwise_cons]
+    refine ⟨?_, pairwise_map_footprint hTail hPair.2⟩
+    intro u hu
+    apply hPair.1 u.footprint
+    rw [← hTail]
+    exact List.mem_map_of_mem hu
+
+theorem forkCert_implies_deterministic (c : MIRForkCert) (hVal : c.Valid)
+    (s : Core.State) (sched1 sched2 : List ForkTask)
+    (hMap : sched1.map (·.footprint) = c.tasks)
+    (hPerm : List.Perm sched1 sched2) :
+    ∀ loc : ByteLocation,
+      (runForkSchedule s sched1).byte loc = (runForkSchedule s sched2).byte loc :=
+  parallel_fork_join_deterministic s hPerm (pairwise_map_footprint hMap hVal)
+
 def MIRFunctionDecl.Valid (f : MIRFunctionDecl) : Prop :=
   (∃ final, Runs {} f.body final ∧ final.views = []) ∧
   EffectPreserves f.effects f.preserves ∧
   (f.permTrace ≠ [] → PermTraceValid f.permAllocSize f.permTrace) ∧
   (∀ c ∈ f.disjointCerts, c.Valid) ∧
-  (∀ d ∈ f.decreasesCerts, d.Valid)
+  (∀ d ∈ f.decreasesCerts, d.Valid) ∧
+  (∀ fc ∈ f.forkCerts, fc.Valid)
+
+def MIRLiftedRustDecl.Valid (d : MIRLiftedRustDecl) : Prop :=
+  StrategyValidForObs d.strategy d.obs ∧ d.liftedSize ≤ d.flatSize
+
+def MIRInlinedCbDecl.Valid (d : MIRInlinedCbDecl) : Prop :=
+  d.isPureOrDisjoint = true ∧ d.fnName ≠ ""
 
 def MIRModule.Valid (m : MIRModule) : Prop :=
   m.version = currentMIRVersion ∧
   (∀ r ∈ m.records, r.Valid) ∧
   (∀ c ∈ m.collections, c.Valid) ∧
   (∀ f ∈ m.functions, f.Valid) ∧
-  (∀ l ∈ m.laws, l.Valid)
+  (∀ l ∈ m.laws, l.Valid) ∧
+  (∀ lr ∈ m.liftedRust, lr.Valid) ∧
+  (∀ ic ∈ m.inlinedCbs, ic.Valid)
 
 def validateRecord (r : MIRRecordDecl) : Except MIRError (String × Nat) :=
   match planMIRRecord r with
   | none => .error (.invalidRecordLayout r.name)
   | some lay =>
     match r.claimedSize with
-    | none => .ok (r.name, lay.size)
     | some sz =>
-      if lay.size == sz then .ok (r.name, lay.size)
+      if lay.size == sz then
+        if !checkMIRPodRecord r lay then .error (.invalidPodRecord r.name)
+        else .ok (r.name, lay.size)
       else .error (.staleLayoutSize r.name sz lay.size)
+    | none =>
+      if !checkMIRPodRecord r lay then .error (.invalidPodRecord r.name)
+      else .ok (r.name, lay.size)
 
 private def layoutValidBool : CollectionLayout → Bool
   | .aos => true
@@ -215,6 +335,7 @@ def validateFunction (f : MIRFunctionDecl) : Except MIRError Unit :=
   else if !f.permTrace.isEmpty && !verifyPermTrace f.permAllocSize f.permTrace then .error (.invalidPermTrace f.name)
   else if !f.disjointCerts.all checkDisjointCert then .error (.invalidDisjointCert f.name)
   else if !f.decreasesCerts.all checkDecreasesCert then .error (.invalidDecreasesCert f.name)
+  else if !f.forkCerts.all checkForkCert then .error (.invalidForkCert f.name)
   else .ok ()
 
 def validateLaw (l : MIRLawDecl) : Except MIRError Unit :=
@@ -240,6 +361,31 @@ def validateCollections := validateEach validateCollection
 
 def validateFunctions := validateEach validateFunction
 
+def checkLiftedRustStrategyValid : LiftStrategy → RustObs → Bool
+  | .bitPackedIso, .closedOpaque => true
+  | .bitPackedIso, .traitOnly => true
+  | .bitPackedIso, .fieldProjected => false
+  | .bitPackedIso, .cAbiPinned => false
+  | .permutedZeroPad, .closedOpaque => true
+  | .permutedZeroPad, .traitOnly => true
+  | .permutedZeroPad, .fieldProjected => true
+  | .permutedZeroPad, .cAbiPinned => false
+  | .flatPinned, _ => true
+
+def validateLiftedRust (d : MIRLiftedRustDecl) : Except MIRError Unit :=
+  if checkLiftedRustStrategyValid d.strategy d.obs && decide (d.liftedSize ≤ d.flatSize) then
+    .ok ()
+  else
+    .error (.invalidLiftedRust d.name)
+
+def validateLiftedRusts := validateEach validateLiftedRust
+
+def validateInlinedCb (d : MIRInlinedCbDecl) : Except MIRError Unit :=
+  if d.isPureOrDisjoint && (d.fnName != "") then .ok ()
+  else .error (.invalidInlinedCb d.fnName)
+
+def validateInlinedCbs := validateEach validateInlinedCb
+
 def validateLaws := validateEach validateLaw
 
 def validateMIR (m : MIRModule) : Except MIRError MIRCertificate :=
@@ -250,6 +396,8 @@ def validateMIR (m : MIRModule) : Except MIRError MIRCertificate :=
     validateCollections m.collections
     validateFunctions m.functions
     validateLaws m.laws
+    validateLiftedRusts m.liftedRust
+    validateInlinedCbs m.inlinedCbs
     return ⟨m.version, sizes, m.functions.length, m.laws.length⟩
 
 theorem validateRecord_sound {r : MIRRecordDecl} {pair : String × Nat}
@@ -262,17 +410,40 @@ theorem validateRecord_sound {r : MIRRecordDecl} {pair : String × Nat}
     cases hOk
   | some lay =>
     rw [hPlan] at hOk
-    obtain ⟨hConf, hFlat⟩ := planMIRRecord_sound hPlan
-    refine ⟨lay, hPlan, hConf, hFlat, ?_, ?_⟩
-    · intro size alignment placed hEq
-      subst hEq
-      exact conforms_conflict_free hConf
-    · intro sz hClaim
-      rw [hClaim] at hOk
-      dsimp only at hOk
-      split at hOk
-      · next hSz => exact beq_iff_eq.mp hSz
-      · cases hOk
+    dsimp only at hOk
+    by_cases hPodOk : checkMIRPodRecord r lay = true
+    · obtain ⟨hConf, hFlat⟩ := planMIRRecord_sound hPlan
+      refine ⟨lay, hPlan, hConf, hFlat, ?_, ?_, ?_⟩
+      · intro size alignment placed hEq
+        subst hEq
+        exact conforms_conflict_free hConf
+      · intro hrPod
+        unfold checkMIRPodRecord at hPodOk
+        simp only [hrPod, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hPodOk
+        obtain ⟨hFlatR, hRest⟩ := hPodOk
+        refine ⟨hFlatR, ?_⟩
+        cases hSpecs : r.fields.mapM podFlatFieldSpec? with
+        | none => simp [hSpecs] at hRest
+        | some specs =>
+          simp only [hSpecs, Bool.and_eq_true, decide_eq_true_eq] at hRest
+          exact ⟨specs, rfl, (checkPodRecord_correct specs true).mp hRest.1, hRest.2⟩
+      · intro sz hClaim
+        rw [hClaim] at hOk
+        dsimp only at hOk
+        split at hOk
+        · next hSz => exact beq_iff_eq.mp hSz
+        · cases hOk
+    · have hPodFalse : checkMIRPodRecord r lay = false := Bool.eq_false_iff.mpr hPodOk
+      cases hClaim : r.claimedSize with
+      | none =>
+        rw [hClaim] at hOk
+        simp [hPodFalse] at hOk
+      | some sz =>
+        rw [hClaim] at hOk
+        dsimp only at hOk
+        split at hOk
+        · simp [hPodFalse] at hOk
+        · cases hOk
 
 theorem validateCollection_sound {c : MIRCollectionDecl}
     (hOk : validateCollection c = .ok ()) :
@@ -326,7 +497,8 @@ theorem validateFunction_sound {f : MIRFunctionDecl}
   obtain ⟨hFrmF, h2⟩ := if_err_eq_ok _ _ _ _ h1
   obtain ⟨hPermF, h3⟩ := if_err_eq_ok _ _ _ _ h2
   obtain ⟨hDisjF, h4⟩ := if_err_eq_ok _ _ _ _ h3
-  obtain ⟨hDecF, _⟩ := if_err_eq_ok _ _ _ _ h4
+  obtain ⟨hDecF, h5⟩ := if_err_eq_ok _ _ _ _ h4
+  obtain ⟨hForkF, _⟩ := if_err_eq_ok _ _ _ _ h5
   have hRes : verifyResources f.body = true := by
     cases hb : verifyResources f.body <;> simp_all
   have hFrm : checkEffectPreserves f.effects f.preserves = true := by
@@ -335,6 +507,8 @@ theorem validateFunction_sound {f : MIRFunctionDecl}
     cases hb : f.disjointCerts.all checkDisjointCert <;> simp_all
   have hDec : f.decreasesCerts.all checkDecreasesCert = true := by
     cases hb : f.decreasesCerts.all checkDecreasesCert <;> simp_all
+  have hFork : f.forkCerts.all checkForkCert = true := by
+    cases hb : f.forkCerts.all checkForkCert <;> simp_all
   have hPermSpec : f.permTrace ≠ [] → PermTraceValid f.permAllocSize f.permTrace := by
     intro hNe
     have hEmptyFalse : f.permTrace.isEmpty = false := by
@@ -348,7 +522,8 @@ theorem validateFunction_sound {f : MIRFunctionDecl}
     (checkEffectPreserves_correct f.effects f.preserves).mp hFrm,
     hPermSpec,
     fun c hc => checkDisjointCert_sound (List.all_eq_true.mp hDisj c hc),
-    fun d hd => checkDecreasesCert_sound (List.all_eq_true.mp hDec d hd)⟩
+    fun d hd => checkDecreasesCert_sound (List.all_eq_true.mp hDec d hd),
+    fun fc hfc => checkForkCert_sound (List.all_eq_true.mp hFork fc hfc)⟩
 
 theorem validateLaw_sound {l : MIRLawDecl}
     (hOk : validateLaw l = .ok ()) : l.Valid := by
@@ -423,6 +598,39 @@ theorem validateLaws_sound {ls : List MIRLawDecl}
     ∀ l ∈ ls, l.Valid :=
   validateEach_sound (fun h => validateLaw_sound h) hOk
 
+theorem validateLiftedRust_sound {d : MIRLiftedRustDecl}
+    (hOk : validateLiftedRust d = .ok ()) :
+    d.Valid := by
+  dsimp [validateLiftedRust] at hOk
+  split at hOk
+  · next h =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    refine ⟨?_, h.2⟩
+    cases hS : d.strategy <;> cases hO : d.obs <;>
+      simp [checkLiftedRustStrategyValid, hS, hO] at h <;>
+      simp [StrategyValidForObs]
+  · cases hOk
+
+theorem validateLiftedRusts_sound {lrs : List MIRLiftedRustDecl}
+    (hOk : validateLiftedRusts lrs = .ok ()) :
+    ∀ lr ∈ lrs, lr.Valid :=
+  validateEach_sound (fun h => validateLiftedRust_sound h) hOk
+
+theorem validateInlinedCb_sound {d : MIRInlinedCbDecl}
+    (hOk : validateInlinedCb d = .ok ()) :
+    d.Valid := by
+  dsimp [validateInlinedCb] at hOk
+  split at hOk
+  · next h =>
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at h
+    exact h
+  · cases hOk
+
+theorem validateInlinedCbs_sound {ics : List MIRInlinedCbDecl}
+    (hOk : validateInlinedCbs ics = .ok ()) :
+    ∀ ic ∈ ics, ic.Valid :=
+  validateEach_sound (fun h => validateInlinedCb_sound h) hOk
+
 theorem validateMIR_sound {m : MIRModule} {cert : MIRCertificate}
     (hOk : validateMIR m = .ok cert) :
     m.Valid := by
@@ -444,8 +652,17 @@ theorem validateMIR_sound {m : MIRModule} {cert : MIRCertificate}
           cases hL : validateLaws m.laws with
           | error e => rw [hL] at hOk; cases hOk
           | ok u3 =>
-            exact ⟨hVer, validateRecords_sound hR, validateCollections_sound hC,
-              validateFunctions_sound hF, validateLaws_sound hL⟩
+            rw [hL] at hOk
+            cases hLR : validateLiftedRusts m.liftedRust with
+            | error e => rw [hLR] at hOk; cases hOk
+            | ok u4 =>
+              rw [hLR] at hOk
+              cases hIC : validateInlinedCbs m.inlinedCbs with
+              | error e => rw [hIC] at hOk; cases hOk
+              | ok u5 =>
+                exact ⟨hVer, validateRecords_sound hR, validateCollections_sound hC,
+                  validateFunctions_sound hF, validateLaws_sound hL,
+                  validateLiftedRusts_sound hLR, validateInlinedCbs_sound hIC⟩
   · have hBne : (m.version != currentMIRVersion) = true := bne_iff_ne.mpr hVer
     simp only [hBne, ↓reduceIte] at hOk
     cases hOk
@@ -471,6 +688,26 @@ private def parseNatTok (tok : String) : Except String Nat :=
   match tok.toNat? with
   | some n => .ok n
   | none => .error s!"expected natural number, got '{tok}'"
+
+private def parseByteLocTok (tok : String) : Except String ByteLocation := do
+  match tok.splitOn ":" with
+  | [ownerTok, offTok] => return ⟨← parseNatTok ownerTok, ← parseNatTok offTok⟩
+  | _ => .error s!"expected '<owner>:<offset>', got '{tok}'"
+
+private def parseByteLocList (tok : String) : Except String (List ByteLocation) :=
+  if tok == "-" then .ok []
+  else (tok.splitOn ",").mapM parseByteLocTok
+
+private def parseForkTaskTok (tok : String) : Except String TaskFootprint := do
+  match tok.splitOn "/" with
+  | [rTok, wTok] =>
+    if !rTok.startsWith "r:" || !wTok.startsWith "w:" then
+      .error s!"expected 'r:<locs>/w:<locs>', got '{tok}'"
+    else
+      let reads ← parseByteLocList (rTok.drop 2).toString
+      let writes ← parseByteLocList (wTok.drop 2).toString
+      return ⟨reads, writes⟩
+  | _ => .error s!"expected 'r:<locs>/w:<locs>', got '{tok}'"
 
 private def parseBorrowPerm : String → Except String BorrowPerm
   | "shared" => .ok .shared
@@ -664,6 +901,19 @@ private def parseDecreasesArgs (toks : List String) : Except String MIRDecreases
     else .error s!"trailing tokens in decreases certificate: '{String.intercalate " " r3}'"
   | [] => .error "expected guard count after 'decreases'"
 
+private def parseLiftStrategy : String → Except String LiftStrategy
+  | "bit_packed" => .ok .bitPackedIso
+  | "permuted_flat" => .ok .permutedZeroPad
+  | "flat_pinned" => .ok .flatPinned
+  | tok => .error s!"expected lift strategy 'bit_packed', 'permuted_flat', or 'flat_pinned', got '{tok}'"
+
+private def parseRustObs : String → Except String RustObs
+  | "closed_opaque" => .ok .closedOpaque
+  | "trait_only" => .ok .traitOnly
+  | "field_projected" => .ok .fieldProjected
+  | "c_abi_pinned" => .ok .cAbiPinned
+  | tok => .error s!"expected Rust observation 'closed_opaque', 'trait_only', 'field_projected', or 'c_abi_pinned', got '{tok}'"
+
 private inductive ParseBlock where
   | top
   | inRecord (recDecl : MIRRecordDecl)
@@ -727,6 +977,18 @@ private def stepParseLine (st : ParseState) (line : String) : Except String Pars
       return { st with block := .inLaw name .never [] none }
     | ["trait_law", name] =>
       return { st with block := .inLaw name .always [] none }
+    | ["lifted_rust", name, stratTok, obsTok, flatTok, liftedTok] =>
+      let strat ← parseLiftStrategy stratTok
+      let obs ← parseRustObs obsTok
+      let flatSz ← parseNatTok flatTok
+      let liftedSz ← parseNatTok liftedTok
+      return { st with mod := { st.mod with liftedRust := st.mod.liftedRust ++ [⟨name, strat, obs, flatSz, liftedSz⟩] } }
+    | ["inlined_rust_cb", fnName, kindTok] =>
+      let kind ← match kindTok with
+        | "scalar" => .ok MIRInlinedCbKind.scalar
+        | "slice_map" => .ok MIRInlinedCbKind.sliceMap
+        | _ => .error s!"expected inlined callback kind 'scalar' or 'slice_map', got '{kindTok}'"
+      return { st with mod := { st.mod with inlinedCbs := st.mod.inlinedCbs ++ [⟨fnName, kind, true⟩] } }
     | _ => .error s!"unexpected top-level MIR directive '{String.intercalate " " toks}'"
   | .inRecord r =>
     match toks with
@@ -742,6 +1004,8 @@ private def stepParseLine (st : ParseState) (line : String) : Except String Pars
       return { st with block := .inRecord { r with addressable := r.addressable ++ [i] } }
     | ["flat"] =>
       return { st with block := .inRecord { r with isFlat := true } }
+    | ["pod"] =>
+      return { st with block := .inRecord { r with isPod := true } }
     | ["end_record"] =>
       return { st with
         mod := { st.mod with records := st.mod.records ++ [r] }
@@ -797,6 +1061,9 @@ private def stepParseLine (st : ParseState) (line : String) : Except String Pars
     | "decreases" :: rest =>
       let dc ← parseDecreasesArgs rest
       return { st with block := .inFn { f with decreasesCerts := f.decreasesCerts ++ [dc] } }
+    | "fork_cert" :: rest =>
+      let tasks ← rest.mapM parseForkTaskTok
+      return { st with block := .inFn { f with forkCerts := f.forkCerts ++ [⟨tasks⟩] } }
     | ["end_fn"] =>
       return { st with
         mod := { st.mod with functions := st.mod.functions ++ [f] }
@@ -823,7 +1090,7 @@ private def stepParseLine (st : ParseState) (line : String) : Except String Pars
 
 def parseMIR (input : String) : Except String MIRModule := do
   let lines := input.splitOn "\n"
-  let init : ParseState := ⟨⟨0, [], [], [], []⟩, false, .top⟩
+  let init : ParseState := ⟨⟨0, [], [], [], [], [], []⟩, false, .top⟩
   let final ← lines.foldlM stepParseLine init
   if !final.hasVersion then
     .error "missing required 'mir_version <n>' header"
@@ -839,6 +1106,8 @@ private def formatMIRError : MIRError → String
     s!"unsupported MIR version {actual} (expected {expected})"
   | .invalidRecordLayout name =>
     s!"failed to synthesize valid layout for record '{name}'"
+  | .invalidPodRecord name =>
+    s!"invalid bytemuck::Pod record '{name}' (must be flat, non-empty, byte-aligned, and zero-padding)"
   | .staleLayoutSize name claimed actual =>
     s!"stale layout certificate for record '{name}': claimed {claimed} bytes, computed {actual} bytes"
   | .invalidCollectionLayout name =>
@@ -853,10 +1122,16 @@ private def formatMIRError : MIRError → String
     s!"affine index/slice disjointness certificate failed in function '{fnName}'"
   | .invalidDecreasesCert fnName =>
     s!"termination 'decreases' certificate failed in function '{fnName}'"
+  | .invalidForkCert fnName =>
+    s!"scoped fork/join race-freedom certificate failed in function '{fnName}'"
   | .lawCounterexample lawName witness =>
     s!"constitutional law '{lawName}' falsified at {witness}"
   | .unprovedLaw lawName =>
     s!"constitutional law '{lawName}' could not be proved at Tier 3"
+  | .invalidLiftedRust name =>
+    s!"invalid lifted Rust record '{name}' (strategy incompatible with observation or lifted size exceeds flat size)"
+  | .invalidInlinedCb fnName =>
+    s!"invalid inlined Rust callback '{fnName}' (must be non-empty pure scalar or disjoint slice_map kernel)"
 
 def validateMIRText (input : String) : Except String MIRCertificate := do
   let mod ← parseMIR input

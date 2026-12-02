@@ -1,5 +1,6 @@
 import Aethel.IntegerTypes
 import Aethel.AutomaticLayout
+import Init.Data.BitVec.Lemmas
 
 namespace Aethel.IntInference
 
@@ -431,6 +432,291 @@ theorem IntRange.narrowLower_sound {r narrowed : IntRange} {bound x : Int}
     exact ⟨by have := hx.1; omega, hx.2⟩
   · contradiction
 
+/-! ### Division, Remainder, and Shift Interval Bounds -/
+
+def IntRange.excludesZero (b : IntRange) : Bool :=
+  decide (b.hi < 0 ∨ 0 < b.lo)
+
+theorem IntRange.excludesZero_sound {b : IntRange} (hEx : b.excludesZero = true)
+    {y : Int} (hy : b.Contains y) : y ≠ 0 := by
+  simp only [excludesZero, decide_eq_true_eq] at hEx
+  have := hy.1
+  have := hy.2
+  omega
+
+private theorem tdiv_antitone_pos_nonneg {x y₁ y₂ : Int}
+    (hx : 0 ≤ x) (hy₁ : 0 < y₁) (hy : y₁ ≤ y₂) :
+    x.tdiv y₂ ≤ x.tdiv y₁ := by
+  have hy₂ : 0 < y₂ := by omega
+  rw [Int.tdiv_eq_ediv_of_nonneg hx, Int.tdiv_eq_ediv_of_nonneg hx]
+  have hNat : x.toNat / y₂.toNat ≤ x.toNat / y₁.toNat :=
+    Nat.div_le_div_left (Int.toNat_le.mpr (by omega)) (by omega)
+  have hxEq : (x.toNat : Int) = x := Int.toNat_of_nonneg hx
+  have hy₁Eq : (y₁.toNat : Int) = y₁ := Int.toNat_of_nonneg (by omega)
+  have hy₂Eq : (y₂.toNat : Int) = y₂ := Int.toNat_of_nonneg (by omega)
+  have hInt : ((x.toNat / y₂.toNat : Nat) : Int) ≤ ((x.toNat / y₁.toNat : Nat) : Int) := by
+    exact_mod_cast hNat
+  rwa [Int.natCast_ediv, Int.natCast_ediv, hxEq, hy₁Eq, hy₂Eq] at hInt
+
+private theorem tdiv_mono_pos_nonpos {x y₁ y₂ : Int}
+    (hx : x ≤ 0) (hy₁ : 0 < y₁) (hy : y₁ ≤ y₂) :
+    x.tdiv y₁ ≤ x.tdiv y₂ := by
+  have hNeg : 0 ≤ -x := by omega
+  have h := tdiv_antitone_pos_nonneg hNeg hy₁ hy
+  rw [Int.neg_tdiv, Int.neg_tdiv] at h
+  omega
+
+private theorem tdiv_bounds_pos_denom {x y loX hiX loY hiY : Int}
+    (hx : loX ≤ x ∧ x ≤ hiX) (hy : loY ≤ y ∧ y ≤ hiY) (hLoY : 0 < loY) :
+    min4 (loX.tdiv loY) (loX.tdiv hiY) (hiX.tdiv loY) (hiX.tdiv hiY) ≤ x.tdiv y ∧
+    x.tdiv y ≤ max4 (loX.tdiv loY) (loX.tdiv hiY) (hiX.tdiv loY) (hiX.tdiv hiY) := by
+  have hyPos : 0 < y := by omega
+  have h1 : loX.tdiv y ≤ x.tdiv y := Int.tdiv_le_tdiv hyPos hx.1
+  have h2 : x.tdiv y ≤ hiX.tdiv y := Int.tdiv_le_tdiv hyPos hx.2
+  have hLoBound : min (loX.tdiv loY) (loX.tdiv hiY) ≤ loX.tdiv y := by
+    by_cases hSign : 0 ≤ loX
+    · have := tdiv_antitone_pos_nonneg hSign hyPos hy.2
+      exact Int.le_trans (Int.min_le_right _ _) this
+    · have := tdiv_mono_pos_nonpos (by omega : loX ≤ 0) hLoY hy.1
+      exact Int.le_trans (Int.min_le_left _ _) this
+  have hHiBound : hiX.tdiv y ≤ max (hiX.tdiv loY) (hiX.tdiv hiY) := by
+    by_cases hSign : 0 ≤ hiX
+    · have := tdiv_antitone_pos_nonneg hSign hLoY hy.1
+      exact Int.le_trans this (Int.le_max_left _ _)
+    · have := tdiv_mono_pos_nonpos (by omega : hiX ≤ 0) hyPos hy.2
+      exact Int.le_trans this (Int.le_max_right _ _)
+  simp only [min4, max4]
+  constructor <;> omega
+
+def IntRange.tdiv? (a b : IntRange) : Option IntRange :=
+  if b.excludesZero then
+    let c1 := a.lo.tdiv b.lo
+    let c2 := a.lo.tdiv b.hi
+    let c3 := a.hi.tdiv b.lo
+    let c4 := a.hi.tdiv b.hi
+    some ⟨min4 c1 c2 c3 c4, max4 c1 c2 c3 c4, min4_le_max4 _ _ _ _⟩
+  else
+    none
+
+theorem IntRange.tdiv?_sound {a b r : IntRange} {x y : Int}
+    (hDiv : a.tdiv? b = some r) (hx : a.Contains x) (hy : b.Contains y) :
+    y ≠ 0 ∧ r.Contains (x.tdiv y) := by
+  unfold tdiv? at hDiv
+  cases hEx : b.excludesZero with
+  | false => simp [hEx] at hDiv
+  | true =>
+    simp only [hEx, ↓reduceIte, Option.some.injEq] at hDiv
+    subst hDiv
+    refine ⟨excludesZero_sound hEx hy, ?_⟩
+    simp only [excludesZero, decide_eq_true_eq] at hEx
+    rcases hEx with hNeg | hPos
+    · have hyl := hy.1
+      have hyh := hy.2
+      have hNegY : -b.hi ≤ -y ∧ -y ≤ -b.lo := ⟨by omega, by omega⟩
+      have hNegHiPos : 0 < -b.hi := by omega
+      have hb := tdiv_bounds_pos_denom hx hNegY hNegHiPos
+      simp only [Int.tdiv_neg, Contains, min4, max4] at hb ⊢
+      constructor <;> omega
+    · exact tdiv_bounds_pos_denom hx hy hPos
+
+def IntRange.tmod? (a b : IntRange) : Option IntRange :=
+  if h : b.excludesZero then
+    let m : Int := (max b.lo.natAbs b.hi.natAbs : Nat)
+    let lo : Int := if 0 ≤ a.lo then 0 else max a.lo (-(m - 1))
+    let hi : Int := if a.hi ≤ 0 then 0 else min a.hi (m - 1)
+    some ⟨lo, hi, by
+      have hmPos : 1 ≤ max b.lo.natAbs b.hi.natAbs := by
+        simp only [excludesZero, decide_eq_true_eq] at h
+        have : 1 ≤ b.lo.natAbs ∨ 1 ≤ b.hi.natAbs := by omega
+        omega
+      have hm : (1 : Int) ≤ m := Int.ofNat_le.mpr hmPos
+      have ha : a.lo ≤ a.hi := a.valid
+      dsimp only [lo, hi]
+      split <;> split <;> omega⟩
+  else
+    none
+
+theorem IntRange.tmod?_sound {a b r : IntRange} {x y : Int}
+    (hMod : a.tmod? b = some r) (hx : a.Contains x) (hy : b.Contains y) :
+    y ≠ 0 ∧ r.Contains (x.tmod y) := by
+  unfold tmod? at hMod
+  split at hMod
+  · next hEx =>
+    simp only [Option.some.injEq] at hMod
+    subst hMod
+    have hyNe : y ≠ 0 := excludesZero_sound hEx hy
+    refine ⟨hyNe, ?_⟩
+    have hyNatPos : 0 < y.natAbs := Int.natAbs_pos.mpr hyNe
+    have hYleMax : y.natAbs ≤ max b.lo.natAbs b.hi.natAbs := by
+      have h1 : y.natAbs ≤ b.lo.natAbs ∨ y.natAbs ≤ b.hi.natAbs := by
+        have := hy.1; have := hy.2; omega
+      rcases h1 with h1 | h1
+      · exact Nat.le_trans h1 (Nat.le_max_left _ _)
+      · exact Nat.le_trans h1 (Nat.le_max_right _ _)
+    have hAbsModLt : (x.tmod y).natAbs < max b.lo.natAbs b.hi.natAbs := by
+      rw [Int.natAbs_tmod]
+      exact Nat.lt_of_lt_of_le (Nat.mod_lt x.natAbs hyNatPos) hYleMax
+    have hAbsModLeX : (x.tmod y).natAbs ≤ x.natAbs := by
+      rw [Int.natAbs_tmod]
+      exact Nat.mod_le x.natAbs y.natAbs
+    have hmBound : (x.tmod y).natAbs ≤ max b.lo.natAbs b.hi.natAbs - 1 := by omega
+    have hmBoundInt : ((x.tmod y).natAbs : Int) ≤ ((max b.lo.natAbs b.hi.natAbs : Nat) : Int) - 1 := by
+      omega
+    have hSignNonneg : 0 ≤ x → 0 ≤ x.tmod y ∧ x.tmod y ≤ x := fun hx0 => by
+      have h1 : 0 ≤ x.tmod y := Int.tmod_nonneg y hx0
+      have h2 : (x.tmod y).natAbs ≤ x.natAbs := hAbsModLeX
+      omega
+    have hSignNonpos : x ≤ 0 → x ≤ x.tmod y ∧ x.tmod y ≤ 0 := fun hx0 => by
+      have hNegX : 0 ≤ -x := by omega
+      have h1 : 0 ≤ (-x).tmod y := Int.tmod_nonneg y hNegX
+      rw [Int.neg_tmod] at h1
+      have h2 : (x.tmod y).natAbs ≤ x.natAbs := hAbsModLeX
+      omega
+    have hax1 := hx.1
+    have hax2 := hx.2
+    simp only [Contains]
+    constructor
+    · split
+      · next ha0 => exact (hSignNonneg (by omega)).1
+      · by_cases hx0 : 0 ≤ x
+        · have := (hSignNonneg hx0).1; omega
+        · have := (hSignNonpos (by omega)).1; omega
+    · split
+      · next ha0 => exact (hSignNonpos (by omega)).2
+      · by_cases hx0 : x ≤ 0
+        · have := (hSignNonpos hx0).2; omega
+        · have := (hSignNonneg (by omega)).2; omega
+  · simp at hMod
+
+private theorem two_pow_le_two_pow {m n : Nat} (h : m ≤ n) :
+    (2 : Int) ^ m ≤ (2 : Int) ^ n := by
+  exact_mod_cast Nat.pow_le_pow_right (by decide : 0 < 2) h
+
+def IntRange.shl? (a b : IntRange) : Option IntRange :=
+  if 0 ≤ b.lo ∧ b.hi < maxIntegerBits then
+    let powLo : Int := (2 : Int) ^ b.lo.toNat
+    let powHi : Int := (2 : Int) ^ b.hi.toNat
+    let factors : IntRange := ⟨powLo, powHi,
+      two_pow_le_two_pow (Int.toNat_le_toNat b.valid)⟩
+    some (a.mul factors)
+  else
+    none
+
+theorem IntRange.shl?_sound {a b r : IntRange} {x y : Int}
+    (hShl : a.shl? b = some r) (hx : a.Contains x) (hy : b.Contains y) :
+    0 ≤ y ∧ y < maxIntegerBits ∧ r.Contains (x <<< y.toNat) := by
+  unfold shl? at hShl
+  split at hShl
+  · next hB =>
+    simp only [Option.some.injEq] at hShl
+    subst hShl
+    have hy0 : 0 ≤ y := by have := hy.1; omega
+    have hyMax : y < maxIntegerBits := by have := hy.2; omega
+    refine ⟨hy0, hyMax, ?_⟩
+    rw [Int.shiftLeft_eq]
+    have hPow : (⟨(2 : Int) ^ b.lo.toNat, (2 : Int) ^ b.hi.toNat,
+        two_pow_le_two_pow (Int.toNat_le_toNat b.valid)⟩ : IntRange).Contains
+        ((2 : Int) ^ y.toNat) := by
+      simp only [Contains]
+      exact ⟨two_pow_le_two_pow (Int.toNat_le_toNat hy.1),
+        two_pow_le_two_pow (Int.toNat_le_toNat hy.2)⟩
+    exact a.mul_sound hx hPow
+  · simp at hShl
+
+private theorem shiftRight_step_nonneg {x : Int} (hx : 0 ≤ x) (n : Nat) :
+    x >>> (n + 1) ≤ x >>> n := by
+  rw [Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow]
+  have hp : (0 : Int) < ((2 ^ n : Nat) : Int) := by
+    exact_mod_cast Nat.pow_pos (by decide : 0 < 2)
+  have hNonneg : 0 ≤ x / ((2 ^ n : Nat) : Int) := Int.ediv_nonneg hx (by omega)
+  have hPowSucc : ((2 ^ (n + 1) : Nat) : Int) = ((2 ^ n : Nat) : Int) * 2 := by
+    push_cast [Nat.pow_succ]
+    rfl
+  rw [hPowSucc, ← Int.ediv_ediv_of_nonneg (by omega)]
+  exact Int.ediv_le_self 2 hNonneg
+
+private theorem shiftRight_antitone_nonneg {x : Int} (hx : 0 ≤ x) :
+    ∀ {n₁ n₂ : Nat}, n₁ ≤ n₂ → x >>> n₂ ≤ x >>> n₁ := by
+  intro n₁ n₂ hLe
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hLe
+  induction k with
+  | zero => simp
+  | succ k ih =>
+    exact Int.le_trans (shiftRight_step_nonneg hx (n₁ + k)) (ih (Nat.le_add_right n₁ k))
+
+private theorem shiftRight_step_nonpos {x : Int} (hx : x ≤ 0) (n : Nat) :
+    x >>> n ≤ x >>> (n + 1) := by
+  rw [Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow]
+  have hp : (0 : Int) < ((2 ^ n : Nat) : Int) := by
+    exact_mod_cast Nat.pow_pos (by decide : 0 < 2)
+  have hNonpos : x / ((2 ^ n : Nat) : Int) ≤ 0 := by
+    by_cases hGt : 0 < x / ((2 ^ n : Nat) : Int)
+    · exfalso
+      have hMul : 1 * ((2 ^ n : Nat) : Int) ≤ x :=
+        (Int.le_ediv_iff_mul_le hp).mp hGt
+      omega
+    · omega
+  have hPowSucc : ((2 ^ (n + 1) : Nat) : Int) = ((2 ^ n : Nat) : Int) * 2 := by
+    push_cast [Nat.pow_succ]
+    rfl
+  rw [hPowSucc, ← Int.ediv_ediv_of_nonneg (by omega)]
+  have hStep : x / ((2 ^ n : Nat) : Int) ≤ (x / ((2 ^ n : Nat) : Int)) >>> 1 :=
+    Int.le_shiftRight_of_nonpos hNonpos
+  rwa [Int.shiftRight_eq_div_pow] at hStep
+
+private theorem shiftRight_mono_nonpos {x : Int} (hx : x ≤ 0) :
+    ∀ {n₁ n₂ : Nat}, n₁ ≤ n₂ → x >>> n₁ ≤ x >>> n₂ := by
+  intro n₁ n₂ hLe
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hLe
+  induction k with
+  | zero => simp
+  | succ k ih =>
+    exact Int.le_trans (ih (Nat.le_add_right n₁ k)) (shiftRight_step_nonpos hx (n₁ + k))
+
+private theorem shiftRight_mono_left {x₁ x₂ : Int} (hx : x₁ ≤ x₂) (n : Nat) :
+    x₁ >>> n ≤ x₂ >>> n := by
+  rw [Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow]
+  have hp : (0 : Int) < ((2 ^ n : Nat) : Int) := by
+    exact_mod_cast Nat.pow_pos (by decide : 0 < 2)
+  exact Int.ediv_le_ediv hp hx
+
+def IntRange.shr? (a b : IntRange) : Option IntRange :=
+  if 0 ≤ b.lo ∧ b.hi < maxIntegerBits then
+    let c1 := a.lo >>> b.lo.toNat
+    let c2 := a.lo >>> b.hi.toNat
+    let c3 := a.hi >>> b.lo.toNat
+    let c4 := a.hi >>> b.hi.toNat
+    some ⟨min4 c1 c2 c3 c4, max4 c1 c2 c3 c4, min4_le_max4 _ _ _ _⟩
+  else
+    none
+
+theorem IntRange.shr?_sound {a b r : IntRange} {x y : Int}
+    (hShr : a.shr? b = some r) (hx : a.Contains x) (hy : b.Contains y) :
+    0 ≤ y ∧ y < maxIntegerBits ∧ r.Contains (x >>> y.toNat) := by
+  unfold shr? at hShr
+  split at hShr
+  · next hB =>
+    simp only [Option.some.injEq] at hShr
+    subst hShr
+    have hy0 : 0 ≤ y := by have := hy.1; omega
+    have hyMax : y < maxIntegerBits := by have := hy.2; omega
+    refine ⟨hy0, hyMax, ?_⟩
+    have hYlo : b.lo.toNat ≤ y.toNat := Int.toNat_le_toNat hy.1
+    have hYhi : y.toNat ≤ b.hi.toNat := Int.toNat_le_toNat hy.2
+    have h1 : a.lo >>> y.toNat ≤ x >>> y.toNat := shiftRight_mono_left hx.1 y.toNat
+    have h2 : x >>> y.toNat ≤ a.hi >>> y.toNat := shiftRight_mono_left hx.2 y.toNat
+    have hLoBound : min (a.lo >>> b.lo.toNat) (a.lo >>> b.hi.toNat) ≤ a.lo >>> y.toNat := by
+      by_cases hSign : 0 ≤ a.lo
+      · exact Int.le_trans (Int.min_le_right _ _) (shiftRight_antitone_nonneg hSign hYhi)
+      · exact Int.le_trans (Int.min_le_left _ _) (shiftRight_mono_nonpos (by omega) hYlo)
+    have hHiBound : a.hi >>> y.toNat ≤ max (a.hi >>> b.lo.toNat) (a.hi >>> b.hi.toNat) := by
+      by_cases hSign : 0 ≤ a.hi
+      · exact Int.le_trans (shiftRight_antitone_nonneg hSign hYlo) (Int.le_max_left _ _)
+      · exact Int.le_trans (shiftRight_mono_nonpos (by omega) hYhi) (Int.le_max_right _ _)
+    simp only [Contains, min4, max4]
+    constructor <;> omega
+  · simp at hShr
+
 /-! ## Total Saturating, Explicit Wrapping & Fallible Checked Arithmetic -/
 
 /-- Clamp any mathematical integer to the exact bounds of `ty` (semantics for `+|`, `-|`, `*|` casts). -/
@@ -510,7 +796,148 @@ theorem checkedMul_sound (ty : IntegerType) (a b : Int) :
   unfold checkedMul checkedValue
   by_cases h : ty.Fits (a * b) <;> simp [h]
 
+def checkedDiv (ty : IntegerType) (a b : Int) : Option Int :=
+  if b == 0 then none else checkedValue ty (a.tdiv b)
+
+def checkedRem (ty : IntegerType) (a b : Int) : Option Int :=
+  if b == 0 then none else checkedValue ty (a.tmod b)
+
+theorem checkedDiv_sound (ty : IntegerType) (a b : Int) :
+    (∀ res, checkedDiv ty a b = some res → b ≠ 0 ∧ ty.Fits res ∧ res = a.tdiv b) ∧
+    (checkedDiv ty a b = none ↔ b = 0 ∨ ¬ ty.Fits (a.tdiv b)) := by
+  unfold checkedDiv checkedValue
+  by_cases hb : b = 0
+  · simp [hb]
+  · by_cases h : ty.Fits (a.tdiv b) <;> simp [hb, h]
+
+theorem checkedRem_sound (ty : IntegerType) (a b : Int) :
+    (∀ res, checkedRem ty a b = some res → b ≠ 0 ∧ ty.Fits res ∧ res = a.tmod b) ∧
+    (checkedRem ty a b = none ↔ b = 0 ∨ ¬ ty.Fits (a.tmod b)) := by
+  unfold checkedRem checkedValue
+  by_cases hb : b = 0
+  · simp [hb]
+  · by_cases h : ty.Fits (a.tmod b) <;> simp [hb, h]
+
 /-! ## Compile-Time Overflow-Free Expression Checker & Automatic Inference -/
+
+inductive BitwiseOp where
+  | and | or | xor
+  deriving Repr, DecidableEq
+
+def BitwiseOp.apply {w : Nat} (op : BitwiseOp) (x y : BitVec w) : BitVec w :=
+  match op with
+  | .and => x &&& y
+  | .or => x ||| y
+  | .xor => x ^^^ y
+
+def BitwiseOp.applyNat (op : BitwiseOp) (x y : Nat) : Nat :=
+  match op with
+  | .and => x &&& y
+  | .or => x ||| y
+  | .xor => x ^^^ y
+
+/-- Width-indexed two's-complement bitwise semantics, independent of interval analysis. -/
+def bitwiseValue (op : BitwiseOp) (ty : IntegerType) (x y : Int) : Int :=
+  let bits := op.apply (BitVec.ofInt ty.bits x) (BitVec.ofInt ty.bits y)
+  match ty with
+  | .unsigned _ => bits.toNat
+  | .signed _ => bits.toInt
+
+theorem bitwiseValue_fits (op : BitwiseOp) (ty : IntegerType) (x y : Int) :
+    ty.Fits (bitwiseValue op ty x y) := by
+  cases ty with
+  | unsigned w =>
+    simp only [bitwiseValue, IntegerType.Fits]
+    exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr
+      (BitVec.toNat_lt_twoPow_of_le (Nat.le_refl _))⟩
+  | signed w =>
+    simp only [bitwiseValue, IntegerType.Fits]
+    exact ⟨BitVec.le_toInt _, BitVec.toInt_lt⟩
+
+theorem bitwiseValue_unsigned (op : BitwiseOp) (w : IntegerWidth) {x y : Int}
+    (hx : 0 ≤ x) (hxb : x < (2 : Int) ^ w.bits)
+    (hy : 0 ≤ y) (hyb : y < (2 : Int) ^ w.bits) :
+    bitwiseValue op (.unsigned w) x y = op.applyNat x.toNat y.toNat := by
+  have hxmod : x % (2 : Int) ^ w.bits = x := Int.emod_eq_of_lt hx hxb
+  have hymod : y % (2 : Int) ^ w.bits = y := Int.emod_eq_of_lt hy hyb
+  change ((op.apply (BitVec.ofInt w.bits x) (BitVec.ofInt w.bits y)).toNat : Int) =
+    (op.applyNat x.toNat y.toNat : Int)
+  cases op <;> simp [BitwiseOp.apply, BitwiseOp.applyNat, hxmod, hymod]
+
+def bitwiseRange (op : BitwiseOp) (ty : IntegerType) (a b : IntRange) : IntRange :=
+  match ty with
+  | .signed _ => IntRange.ofType ty
+  | .unsigned _ =>
+    if h : 0 ≤ a.lo ∧ 0 ≤ b.lo then
+      if op == .and then
+        ⟨0, min a.hi b.hi, by have := a.valid; have := b.valid; omega⟩
+      else
+        let k := bitLength (max a.hi.toNat b.hi.toNat)
+        ⟨0, (2 : Int) ^ k - 1, by
+          have hp : (0 : Int) < 2 ^ k := Int.pow_pos (by decide)
+          omega⟩
+    else IntRange.ofType ty
+
+theorem bitwiseRange_sound (op : BitwiseOp) (ty : IntegerType) (a b : IntRange)
+    (ha : a.fitsType ty = true) (hb : b.fitsType ty = true)
+    {x y : Int} (hx : a.Contains x) (hy : b.Contains y) :
+    (bitwiseRange op ty a b).Contains (bitwiseValue op ty x y) := by
+  cases ty with
+  | signed w =>
+    simpa [bitwiseRange] using
+      (IntRange.ofType_contains_iff (.signed w) _).mpr (bitwiseValue_fits op (.signed w) x y)
+  | unsigned w =>
+    have hax := a.fitsType_sound ha x hx
+    have hby := b.fitsType_sound hb y hy
+    have hal := a.fitsType_sound ha a.lo a.lo_mem
+    have hbl := b.fitsType_sound hb b.lo b.lo_mem
+    have hNonneg : 0 ≤ a.lo ∧ 0 ≤ b.lo := ⟨hal.1, hbl.1⟩
+    have hVal := bitwiseValue_unsigned op w hax.1 hax.2 hby.1 hby.2
+    have hAhi : (a.hi.toNat : Int) = a.hi := Int.toNat_of_nonneg (by have := a.valid; omega)
+    have hBhi : (b.hi.toNat : Int) = b.hi := Int.toNat_of_nonneg (by have := b.valid; omega)
+    have hX : x.toNat ≤ a.hi.toNat := Int.toNat_le.mpr (by rw [hAhi]; exact hx.2)
+    have hY : y.toNat ≤ b.hi.toNat := Int.toNat_le.mpr (by rw [hBhi]; exact hy.2)
+    by_cases hop : op = .and
+    · have hlo : (bitwiseRange op (.unsigned w) a b).lo = 0 := by
+        simp [bitwiseRange, hNonneg, hop]
+      have hhi : (bitwiseRange op (.unsigned w) a b).hi = min a.hi b.hi := by
+        simp [bitwiseRange, hNonneg, hop]
+      simp only [IntRange.Contains, hlo, hhi]
+      subst op
+      simp only [BitwiseOp.applyNat] at hVal
+      rw [hVal]
+      have hA : x.toNat &&& y.toNat ≤ x.toNat := Nat.and_le_left
+      have hB : x.toNat &&& y.toNat ≤ y.toNat := Nat.and_le_right
+      constructor
+      · exact Int.natCast_nonneg _
+      · apply Int.le_min.mpr
+        constructor
+        · rw [← hAhi]; exact_mod_cast Nat.le_trans hA hX
+        · rw [← hBhi]; exact_mod_cast Nat.le_trans hB hY
+    · have hlo : (bitwiseRange op (.unsigned w) a b).lo = 0 := by
+        simp [bitwiseRange, hNonneg, hop]
+      have hhi : (bitwiseRange op (.unsigned w) a b).hi =
+          (2 : Int) ^ bitLength (max a.hi.toNat b.hi.toNat) - 1 := by
+        simp [bitwiseRange, hNonneg, hop]
+      simp only [IntRange.Contains, hlo, hhi]
+      let k := bitLength (max a.hi.toNat b.hi.toNat)
+      have hMax : max a.hi.toNat b.hi.toNat < 2 ^ k := lt_two_pow_bitLength _
+      have hXLt : x.toNat < 2 ^ k := Nat.lt_of_le_of_lt (Nat.le_trans hX (Nat.le_max_left _ _)) hMax
+      have hYLt : y.toNat < 2 ^ k := Nat.lt_of_le_of_lt (Nat.le_trans hY (Nat.le_max_right _ _)) hMax
+      have hOut : op.applyNat x.toNat y.toNat < 2 ^ k := by
+        cases op with
+        | and => simp at hop
+        | or => exact Nat.or_lt_two_pow hXLt hYLt
+        | xor => exact Nat.xor_lt_two_pow hXLt hYLt
+      rw [hVal]
+      constructor
+      · exact Int.natCast_nonneg _
+      · have hInt : (op.applyNat x.toNat y.toNat : Int) < (2 : Int) ^ k := by
+          exact_mod_cast hOut
+        have hBound : (op.applyNat x.toNat y.toNat : Int) <
+            (2 : Int) ^ bitLength (max a.hi.toNat b.hi.toNat) := by
+          simpa only [k] using hInt
+        omega
 
 inductive IntExpr where
   | const (value : Int)
@@ -518,6 +945,11 @@ inductive IntExpr where
   | add (left right : IntExpr)
   | sub (left right : IntExpr)
   | mul (left right : IntExpr)
+  | tdiv (left right : IntExpr)
+  | tmod (left right : IntExpr)
+  | shl (left right : IntExpr)
+  | shr (left right : IntExpr)
+  | bitwise (op : BitwiseOp) (width : IntegerType) (left right : IntExpr)
   | neg (inner : IntExpr)
   | checkedCast (target : IntegerType) (inner : IntExpr)
   | satCast (target : IntegerType) (inner : IntExpr)
@@ -532,6 +964,11 @@ def IntExpr.eval (ρ : Nat → Int) : IntExpr → Int
   | .add l r => l.eval ρ + r.eval ρ
   | .sub l r => l.eval ρ - r.eval ρ
   | .mul l r => l.eval ρ * r.eval ρ
+  | .tdiv l r => (l.eval ρ).tdiv (r.eval ρ)
+  | .tmod l r => (l.eval ρ).tmod (r.eval ρ)
+  | .shl l r => l.eval ρ <<< (r.eval ρ).toNat
+  | .shr l r => l.eval ρ >>> (r.eval ρ).toNat
+  | .bitwise op width l r => bitwiseValue op width (l.eval ρ) (r.eval ρ)
   | .neg e => -(e.eval ρ)
   | .checkedCast _ e => e.eval ρ
   | .satCast target e => clampToType target (e.eval ρ)
@@ -541,6 +978,10 @@ def IntExpr.eval (ρ : Nat → Int) : IntExpr → Int
 def IntExpr.NoOverflow (ρ : Nat → Int) : IntExpr → Prop
   | .const _ | .var _ => True
   | .add l r | .sub l r | .mul l r => l.NoOverflow ρ ∧ r.NoOverflow ρ
+  | .tdiv l r | .tmod l r => l.NoOverflow ρ ∧ r.NoOverflow ρ ∧ r.eval ρ ≠ 0
+  | .shl l r | .shr l r => l.NoOverflow ρ ∧ r.NoOverflow ρ ∧ 0 ≤ r.eval ρ ∧ r.eval ρ < maxIntegerBits
+  | .bitwise _ width l r => l.NoOverflow ρ ∧ r.NoOverflow ρ ∧
+      width.Fits (l.eval ρ) ∧ width.Fits (r.eval ρ)
   | .neg e | .satCast _ e | .wrapCast _ e => e.NoOverflow ρ
   | .checkedCast target e => e.NoOverflow ρ ∧ target.Fits (e.eval ρ)
 
@@ -562,10 +1003,12 @@ inductive OverflowError where
   | unboundVar (id : Nat)
   | potentialOverflow (target : IntegerType) (actualLo actualHi : Int)
   | widthExceeded (lo hi : Int)
+  | possibleDivByZero (lo hi : Int)
+  | invalidShift (lo hi : Int)
   deriving Repr, DecidableEq
 
-/-- Compile-time range analyzer: rejects every expression that could possibly overflow any
-target annotation, while propagating exact mathematical intervals for unannotated subexpressions. -/
+/-- Compile-time range analyzer: rejects expressions that may overflow a target annotation
+and propagates sound intervals for unannotated subexpressions. -/
 def checkExpr (Γ : Nat → Option IntRange) : IntExpr → Except OverflowError IntRange
   | .const c => .ok (IntRange.singleton c)
   | .var id =>
@@ -575,6 +1018,39 @@ def checkExpr (Γ : Nat → Option IntRange) : IntExpr → Except OverflowError 
   | .add l r => return (← checkExpr Γ l).add (← checkExpr Γ r)
   | .sub l r => return (← checkExpr Γ l).sub (← checkExpr Γ r)
   | .mul l r => return (← checkExpr Γ l).mul (← checkExpr Γ r)
+  | .tdiv l r => do
+    let rl ← checkExpr Γ l
+    let rr ← checkExpr Γ r
+    match rl.tdiv? rr with
+    | some res => return res
+    | none => .error (.possibleDivByZero rr.lo rr.hi)
+  | .tmod l r => do
+    let rl ← checkExpr Γ l
+    let rr ← checkExpr Γ r
+    match rl.tmod? rr with
+    | some res => return res
+    | none => .error (.possibleDivByZero rr.lo rr.hi)
+  | .shl l r => do
+    let rl ← checkExpr Γ l
+    let rr ← checkExpr Γ r
+    match rl.shl? rr with
+    | some res => return res
+    | none => .error (.invalidShift rr.lo rr.hi)
+  | .shr l r => do
+    let rl ← checkExpr Γ l
+    let rr ← checkExpr Γ r
+    match rl.shr? rr with
+    | some res => return res
+    | none => .error (.invalidShift rr.lo rr.hi)
+  | .bitwise op width l r => do
+    let rl ← checkExpr Γ l
+    let rr ← checkExpr Γ r
+    if !rl.fitsType width then
+      .error (.potentialOverflow width rl.lo rl.hi)
+    else if !rr.fitsType width then
+      .error (.potentialOverflow width rr.lo rr.hi)
+    else
+      return bitwiseRange op width rl rr
   | .neg e => return (← checkExpr Γ e).neg
   | .checkedCast target e => do
     let r ← checkExpr Γ e
@@ -589,7 +1065,7 @@ def checkExpr (Γ : Nat → Option IntRange) : IntExpr → Except OverflowError 
     let _ ← checkExpr Γ e
     return IntRange.ofType target
 
-/-- Infer both the exact propagated interval and the bit-minimal `IntegerType` for any
+/-- Infer both the propagated interval and the bit-minimal `IntegerType` for any
 overflow-free expression. -/
 def inferExprType (Γ : Nat → Option IntRange) (e : IntExpr) :
     Except OverflowError (IntRange × IntegerType) := do
@@ -653,6 +1129,97 @@ theorem checkExpr_sound {Γ : Nat → Option IntRange} {ρ : Nat → Int}
         obtain ⟨hlC, hlN⟩ := ihl hl
         obtain ⟨hrC, hrN⟩ := ihr hr
         exact ⟨rl.mul_sound hlC hrC, ⟨hlN, hrN⟩⟩
+  | tdiv l rExpr ihl ihr =>
+    simp only [checkExpr, bind, Except.bind] at hCheck
+    cases hl : checkExpr Γ l with
+    | error err => simp [hl] at hCheck
+    | ok rl =>
+      cases hr : checkExpr Γ rExpr with
+      | error err => simp [hl, hr] at hCheck
+      | ok rr =>
+        simp only [hl, hr] at hCheck
+        cases hDiv : rl.tdiv? rr with
+        | none => simp [hDiv] at hCheck
+        | some res =>
+          simp only [hDiv, pure, Except.pure, Except.ok.injEq] at hCheck
+          subst hCheck
+          obtain ⟨hlC, hlN⟩ := ihl hl
+          obtain ⟨hrC, hrN⟩ := ihr hr
+          obtain ⟨hyNe, hRes⟩ := rl.tdiv?_sound hDiv hlC hrC
+          exact ⟨hRes, ⟨hlN, hrN, hyNe⟩⟩
+  | tmod l rExpr ihl ihr =>
+    simp only [checkExpr, bind, Except.bind] at hCheck
+    cases hl : checkExpr Γ l with
+    | error err => simp [hl] at hCheck
+    | ok rl =>
+      cases hr : checkExpr Γ rExpr with
+      | error err => simp [hl, hr] at hCheck
+      | ok rr =>
+        simp only [hl, hr] at hCheck
+        cases hMod : rl.tmod? rr with
+        | none => simp [hMod] at hCheck
+        | some res =>
+          simp only [hMod, pure, Except.pure, Except.ok.injEq] at hCheck
+          subst hCheck
+          obtain ⟨hlC, hlN⟩ := ihl hl
+          obtain ⟨hrC, hrN⟩ := ihr hr
+          obtain ⟨hyNe, hRes⟩ := rl.tmod?_sound hMod hlC hrC
+          exact ⟨hRes, ⟨hlN, hrN, hyNe⟩⟩
+  | shl l rExpr ihl ihr =>
+    simp only [checkExpr, bind, Except.bind] at hCheck
+    cases hl : checkExpr Γ l with
+    | error err => simp [hl] at hCheck
+    | ok rl =>
+      cases hr : checkExpr Γ rExpr with
+      | error err => simp [hl, hr] at hCheck
+      | ok rr =>
+        simp only [hl, hr] at hCheck
+        cases hShl : rl.shl? rr with
+        | none => simp [hShl] at hCheck
+        | some res =>
+          simp only [hShl, pure, Except.pure, Except.ok.injEq] at hCheck
+          subst hCheck
+          obtain ⟨hlC, hlN⟩ := ihl hl
+          obtain ⟨hrC, hrN⟩ := ihr hr
+          obtain ⟨hy0, hyMax, hRes⟩ := rl.shl?_sound hShl hlC hrC
+          exact ⟨hRes, ⟨hlN, hrN, hy0, hyMax⟩⟩
+  | shr l rExpr ihl ihr =>
+    simp only [checkExpr, bind, Except.bind] at hCheck
+    cases hl : checkExpr Γ l with
+    | error err => simp [hl] at hCheck
+    | ok rl =>
+      cases hr : checkExpr Γ rExpr with
+      | error err => simp [hl, hr] at hCheck
+      | ok rr =>
+        simp only [hl, hr] at hCheck
+        cases hShr : rl.shr? rr with
+        | none => simp [hShr] at hCheck
+        | some res =>
+          simp only [hShr, pure, Except.pure, Except.ok.injEq] at hCheck
+          subst hCheck
+          obtain ⟨hlC, hlN⟩ := ihl hl
+          obtain ⟨hrC, hrN⟩ := ihr hr
+          obtain ⟨hy0, hyMax, hRes⟩ := rl.shr?_sound hShr hlC hrC
+          exact ⟨hRes, ⟨hlN, hrN, hy0, hyMax⟩⟩
+  | bitwise op width l rExpr ihl ihr =>
+    simp only [checkExpr, bind, Except.bind] at hCheck
+    cases hl : checkExpr Γ l with
+    | error err => simp [hl] at hCheck
+    | ok rl =>
+      cases hr : checkExpr Γ rExpr with
+      | error err => simp [hl, hr] at hCheck
+      | ok rr =>
+        simp only [hl, hr] at hCheck
+        by_cases hFitL : rl.fitsType width = true
+        · by_cases hFitR : rr.fitsType width = true
+          · simp [hFitL, hFitR, pure, Except.pure] at hCheck
+            cases hCheck
+            obtain ⟨hlC, hlN⟩ := ihl hl
+            obtain ⟨hrC, hrN⟩ := ihr hr
+            exact ⟨bitwiseRange_sound op width rl rr hFitL hFitR hlC hrC,
+              ⟨hlN, hrN, rl.fitsType_sound hFitL _ hlC, rr.fitsType_sound hFitR _ hrC⟩⟩
+          · simp [hFitL, hFitR] at hCheck
+        · simp [hFitL] at hCheck
   | neg inner ih =>
     simp only [checkExpr, bind, Except.bind] at hCheck
     cases hi : checkExpr Γ inner with

@@ -1,0 +1,10 @@
+fn main() -> u8 {
+  let mut v: u8 = 5
+  let mut acc: u8 = 0
+  while v > 0 decreases v {
+    v = v - 1
+    let q = 100 / v
+    acc = acc +| q
+  }
+  acc
+}

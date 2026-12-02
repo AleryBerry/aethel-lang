@@ -11,6 +11,7 @@ pub const module_loader = @import("module_loader.zig");
 pub const sema = @import("sema.zig");
 pub const mir = @import("mir.zig");
 pub const rust_ffi = @import("rust_ffi.zig");
+pub const rust_lift = @import("rust_lift.zig");
 pub const codegen_zig = @import("codegen_zig.zig");
 
 pub const Lexer = lexer.Lexer;
@@ -41,5 +42,8 @@ test {
     _ = @import("stage_g_test.zig");
     _ = @import("stage_h_test.zig");
     _ = @import("stage_i_test.zig");
+    _ = @import("rust_lift_test.zig");
     _ = @import("codegen_test.zig");
+    _ = @import("bitwise_native_test.zig");
+    _ = @import("div_shift_native_test.zig");
 }

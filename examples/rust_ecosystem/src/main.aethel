@@ -3,6 +3,7 @@
 
 import std/str
 import std/vec
+import lifted_models.{FeatureFlags, PaddedSensor, verify_lifted_serde_batch, toggle_raytracing_lens, sum_rescued_pod_sensors}
 
 @layout(flat)
 @derive(rust, "serde::Serialize", "serde::Deserialize", "PartialEq")
@@ -125,13 +126,13 @@ pub fn main() -> i32 {
   // 3. rayon (16,384 floats + 1,024 ScoreEntry sort)
   let mut floats: Vec(f32) = vec.with_capacity(16384)
   let mut f_acc: f32 = 0.0
-  for i in 0..16384 {
+  for k in 0..16384 {
     vec.push(floats, f_acc)
-    if i % 100 == 99 { f_acc = 0.0 } else { f_acc = f_acc + 1.0 }
+    if k % 100 == 99 { f_acc = 0.0 } else { f_acc = f_acc + 1.0 }
   }
   let mut scores: Vec(ScoreEntry) = vec.with_capacity(1024)
-  for i in 0..1024 {
-    vec.push(scores, ScoreEntry { id: i as u32, score: ((1023 - i) as u32) })
+  for m in 0..1024 {
+    vec.push(scores, ScoreEntry { id: m as u32, score: ((1023 - m) as u32) })
   }
   let rayon_tot = test_rayon_suite(vec.as_mut_slice(floats), vec.as_mut_slice(scores), fma_chunk, map_square_u64)
   let sort_ok = case vec.get(scores, 0) {
@@ -154,6 +155,25 @@ pub fn main() -> i32 {
   let regex_code = test_regex_suite(logs, log_capture)
   if regex_code != 303 { return 6 }
   println("regex_ok=true code=", regex_code)
+
+  // 6. Transparent Rust data-structure lifting (.bit_packed_iso + Lens + .permuted_zero_pad Pod rescue)
+  let mut flags_vec: Vec(FeatureFlags) = vec.with_capacity(2)
+  vec.push(flags_vec, FeatureFlags { hdr: true, vsync: true, raytracing: false, dlss: true, preset: 7, shadow_cascade: true })
+  vec.push(flags_vec, FeatureFlags { hdr: false, vsync: true, raytracing: true, dlss: false, preset: 3, shadow_cascade: false })
+  if !verify_lifted_serde_batch(vec.as_slice(flags_vec)) { return 7 }
+
+  let mut single_flag = FeatureFlags { hdr: true, vsync: false, raytracing: false, dlss: true, preset: 41, shadow_cascade: true }
+  let new_preset = toggle_raytracing_lens(single_flag)
+  if new_preset != 42 || !single_flag.raytracing || !single_flag.hdr || single_flag.vsync || !single_flag.dlss || !single_flag.shadow_cascade {
+    return 8
+  }
+
+  let mut sensors: Vec(PaddedSensor) = vec.with_capacity(2)
+  vec.push(sensors, PaddedSensor { tag: 1, timestamp: 1000, channel: 2, reading: 55, flags: 3 })
+  vec.push(sensors, PaddedSensor { tag: 2, timestamp: 2500, channel: 4, reading: 77, flags: 9 })
+  let sensor_sum = sum_rescued_pod_sensors(vec.as_slice(sensors))
+  if sensor_sum != 3500 { return 9 }
+  println("rust_lift_ok=true preset=", new_preset, " sensor_sum=", sensor_sum)
 
   0
 }

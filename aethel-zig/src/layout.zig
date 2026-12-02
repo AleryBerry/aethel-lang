@@ -263,6 +263,36 @@ pub fn planFlatCLayout(
     return placeDeclarationOrder(alloc, fields, null);
 }
 
+/// Plan a flat C-ABI layout with fields permuted by alignment descending (zeroing
+/// inter-field alignment padding while keeping every field byte-addressable).
+pub fn planPermutedFlatLayout(
+    alloc: std.mem.Allocator,
+    fields: []const FieldSchema,
+) std.mem.Allocator.Error!RecordLayout {
+    if (fields.len == 0) {
+        return .{ .size = 0, .alignment = 1, .fields = &.{} };
+    }
+    const policies = try alloc.alloc(StoragePolicy, fields.len);
+    @memset(policies, .addressable);
+    return computeCompactCandidate(alloc, fields, policies);
+}
+
+/// Force bit-packed compact layout for packable fields (e.g. `bool`, narrow ints)
+/// regardless of whether declaration-order `decl.size` happened to be equal.
+pub fn forceCompactLayout(
+    alloc: std.mem.Allocator,
+    fields: []const FieldSchema,
+) std.mem.Allocator.Error!RecordLayout {
+    if (fields.len == 0) {
+        return .{ .size = 0, .alignment = 1, .fields = &.{} };
+    }
+    const policies = try alloc.alloc(StoragePolicy, fields.len);
+    for (fields, 0..) |f, i| {
+        policies[i] = if (f.is_packable) .may_share_byte else .addressable;
+    }
+    return computeCompactCandidate(alloc, fields, policies);
+}
+
 /// Synthesize co-borrow-safe field layout matching `Aethel.CoBorrowPacking.autoPlan`
 /// and `Aethel.AutomaticLayout.plan` (alignment-sorted addressable slots + contiguous bit intervals).
 pub fn planRecordLayout(

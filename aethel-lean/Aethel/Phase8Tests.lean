@@ -4,10 +4,12 @@ import Aethel.StdContainers
 import Aethel.MIRValidator
 import Aethel.CargoInterop
 import Aethel.ProcMacroInterop
+import Aethel.RustDataLifting
+import Aethel.RustInteropPerf
 
 namespace Aethel.Phase8.Tests
 
-open Aethel Aethel.Core Aethel.CacheLayout Aethel.DynamicMemory Aethel.StdContainers Aethel.MIRValidator Aethel.CargoInterop Aethel.ProcMacroInterop
+open Aethel Aethel.Core Aethel.CacheLayout Aethel.DynamicMemory Aethel.StdContainers Aethel.MIRValidator Aethel.CargoInterop Aethel.ProcMacroInterop Aethel.RustDataLifting Aethel.RustInteropPerf
 
 private def require (msg : String) (ok : Bool) : IO Unit := do
   unless ok do throw (IO.userError msg)
@@ -179,6 +181,79 @@ private def runProcMacroInteropTests : IO Unit := do
       [.borrowedFlatView .exclusive 8 4, .borrowedSlice .shared 4 4], .unit⟩
   require "extended view/slice callback accepted" (checkExtendedCallback extCb)
 
+private def runRustDataLiftingTests : IO Unit := do
+  require "closedOpaque selects bitPackedIso"
+    (selectLiftStrategy .closedOpaque true == .bitPackedIso)
+  require "fieldProjected selects permutedZeroPad"
+    (selectLiftStrategy .fieldProjected true == .permutedZeroPad)
+  require "cAbiPinned selects flatPinned"
+    (selectLiftStrategy .cAbiPinned true == .flatPinned)
+  require "rustBoolIsoU1 round-trips"
+    (rustBoolIsoU1.fromRep (rustBoolIsoU1.toRep true) == true &&
+     rustBoolIsoU1.fromRep (rustBoolIsoU1.toRep false) == false)
+  require "rustOptionBoolIsoU2 round-trips"
+    (rustOptionBoolIsoU2.fromRep (rustOptionBoolIsoU2.toRep (some true)) == some true &&
+     rustOptionBoolIsoU2.fromRep (rustOptionBoolIsoU2.toRep none) == none)
+
+  let pairLens : Lens (Nat × Nat) Nat :=
+    { get := (·.1)
+      put := fun p a => (a, p.2)
+      put_get := fun _ _ => rfl
+      get_put := fun _ => rfl
+      put_put := fun _ _ _ => rfl }
+  let resPair := runLensBracket pairLens (· + 5) (10, 99)
+  require "Lens bracket updates target and preserves sibling"
+    (resPair.1 == 15 && resPair.2 == 99)
+
+  let validMIR := "mir_version 1\nlifted_rust Foo bit_packed closed_opaque 24 8\n"
+  match validateMIRText validMIR with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"expected valid lifted_rust MIR, got error: {e}"
+
+  let badObsMIR := "mir_version 1\nlifted_rust Bar bit_packed field_projected 24 8\n"
+  match validateMIRText badObsMIR with
+  | .ok _ => throw <| IO.userError "expected bit_packed + field_projected MIR to fail"
+  | .error _ => pure ()
+
+  let badSizeMIR := "mir_version 1\nlifted_rust Baz permuted_flat closed_opaque 16 24\n"
+  match validateMIRText badSizeMIR with
+  | .ok _ => throw <| IO.userError "expected liftedSize > flatSize MIR to fail"
+  | .error _ => pure ()
+
+private def runRustInteropPerfTests : IO Unit := do
+  let cbExpr : AethelCallbackExpr := .bin .addSat (.bin .mulSat (.var 0) (.constU64 3)) (.constU64 1)
+  match lowerCallbackCandidate (.pureScalar cbExpr) with
+  | some rk =>
+    let res := evalRustInlineScalar (fun _ => 10) (fun _ => 0) rk
+    require "pure scalar callback specializes to identical result" (res == some 31)
+  | none => throw <| IO.userError "expected pure scalar callback to inline"
+
+  require "impure callback rejected from inlining"
+    (lowerCallbackCandidate .impureExternal == none)
+
+  let lits : List PackedFlagLit :=
+    [.pos ⟨0, by decide⟩, .neg ⟨1, by decide⟩, .pos ⟨2, by decide⟩]
+  match compileBitmask lits with
+  | some (m, e) =>
+    require "compileBitmask matches evalFlagConj on 0b00000101"
+      (((0b00000101#8 &&& m) == e) == evalFlagConj 0b00000101#8 lits && evalFlagConj 0b00000101#8 lits)
+    require "compileBitmask rejects 0b00000111"
+      (((0b00000111#8 &&& m) == e) == evalFlagConj 0b00000111#8 lits && !evalFlagConj 0b00000111#8 lits)
+  | none => throw <| IO.userError "expected valid bitmask compilation"
+
+  let badLits : List PackedFlagLit := [.pos ⟨0, by decide⟩, .neg ⟨0, by decide⟩]
+  require "contradictory flags rejected" (compileBitmask badLits == none)
+
+  let cbMIR := "mir_version 1\ninlined_rust_cb reduce_word scalar\ninlined_rust_cb fma_chunk slice_map\n"
+  match validateMIRText cbMIR with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"expected valid inlined_rust_cb MIR, got error: {e}"
+
+  let badCbMIR := "mir_version 1\ninlined_rust_cb bad_fn unknown_kind\n"
+  match validateMIRText badCbMIR with
+  | .ok _ => throw <| IO.userError "expected invalid inlined_rust_cb kind to fail"
+  | .error _ => pure ()
+
 def run : IO Unit := do
   runDynamicMemoryTests
   runSegmentedGrowthTests
@@ -186,5 +261,7 @@ def run : IO Unit := do
   runDynVecMIRTests
   runCargoInteropTests
   runProcMacroInteropTests
+  runRustDataLiftingTests
+  runRustInteropPerfTests
 
 end Aethel.Phase8.Tests

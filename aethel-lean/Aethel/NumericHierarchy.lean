@@ -286,6 +286,121 @@ theorem narrowFieldLt_sound {env : FieldRangeEnv} {val : FieldValuation}
     IntRange.narrowUpper_sound hUpper hCurContains (by omega)
   exact setFieldRange_sound hEnv hR'
 
+inductive FieldCmpOp where
+  | lt | le | gt | ge | eq | ne
+  deriving Repr, DecidableEq
+
+def FieldCmpOp.Holds (op : FieldCmpOp) (x bound : Int) : Prop :=
+  match op with
+  | .lt => x < bound
+  | .le => x ≤ bound
+  | .gt => bound < x
+  | .ge => bound ≤ x
+  | .eq => x = bound
+  | .ne => x ≠ bound
+
+def FieldCmpOp.invert : FieldCmpOp → FieldCmpOp
+  | .lt => .ge
+  | .le => .gt
+  | .gt => .le
+  | .ge => .lt
+  | .eq => .ne
+  | .ne => .eq
+
+def FieldCmpOp.flip : FieldCmpOp → FieldCmpOp
+  | .lt => .gt
+  | .le => .ge
+  | .gt => .lt
+  | .ge => .le
+  | .eq => .eq
+  | .ne => .ne
+
+theorem FieldCmpOp.invert_iff (op : FieldCmpOp) (x b : Int) :
+    op.invert.Holds x b ↔ ¬ op.Holds x b := by
+  cases op <;> simp [FieldCmpOp.invert, FieldCmpOp.Holds] <;> omega
+
+theorem FieldCmpOp.flip_iff (op : FieldCmpOp) (x b : Int) :
+    op.flip.Holds x b ↔ op.Holds b x := by
+  cases op <;> simp [FieldCmpOp.flip, FieldCmpOp.Holds] <;> omega
+
+def narrowRangeCmp (r : IntRange) (op : FieldCmpOp) (bound : Int) : Option IntRange :=
+  match op with
+  | .lt => r.narrowUpper? (bound - 1)
+  | .le => r.narrowUpper? bound
+  | .gt => r.narrowLower? (bound + 1)
+  | .ge => r.narrowLower? bound
+  | .eq => (r.narrowLower? bound).bind (·.narrowUpper? bound)
+  | .ne =>
+    if r.lo == bound then r.narrowLower? (bound + 1)
+    else if r.hi == bound then r.narrowUpper? (bound - 1)
+    else some r
+
+theorem narrowRangeCmp_sound {r narrowed : IntRange} {op : FieldCmpOp} {bound x : Int}
+    (hNarrow : narrowRangeCmp r op bound = some narrowed)
+    (hx : r.Contains x) (hHolds : op.Holds x bound) :
+    narrowed.Contains x := by
+  cases op with
+  | lt => exact IntRange.narrowUpper_sound hNarrow hx (by dsimp [FieldCmpOp.Holds] at hHolds; omega)
+  | le => exact IntRange.narrowUpper_sound hNarrow hx hHolds
+  | gt => exact IntRange.narrowLower_sound hNarrow hx (by dsimp [FieldCmpOp.Holds] at hHolds; omega)
+  | ge => exact IntRange.narrowLower_sound hNarrow hx hHolds
+  | eq =>
+    simp only [narrowRangeCmp, Option.bind_eq_some_iff] at hNarrow
+    obtain ⟨mid, hLow, hUp⟩ := hNarrow
+    dsimp [FieldCmpOp.Holds] at hHolds
+    exact IntRange.narrowUpper_sound hUp (IntRange.narrowLower_sound hLow hx (by omega)) (by omega)
+  | ne =>
+    simp only [narrowRangeCmp] at hNarrow
+    dsimp [FieldCmpOp.Holds] at hHolds
+    by_cases hLo : (r.lo == bound) = true
+    · simp only [hLo, ↓reduceIte] at hNarrow
+      have hLoEq : r.lo = bound := beq_iff_eq.mp hLo
+      exact IntRange.narrowLower_sound hNarrow hx (by have := hx.1; omega)
+    · simp only [hLo, Bool.false_eq_true, ↓reduceIte] at hNarrow
+      by_cases hHi : (r.hi == bound) = true
+      · simp only [hHi, ↓reduceIte] at hNarrow
+        have hHiEq : r.hi = bound := beq_iff_eq.mp hHi
+        exact IntRange.narrowUpper_sound hNarrow hx (by have := hx.2; omega)
+      · simp only [hHi, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hNarrow
+        subst hNarrow
+        exact hx
+
+def narrowFieldCmp (env : FieldRangeEnv) (p : FieldPathKey) (base : IntRange)
+    (op : FieldCmpOp) (bound : Int) : Option FieldRangeEnv :=
+  let cur := (lookupFieldRange env p).getD base
+  (narrowRangeCmp cur op bound).map (setFieldRange env p)
+
+theorem narrowFieldCmp_sound {env : FieldRangeEnv} {val : FieldValuation}
+    {p : FieldPathKey} {base : IntRange} {op : FieldCmpOp} {bound : Int} {env' : FieldRangeEnv}
+    (hEnv : EnvSound env val) (hBase : base.Contains (val p))
+    (hGuard : op.Holds (val p) bound)
+    (hNarrow : narrowFieldCmp env p base op bound = some env') :
+    EnvSound env' val := by
+  unfold narrowFieldCmp at hNarrow
+  simp only [Option.map_eq_some_iff] at hNarrow
+  obtain ⟨r', hCmp, rfl⟩ := hNarrow
+  have hCurContains : ((lookupFieldRange env p).getD base).Contains (val p) := by
+    cases hLk : lookupFieldRange env p with
+    | none => simpa [hLk] using hBase
+    | some r => exact lookupFieldRange_sound hEnv hLk
+  exact setFieldRange_sound hEnv (narrowRangeCmp_sound hCmp hCurContains hGuard)
+
+theorem narrowFieldCmp_else_sound {env : FieldRangeEnv} {val : FieldValuation}
+    {p : FieldPathKey} {base : IntRange} {op : FieldCmpOp} {bound : Int} {env' : FieldRangeEnv}
+    (hEnv : EnvSound env val) (hBase : base.Contains (val p))
+    (hElse : ¬ op.Holds (val p) bound)
+    (hNarrow : narrowFieldCmp env p base op.invert bound = some env') :
+    EnvSound env' val :=
+  narrowFieldCmp_sound hEnv hBase ((op.invert_iff (val p) bound).mpr hElse) hNarrow
+
+theorem narrowFieldCmp_flipped_sound {env : FieldRangeEnv} {val : FieldValuation}
+    {p : FieldPathKey} {base : IntRange} {op : FieldCmpOp} {bound : Int} {env' : FieldRangeEnv}
+    (hEnv : EnvSound env val) (hBase : base.Contains (val p))
+    (hGuard : op.Holds bound (val p))
+    (hNarrow : narrowFieldCmp env p base op.flip bound = some env') :
+    EnvSound env' val :=
+  narrowFieldCmp_sound hEnv hBase ((op.flip_iff (val p) bound).mpr hGuard) hNarrow
+
 theorem guarded_u12_field_add_assign_accepted :
     ∃ rNarrow rSum : IntRange,
       (IntRange.ofType u12Type).narrowUpper? 1999 = some rNarrow ∧

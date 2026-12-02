@@ -261,6 +261,8 @@ pub const BinaryOp = enum {
     mul,
     div,
     rem,
+    div_checked,
+    rem_checked,
     mul_wrap,
     mul_sat,
 
@@ -292,6 +294,8 @@ pub const BinaryOp = enum {
             .mul => "*",
             .div => "/",
             .rem => "%",
+            .div_checked => "/?",
+            .rem_checked => "%?",
             .mul_wrap => "*%",
             .mul_sat => "*|",
         };

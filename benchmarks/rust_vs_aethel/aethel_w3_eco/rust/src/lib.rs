@@ -1,45 +1,47 @@
 use ::std::hint::black_box;
 use ::std::time::Instant;
 
-use ::bytemuck::{cast_slice, cast_slice_mut};
+use ::bytemuck::cast_slice_mut;
 use ::rayon::prelude::*;
 use ::regex::{Regex, RegexSet};
 use ::tokio::sync::mpsc;
 
-pub fn bench_serde(cfg: EngineConfig, iters: u32) -> u64 {
+pub fn bench_serde(events: &[TelemetryEvent], passes: u32) -> u64 {
     let t0 = Instant::now();
     let mut acc: u64 = 0;
-    for i in 0..iters {
-        let mut cur = EngineConfig {
-            fps: cfg.fps.wrapping_add(i & 31),
-            vsync: cfg.vsync,
-            worker_threads: cfg.worker_threads,
-            bounds: cfg.bounds,
-        };
-        let s = ::serde_json::to_string(&cur).expect("serialize");
-        let parsed: EngineConfig = ::serde_json::from_str(&s).expect("deserialize");
-        cur = parsed;
-        acc = acc.wrapping_add(cur.fps as u64 + cur.bounds.width as u64);
+    for p in 0..passes {
+        for ev in events {
+            if ev.hdr()
+                && ev.raytracing()
+                && !ev.vsync()
+                && ev.bloom()
+                && ev.vrr()
+                && ev.fps == 112
+                && ((ev.frame_id & 7) == 0)
+            {
+                let s = ::serde_json::to_string(ev).expect("serialize");
+                let parsed: TelemetryEvent = ::serde_json::from_str(&s).expect("deserialize");
+                acc = acc.wrapping_add(parsed.fps as u64 + parsed.frame_id + p as u64);
+            }
+        }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     eprintln!("stage serde_ms={:.3}", ms);
     black_box(acc)
 }
 
-pub fn bench_bytemuck(verts: &mut [GpuVertex]) -> u64 {
+pub fn bench_bytemuck(q: RichVertex_rgba_timestampQuery<'_>, passes: u32) -> u64 {
     let t0 = Instant::now();
-    {
-        let words: &mut [u32] = cast_slice_mut(verts);
-        let mut idx = 3usize;
-        while idx < words.len() {
-            words[idx] |= 0xFF00_0000;
-            idx += 4;
-        }
-    }
-    let words: &[u32] = cast_slice(verts);
     let mut sum: u64 = 0;
-    for &w in words {
-        sum = sum.wrapping_add(w as u64);
+    let rgba_words: &mut [u32] = cast_slice_mut(q.rgba);
+    let ts_slice: &[u64] = q.timestamp;
+    for p in 0..passes {
+        for w in rgba_words.iter_mut() {
+            *w = (*w | 0xFF00_0000).wrapping_add(p);
+        }
+        for i in 0..rgba_words.len() {
+            sum = sum.wrapping_add((rgba_words[i] as u64) ^ ts_slice[i]);
+        }
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     eprintln!("stage bytemuck_ms={:.3}", ms);
@@ -47,14 +49,20 @@ pub fn bench_bytemuck(verts: &mut [GpuVertex]) -> u64 {
 }
 
 pub fn bench_rayon(
-    floats: &mut [f32],
-    fma_chunk: impl Fn(&mut [f32]) + Sync,
-    reduce_word: impl Fn(u32) -> u64 + Sync,
+    q: SimParticle_px_scoreQuery<'_>,
+    fma_chunk: impl Fn(&mut [f32]) + Send + Sync,
+    reduce_word: impl Fn(u32) -> u64 + Send + Sync,
 ) -> u64 {
     let t0 = Instant::now();
-    floats.par_chunks_mut(4096).for_each(|chunk| fma_chunk(chunk));
-    let words: &[u32] = cast_slice(floats);
-    let sum: u64 = words.par_iter().map(|&w| reduce_word(w)).sum();
+    for _ in 0..12 {
+        q.px.par_chunks_mut(4096).for_each(|chunk| fma_chunk(chunk));
+    }
+    let sum: u64 = q
+        .px
+        .par_iter()
+        .zip(q.score.par_iter())
+        .map(|(&px, &sc)| reduce_word(px.to_bits() ^ sc))
+        .sum();
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     eprintln!("stage rayon_ms={:.3}", ms);
     black_box(sum)
@@ -68,7 +76,7 @@ pub fn bench_tokio(msgs_per_producer: u32, on_msg: impl Fn(u32) -> u64) -> u64 {
         .build()
         .expect("tokio runtime");
     let total = rt.block_on(async move {
-        let (tx, mut rx) = mpsc::channel::<u32>(64);
+        let (tx, mut rx) = mpsc::channel::<u32>(256);
         let mut handles = Vec::with_capacity(4);
         for p in 0u32..4 {
             let ptx = tx.clone();

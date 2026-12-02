@@ -66,4 +66,6 @@ import Aethel.SourcePureLaws
 import Aethel.SourceRustCall
 import Aethel.CargoInterop
 import Aethel.ProcMacroInterop
+import Aethel.RustDataLifting
+import Aethel.RustInteropPerf
 import Aethel.SequentialGate

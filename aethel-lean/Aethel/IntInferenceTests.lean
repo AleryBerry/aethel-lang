@@ -100,6 +100,34 @@ private def runParsingAndABILayoutTests : IO Unit := do
     throw (IO.userError s!"MIRValidator rejected i7/u1/i24 record: {err}")
 
 private def runInferenceAndOverflowTests : IO Unit := do
+  let bitEnv : Nat → Option IntRange
+    | 0 => some (IntRange.singleton 4)
+    | 1 => some (IntRange.singleton 3)
+    | 2 => some (IntRange.singleton 8)
+    | _ => none
+  let bitOr := checkExpr bitEnv (.bitwise .or (.unsigned .w4) (.var 0) (.var 1))
+  let bitXor := checkExpr bitEnv (.bitwise .xor (.unsigned .w4) (.var 0) (.var 1))
+  let bitAnd := checkExpr bitEnv (.bitwise .and (.unsigned .w4) (.var 0) (.var 2))
+  require "bitwise OR covers 4 | 3 = 7" (match bitOr with
+    | .ok r => r.lo == 0 && r.hi == 7
+    | .error _ => false)
+  require "bitwise XOR covers 4 ^ 3 = 7" (match bitXor with
+    | .ok r => r.lo == 0 && r.hi == 7
+    | .error _ => false)
+  require "bitwise AND includes 4 & 8 = 0" (match bitAnd with
+    | .ok r => r.lo == 0 && r.hi == 4
+    | .error _ => false)
+  let signedEnv : Nat → Option IntRange
+    | 0 => some (IntRange.singleton (-1))
+    | 1 => some (IntRange.singleton 2)
+    | _ => none
+  let signedXor := IntExpr.bitwise .xor (.signed .w4) (.var 0) (.var 1)
+  require "signed bitwise XOR uses two's-complement value" (signedXor.eval (fun | 0 => -1 | _ => 2) == -3)
+  require "signed bitwise result has proved full-width bound"
+    (match checkExpr signedEnv signedXor with
+    | .ok r => r.lo == -8 && r.hi == 7
+    | .error _ => false)
+
   -- Automatic minimum bit-width synthesis from ranges
   let rHealth : IntRange := ⟨0, 100, by decide⟩
   require "range 0..100 infers u7" (inferIntegerType rHealth == some (.unsigned .w7))
@@ -159,6 +187,88 @@ private def runInferenceAndOverflowTests : IO Unit := do
   require "wrapToType u7 wraps 130 to 2" (wrapToType (.unsigned .w7) 130 == 2)
   require "checkedAdd i7 rejects 50+30" (checkedAdd (.signed .w7) 50 30).isNone
   require "checkedAdd i7 accepts 40+23" (checkedAdd (.signed .w7) 40 23 == some 63)
+
+  -- Division, remainder, and shift interval inference + checkedDiv / checkedRem
+  let modEnv : Nat → Option IntRange
+    | 0 => some (IntRange.ofType (.unsigned .w8))
+    | 1 => some (IntRange.singleton 4)
+    | 2 => some (IntRange.ofType (.signed .w8))
+    | _ => none
+  match inferExprType modEnv (.tmod (.var 0) (.var 1)) with
+  | .ok (rMod, tyMod) =>
+    require "u8 % 4 has range 0..3 and infers u2" (rMod.lo == 0 && rMod.hi == 3 && tyMod == .unsigned .w2)
+  | .error err => throw (IO.userError s!"u8 % 4 failed: {repr err}")
+  match inferExprType modEnv (.tmod (.var 2) (.var 1)) with
+  | .ok (rSMod, tySMod) =>
+    require "i8 % 4 has range -3..3 and infers i3" (rSMod.lo == -3 && rSMod.hi == 3 && tySMod == .signed .w3)
+  | .error err => throw (IO.userError s!"i8 % 4 failed: {repr err}")
+
+  let divEnv : Nat → Option IntRange
+    | 0 | 1 => some (IntRange.ofType (.signed .w7))
+    | 2 => some (IntRange.singleton 2)
+    | _ => none
+  match inferExprType divEnv (.tdiv (.add (.var 0) (.var 1)) (.var 2)) with
+  | .ok (rDiv, tyDiv) =>
+    require "(i7 + i7) / 2 has range -64..63 and infers i7" (rDiv.lo == -64 && rDiv.hi == 63 && tyDiv == .signed .w7)
+  | .error err => throw (IO.userError s!"(i7 + i7) / 2 failed: {repr err}")
+
+  let minNegEnv : Nat → Option IntRange
+    | 0 => some (IntRange.ofType (.signed .w8))
+    | 1 => some (IntRange.singleton (-1))
+    | _ => none
+  match inferExprType minNegEnv (.tdiv (.var 0) (.var 1)) with
+  | .ok (rNeg, tyNeg) =>
+    require "i8 / -1 has range -127..128 and infers i9"
+      (rNeg.lo == -127 && rNeg.hi == 128 &&
+        tyNeg == .signed (⟨9, by decide, by decide⟩ : IntegerWidth))
+  | .error err => throw (IO.userError s!"i8 / -1 failed: {repr err}")
+  match checkExpr minNegEnv (.checkedCast (.signed .w8) (.tdiv (.var 0) (.var 1))) with
+  | .error (.potentialOverflow (.signed _) (-127) 128) => pure ()
+  | other => throw (IO.userError s!"expected i8 / -1 overflow rejection, got {repr other}")
+
+  match checkExpr envU8 (.tdiv (.var 0) (.var 1)) with
+  | .error (.possibleDivByZero 0 255) => pure ()
+  | other => throw (IO.userError s!"expected unguarded u8 / u8 rejection, got {repr other}")
+  match checkExpr envU8 (.tmod (.var 0) (.var 1)) with
+  | .error (.possibleDivByZero 0 255) => pure ()
+  | other => throw (IO.userError s!"expected unguarded u8 % u8 rejection, got {repr other}")
+
+  let shiftEnv : Nat → Option IntRange
+    | 0 => some (IntRange.ofType (.unsigned .w8))
+    | 1 => some (IntRange.singleton 3)
+    | 2 => some (IntRange.ofType (.unsigned .w3))
+    | 3 => some (IntRange.singleton 4)
+    | 4 => some (IntRange.ofType (.signed .w8))
+    | _ => none
+  match inferExprType shiftEnv (.shl (.var 0) (.var 1)) with
+  | .ok (rShl, tyShl) =>
+    require "u8 << 3 has range 0..2040 and infers u11"
+      (rShl.lo == 0 && rShl.hi == 2040 &&
+        tyShl == .unsigned (⟨11, by decide, by decide⟩ : IntegerWidth))
+  | .error err => throw (IO.userError s!"u8 << 3 failed: {repr err}")
+  match inferExprType shiftEnv (.shl (.var 0) (.var 2)) with
+  | .ok (rShlVar, tyShlVar) =>
+    require "u8 << u3 has range 0..32640 and infers u15"
+      (rShlVar.lo == 0 && rShlVar.hi == 32640 &&
+        tyShlVar == .unsigned (⟨15, by decide, by decide⟩ : IntegerWidth))
+  | .error err => throw (IO.userError s!"u8 << u3 failed: {repr err}")
+  match inferExprType shiftEnv (.shr (.var 0) (.var 3)) with
+  | .ok (rShr, tyShr) =>
+    require "u8 >> 4 has range 0..15 and infers u4" (rShr.lo == 0 && rShr.hi == 15 && tyShr == .unsigned .w4)
+  | .error err => throw (IO.userError s!"u8 >> 4 failed: {repr err}")
+  match inferExprType shiftEnv (.shr (.var 4) (.var 3)) with
+  | .ok (rSShr, tySShr) =>
+    require "i8 >> 4 has range -8..7 and infers i4" (rSShr.lo == -8 && rSShr.hi == 7 && tySShr == .signed .w4)
+  | .error err => throw (IO.userError s!"i8 >> 4 failed: {repr err}")
+  match checkExpr shiftEnv (.shl (.var 0) (.var 4)) with
+  | .error (.invalidShift (-128) 127) => pure ()
+  | other => throw (IO.userError s!"expected negative shift rejection, got {repr other}")
+
+  require "checkedDiv i8 42 0 = none" (checkedDiv (.signed .w8) 42 0).isNone
+  require "checkedDiv i8 -128 -1 = none" (checkedDiv (.signed .w8) (-128) (-1)).isNone
+  require "checkedDiv i8 42 -6 = some -7" (checkedDiv (.signed .w8) 42 (-6) == some (-7))
+  require "checkedRem i8 42 0 = none" (checkedRem (.signed .w8) 42 0).isNone
+  require "checkedRem i8 -128 -1 = some 0" (checkedRem (.signed .w8) (-128) (-1) == some 0)
 
 def run : IO Unit := do
   runParsingAndABILayoutTests

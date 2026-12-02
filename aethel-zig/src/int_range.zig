@@ -172,6 +172,121 @@ pub const IntRange = union(enum) {
         }
     }
 
+    pub const BitwiseOp = enum { bit_and, bit_or, bit_xor };
+
+    /// Bounds for a bitwise operation evaluated in a type covering both operands.
+    pub fn bitwise(a: IntRange, b: IntRange, op: BitwiseOp, operation_type: IntType) IntRange {
+        if (operation_type.signed) return ofType(operation_type);
+        if (a == .bounded and b == .bounded) {
+            const x = a.bounded;
+            const y = b.bounded;
+            if (op == .bit_and) return .{ .bounded = .{ .lo = 0, .hi = @min(x.hi, y.hi) } };
+            if (x.hi == 0 and y.hi == 0) return singleton(0);
+            const bits = minUnsignedBits(@intCast(@max(x.hi, y.hi)));
+            return ofType(.{ .signed = false, .bits = bits });
+        }
+        return ofType(operation_type);
+    }
+
+    pub fn excludesZero(self: IntRange) bool {
+        return switch (self) {
+            .bounded => |b| b.hi < 0 or b.lo > 0,
+            .wide => false,
+        };
+    }
+
+    pub fn div(a: IntRange, b: IntRange) ?IntRange {
+        if (!b.excludesZero()) return null;
+        const bb = b.bounded;
+        switch (a) {
+            .bounded => |ba| {
+                if (ba.lo == std.math.minInt(i128) and bb.lo <= -1 and -1 <= bb.hi) {
+                    return .{ .wide = .{ .signed = true, .bits = 129 } };
+                }
+                const c1 = @divTrunc(ba.lo, bb.lo);
+                const c2 = @divTrunc(ba.lo, bb.hi);
+                const c3 = @divTrunc(ba.hi, bb.lo);
+                const c4 = @divTrunc(ba.hi, bb.hi);
+                return .{ .bounded = .{
+                    .lo = @min(@min(c1, c2), @min(c3, c4)),
+                    .hi = @max(@max(c1, c2), @max(c3, c4)),
+                } };
+            },
+            .wide => |wa| {
+                if (wa.signed and bb.lo <= -1 and -1 <= bb.hi) {
+                    if (wa.bits >= lexer.max_int_bits) return null;
+                    return .{ .wide = .{ .signed = true, .bits = wa.bits + 1 } };
+                }
+                return .{ .wide = wa };
+            },
+        }
+    }
+
+    pub fn rem(a: IntRange, b: IntRange) ?IntRange {
+        if (!b.excludesZero()) return null;
+        const bb = b.bounded;
+        const m_u: u128 = @max(@abs(bb.lo), @abs(bb.hi));
+        const m_minus_1_u: u128 = m_u - 1;
+        if (m_minus_1_u > @as(u128, std.math.maxInt(i128))) {
+            return a;
+        }
+        const bound: i128 = @intCast(m_minus_1_u);
+        switch (a) {
+            .bounded => |ba| {
+                const lo: i128 = if (ba.lo >= 0) 0 else @max(ba.lo, -bound);
+                const hi: i128 = if (ba.hi <= 0) 0 else @min(ba.hi, bound);
+                return .{ .bounded = .{ .lo = lo, .hi = hi } };
+            },
+            .wide => |wa| {
+                const lo: i128 = if (!wa.signed) 0 else -bound;
+                return .{ .bounded = .{ .lo = lo, .hi = bound } };
+            },
+        }
+    }
+
+    pub fn shl(a: IntRange, b: IntRange) ?IntRange {
+        if (b != .bounded) return null;
+        const bb = b.bounded;
+        if (bb.lo < 0 or bb.hi >= lexer.max_int_bits) return null;
+        if (a == .bounded and a.bounded.lo == 0 and a.bounded.hi == 0) {
+            return singleton(0);
+        }
+        if (a == .bounded and bb.hi <= 126) {
+            const pow_lo: i128 = @as(i128, 1) << @intCast(bb.lo);
+            const pow_hi: i128 = @as(i128, 1) << @intCast(bb.hi);
+            const factors = IntRange{ .bounded = .{ .lo = pow_lo, .hi = pow_hi } };
+            if (a.mul(factors)) |exact| return exact;
+        }
+        const a_ty = inferIntegerType(a) orelse return null;
+        const total: u32 = @as(u32, a_ty.bits) + @as(u32, @intCast(bb.hi));
+        if (total > lexer.max_int_bits) return null;
+        return .{ .wide = .{ .signed = a_ty.signed, .bits = @intCast(total) } };
+    }
+
+    fn arithShrI128(x: i128, s: i128) i128 {
+        if (s >= 127) return if (x < 0) -1 else 0;
+        return x >> @as(u7, @intCast(s));
+    }
+
+    pub fn shr(a: IntRange, b: IntRange) ?IntRange {
+        if (b != .bounded) return null;
+        const bb = b.bounded;
+        if (bb.lo < 0 or bb.hi >= lexer.max_int_bits) return null;
+        switch (a) {
+            .bounded => |ba| {
+                const c1 = arithShrI128(ba.lo, bb.lo);
+                const c2 = arithShrI128(ba.lo, bb.hi);
+                const c3 = arithShrI128(ba.hi, bb.lo);
+                const c4 = arithShrI128(ba.hi, bb.hi);
+                return .{ .bounded = .{
+                    .lo = @min(@min(c1, c2), @min(c3, c4)),
+                    .hi = @max(@max(c1, c2), @max(c3, c4)),
+                } };
+            },
+            .wide => |wa| return .{ .wide = wa },
+        }
+    }
+
     pub fn narrowUpper(self: IntRange, bound: i128) ?IntRange {
         switch (self) {
             .bounded => |b| {

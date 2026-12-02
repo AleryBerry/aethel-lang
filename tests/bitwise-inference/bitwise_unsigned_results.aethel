@@ -1,0 +1,6 @@
+fn main() -> u8 {
+  let a: u8 = 4;
+  let b: u8 = 3;
+  let c: u8 = 8;
+  if (a | b) == 7 && (a ^ b) == 7 && (a & c) == 0 { 7 } else { 1 }
+}

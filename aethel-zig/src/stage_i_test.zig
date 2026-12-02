@@ -83,6 +83,13 @@ test "1. Stage I: @derive(rust, ...), @rust_attr, bool extern struct, [FlatRec] 
     try std.testing.expect(std.mem.indexOf(u8, rust_src, "#[derive(Copy, Clone, Debug, ::bytemuck::Pod, ::bytemuck::Zeroable)]") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust_src, "verts_ptr: *const GpuVertex") != null);
     try std.testing.expect(std.mem.indexOf(u8, rust_src, "__c_0: &mut EngineConfig, __c_1: &mut [f32]") != null);
+
+    var mir_buf: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer mir_buf.deinit();
+    try @import("mir.zig").emitMir(&checked, &mir_buf.writer);
+    const mir_txt = mir_buf.written();
+    try std.testing.expect(std.mem.indexOf(u8, mir_txt, "record GpuVertex 12\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_txt, "  pod\n") != null);
 }
 
 fn expectStageISemaError(

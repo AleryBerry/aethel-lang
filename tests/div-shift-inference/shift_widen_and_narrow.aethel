@@ -1,0 +1,24 @@
+fn shl_wide(x: u8, s: u3) -> u15 {
+  x << s
+}
+
+fn shr_u(x: u8) -> u4 {
+  x >> 4
+}
+
+fn shr_i(x: i8) -> i4 {
+  x >> 4
+}
+
+fn zero_shift() -> u1 {
+  let z: u1 = 0
+  z << 3
+}
+
+fn main() -> u8 {
+  let a: u15 = shl_wide(200, 3)
+  let b: u4 = shr_u(240)
+  let c: i4 = shr_i(-128)
+  let d: u1 = zero_shift()
+  if a == 1600 && b == 15 && c == -8 && d == 0 { 0 } else { 1 }
+}

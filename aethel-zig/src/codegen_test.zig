@@ -478,3 +478,106 @@ test "Phase 5: try_map_in_place rollback and inline record invariant" {
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "__tmap_bak_") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, ".Err => |__tmap_e_") != null);
 }
+
+test "17. use <- do-notation: monadic bind desugar with nested closures and callback form" {
+    const zig_src = try compileToZig(
+        \\pub trait Monad(f(_)) {
+        \\  fn bind(ma: f(a), k: fn(a) -> f(b)) -> f(b)
+        \\}
+        \\pub default instance opt_monad: Monad(Option) {
+        \\  fn bind(ma: Option(a), k: fn(a) -> Option(b)) -> Option(b) {
+        \\    case ma {
+        \\      None -> None
+        \\      Some(v) -> k(v)
+        \\    }
+        \\  }
+        \\}
+        \\fn inc_opt(m: Option(i32)) -> Option(i32) {
+        \\  use x <- m
+        \\  Some(x +% 1)
+        \\}
+        \\fn chain_opt(m: Option(i32)) -> Option(i32) {
+        \\  use x <- m
+        \\  use y <- inc_opt(Some(x))
+        \\  Some(x +% y)
+        \\}
+        \\fn with_val(v: i32, k: fn(i32) -> i32) -> i32 {
+        \\  k(v)
+        \\}
+        \\fn cb() -> i32 {
+        \\  use x <- with_val(41)
+        \\  x +% 1
+        \\}
+        \\fn main() {
+        \\  println(chain_opt(Some(10)), " ", cb())
+        \\}
+    );
+    defer std.testing.allocator.free(zig_src);
+
+    var bind_count: usize = 0;
+    var scan: []const u8 = zig_src;
+    while (std.mem.indexOf(u8, scan, ".bind(")) |i| {
+        bind_count += 1;
+        scan = scan[i + 6..];
+    }
+    try std.testing.expect(bind_count >= 3);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "pub fn call(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "with_val(") != null);
+}
+
+test "18. bitwise intervals: narrowed results compute wide then @intCast, signed and mixed stay full-width" {
+    const zig_src = try compileToZig(
+        \\fn narrowed(a: Int(4..=4), b: Int(8..=8)) -> Int(0..=4) {
+        \\  a & b
+        \\}
+        \\fn widen_or() -> u8 {
+        \\  let a: u8 = 4
+        \\  let b: u8 = 3
+        \\  let r: Int(0..=7) = a | b
+        \\  r
+        \\}
+        \\fn widen_xor() -> u8 {
+        \\  let a: u8 = 4
+        \\  let b: u8 = 3
+        \\  let r: Int(0..=7) = a ^ b
+        \\  r
+        \\}
+        \\fn mixed(a: Int(0..=7), b: Int(-4..=3)) -> Int(-8..=7) {
+        \\  a ^ b
+        \\}
+        \\fn signed_ops(a: i8, b: i8) -> i8 {
+        \\  (a ^ b) +| (a | b) +| (a & b)
+        \\}
+        \\fn main() {
+        \\  println(widen_or(), " ", widen_xor(), " ", mixed(5, -1), " ", signed_ops(-1, 2))
+        \\}
+    );
+    defer std.testing.allocator.free(zig_src);
+
+    // Narrowed &: compute in the common operand width (u4), then truncate to the proven u3 target.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@as(u3, @intCast((@as(u4, @intCast(a)) & b)))") != null);
+    // Narrowed |/^ with u8-declared operands: wide compute, never pre-truncated operands.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@as(u3, @intCast((a | b)))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@as(u3, @intCast((a ^ b)))") != null);
+    // Mixed signs: spare-bit signed common type (i4), no narrowing wrapper around the op.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "(@as(i4, @intCast(a)) ^ @as(i4, @intCast(b)))") != null);
+    // Signed full-width: operands used directly at i8, no intCast narrowing.
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "(((a ^ b) +| (a | b)) +| (a & b))") != null);
+}
+
+test "19. div/rem/shift intervals and checked /? %? operators" {
+    const zig_src = try compileToZig(
+        \\fn mod4(x: u8) -> u2 { x % 4 }
+        \\fn shl_wide(x: u8, s: u3) -> u15 { x << s }
+        \\fn shr_narrow(x: u8) -> u4 { x >> 4 }
+        \\fn safe_div(a: i8, b: i8) -> Option(i8) { a /? b }
+        \\fn safe_rem(a: u8, b: u8) -> Option(u8) { a %? b }
+    );
+    defer std.testing.allocator.free(zig_src);
+
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@as(u2, @intCast((x % @as(u8, 4))))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "(@as(u15, @intCast(x)) << @as(std.math.Log2Int(u15), @intCast(s)))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "@as(u4, @intCast((x >> @as(std.math.Log2Int(u8), @intCast(@as(u3, 4))))))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "std.math.minInt(i8)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "__lhs % __rhs") != null);
+}

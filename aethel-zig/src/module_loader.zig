@@ -3,6 +3,7 @@ const Io = std.Io;
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const stdlib = @import("stdlib.zig");
+const rust_lift = @import("rust_lift.zig");
 
 pub const SourceSlice = struct {
     module_id: usize,
@@ -32,6 +33,7 @@ pub const LoadedProgram = struct {
     slices: []const SourceSlice,
     entry_module_id: usize,
     errors: []const LoadError,
+    imported_rust_sources: []const []const u8 = &.{},
 
     pub fn deinit(self: *LoadedProgram) void {
         self.arena.deinit();
@@ -96,6 +98,7 @@ const Loader = struct {
     visiting: std.ArrayList([]const u8) = .empty,
     loaded: std.ArrayList(LoadedFile) = .empty,
     errors: std.ArrayList(LoadError) = .empty,
+    imported_rust: std.ArrayList([]const u8) = .empty,
 
     fn findLoadedByKey(self: *const Loader, norm_key: []const u8) ?usize {
         for (self.loaded.items, 0..) |item, i| {
@@ -299,6 +302,17 @@ const Loader = struct {
                     _ = try self.loadSourceBuffer(vpath, imp_key, std_src);
                     continue;
                 }
+                const rs_rel_mem = try std.fmt.allocPrint(self.alloc, "{s}.rs", .{imp_key});
+                const rs_cand_mem = try joinDirAndRel(self.alloc, cur_dir, rs_rel_mem);
+                const rs_mf = self.findMemoryFile(rs_rel_mem) orelse self.findMemoryFile(rs_cand_mem);
+                if (rs_mf) |mf| {
+                    if (self.findLoadedByPath(mf.path) == null and !self.isVisiting(mf.path)) {
+                        try self.imported_rust.append(self.alloc, mf.source);
+                        const translated = try rust_lift.translateRustModuleToAethel(self.alloc, mf.source, imp_key);
+                        _ = try self.loadSourceBuffer(mf.path, imp_key, translated);
+                    }
+                    continue;
+                }
                 if (isBuiltinVirtualModule(imp_key)) continue;
                 const msg = try std.fmt.allocPrint(self.alloc, "imported module '{s}' not found", .{imp_key});
                 try self.errors.append(self.alloc, .{ .path = norm_path, .source = src, .span = decl.span, .message = msg });
@@ -338,6 +352,39 @@ const Loader = struct {
                 const vpath = try std.fmt.allocPrint(self.alloc, "<std>/{s}", .{imp_key});
                 _ = try self.loadSourceBuffer(vpath, imp_key, std_src);
             } else {
+                const rs_rel = try std.fmt.allocPrint(self.alloc, "{s}.rs", .{imp_key});
+                var rs_chosen: ?[]const u8 = null;
+                var rs_cands: std.ArrayList([]const u8) = .empty;
+                try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, cur_dir, rs_rel));
+                try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, self.entry_dir, rs_rel));
+                if (self.project_src_dir) |psrc| {
+                    try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, psrc, rs_rel));
+                    const p_root = std.fs.path.dirname(psrc) orelse ".";
+                    try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, p_root, rs_rel));
+                    const p_rust_src = try joinDirAndRel(self.alloc, p_root, "rust/src");
+                    try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, p_rust_src, rs_rel));
+                } else {
+                    const e_root = std.fs.path.dirname(self.entry_dir) orelse ".";
+                    try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, e_root, rs_rel));
+                    const e_rust_src = try joinDirAndRel(self.alloc, e_root, "rust/src");
+                    try rs_cands.append(self.alloc, try joinDirAndRel(self.alloc, e_rust_src, rs_rel));
+                }
+                for (rs_cands.items) |rc| {
+                    if (self.readSource(rc) != null or self.findLoadedByPath(rc) != null) {
+                        rs_chosen = rc;
+                        break;
+                    }
+                }
+                if (rs_chosen) |rs_path| {
+                    if (self.findLoadedByPath(rs_path) == null and !self.isVisiting(rs_path)) {
+                        if (self.readSource(rs_path)) |rs_src| {
+                            try self.imported_rust.append(self.alloc, rs_src);
+                            const translated = try rust_lift.translateRustModuleToAethel(self.alloc, rs_src, imp_key);
+                            _ = try self.loadSourceBuffer(rs_path, imp_key, translated);
+                        }
+                    }
+                    continue;
+                }
                 if (isBuiltinVirtualModule(imp_key)) continue;
                 const msg = try std.fmt.allocPrint(self.alloc, "imported module file '{s}' not found", .{cand_entry});
                 try self.errors.append(self.alloc, .{ .path = norm_path, .source = src, .span = decl.span, .message = msg });
@@ -428,6 +475,7 @@ const Loader = struct {
             .slices = slices,
             .entry_module_id = entry_module_id,
             .errors = try self.errors.toOwnedSlice(self.alloc),
+            .imported_rust_sources = try self.imported_rust.toOwnedSlice(self.alloc),
         };
     }
 };

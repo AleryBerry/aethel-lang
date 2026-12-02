@@ -1,0 +1,8 @@
+fn bad_neg_shl(x: u8, s: i8) -> u16 {
+  x << s
+}
+
+fn main() -> u8 {
+  let _ = bad_neg_shl(1, 2)
+  0
+}

@@ -155,8 +155,10 @@ pub const Token = struct {
         star_pipe, // *|
         slash,
         slash_eq,
+        slash_question, // /?
         percent,
         percent_eq,
+        percent_question, // %?
         eq,
         eq_eq,
         bang,
@@ -256,8 +258,10 @@ pub const Token = struct {
                 .star_pipe => "*|",
                 .slash => "/",
                 .slash_eq => "/=",
+                .slash_question => "/?",
                 .percent => "%",
                 .percent_eq => "%=",
+                .percent_question => "%?",
                 .eq => "=",
                 .eq_eq => "==",
                 .bang => "!",
@@ -542,6 +546,7 @@ pub const Lexer = struct {
 
                 '/' => {
                     if (self.peekNext('=')) return self.two(.slash_eq);
+                    if (self.peekNext('?')) return self.two(.slash_question);
                     if (self.peekNext('/')) {
                         if (self.lexSlashComment(start)) |tok| return tok;
                         continue;
@@ -551,6 +556,7 @@ pub const Lexer = struct {
 
                 '%' => {
                     if (self.peekNext('=')) return self.two(.percent_eq);
+                    if (self.peekNext('?')) return self.two(.percent_question);
                     return self.single(.percent);
                 },
 

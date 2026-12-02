@@ -1844,18 +1844,19 @@ const Emitter = struct {
                         if (rec.is_flat_c) " (flat C-ABI)" else "",
                     });
                     const pack_reg = recordPackRegion(&rec);
-                    var can_assert_size = (pack_reg != null) or rec.is_flat_c;
+                    const is_lifted_extern = (rec.rust_lift_strategy != null);
+                    const use_extern_struct = rec.is_flat_c or is_lifted_extern;
+                    var can_assert_size = (pack_reg != null) or use_extern_struct;
                     for (rec.fields) |f| {
                         switch (f.ty.*) {
                             .int, .int_range, .f32, .f64, .bool => {},
                             .record => |inner_ri| {
-                                if (!self.checked.records[inner_ri].is_flat_c) can_assert_size = false;
+                                const inner = &self.checked.records[inner_ri];
+                                if (!inner.is_flat_c and inner.rust_lift_strategy == null) can_assert_size = false;
                             },
                             else => can_assert_size = false,
                         }
                     }
-                    // Zig `extern struct` supports fixed-width integers, floats, bool (C99 _Bool), and nested extern structs.
-                    const use_extern_struct = rec.is_flat_c;
 
                     // Order physical fields by layout byte_offset ascending unless @layout(flat).
                     const order: []usize = self.alloc.alloc(usize, rec.fields.len) catch &.{};
@@ -1951,7 +1952,7 @@ const Emitter = struct {
                         try self.w.writeAll("comptime {\n");
                         try self.w.writeAll("    if (@sizeOf(");
                         try self.emitIdent(name);
-                        if (rec.is_flat_c) {
+                        if (use_extern_struct) {
                             try self.w.print(") != {d}) @compileError(\"flat C-ABI record size mismatch\");\n", .{rec.record_layout.size});
                         } else {
                             try self.w.print(") > {d}) @compileError(\"packed record size exceeds verified layout\");\n", .{rec.record_layout.size});
@@ -2477,8 +2478,15 @@ const Emitter = struct {
                         try self.w.writeAll(";\n");
                     }
                 }
-                try self.emitStmtsWithRest(im.body.stmts, im.body.tail);
-                if (im.body.tail) |tail| {
+                const im_use = try self.emitStmtsWithRest(im.body.stmts, im.body.tail);
+                if (im_use) |us| {
+                    if (!self.useResultIsVoid(us)) {
+                        try self.writeIndent();
+                        try self.w.writeAll("return ");
+                        try self.emitUseValueExpr(us);
+                        try self.w.writeAll(";\n");
+                    }
+                } else if (im.body.tail) |tail| {
                     if (isVoidTy(cm.ret)) {
                         try self.emitTailStmt(tail);
                     } else {
@@ -2685,8 +2693,16 @@ const Emitter = struct {
             }
         }
 
-        try self.emitStmtsWithRest(fd.body.stmts, fd.body.tail);
-        if (fd.body.tail) |tail| {
+        const fd_use = try self.emitStmtsWithRest(fd.body.stmts, fd.body.tail);
+        if (fd_use) |us| {
+            const ret_is_void = if (ret_ty) |rt| isVoidTy(rt) else (fd.ret == null);
+            if (!ret_is_void and !self.useResultIsVoid(us)) {
+                try self.writeIndent();
+                try self.w.writeAll("return ");
+                try self.emitUseValueExpr(us);
+                try self.w.writeAll(";\n");
+            }
+        } else if (fd.body.tail) |tail| {
             const ret_is_void = if (ret_ty) |rt| isVoidTy(rt) else (fd.ret == null);
             if (ret_is_void) {
                 try self.emitTailStmt(tail);
@@ -2870,10 +2886,54 @@ const Emitter = struct {
         };
     }
 
-    fn emitStmtsWithRest(self: *Emitter, stmts: []const ast.Stmt, tail: ?*const ast.Expr) Io.Writer.Error!void {
+    /// Emits statements in order. If a `use ... <-` statement is reached, the remaining
+    /// statements and the tail are its desugared continuation: a void result is emitted
+    /// here as a discard, otherwise nothing is emitted and the statement is returned so
+    /// the caller can emit the value where the block tail would go.
+    fn emitStmtsWithRest(self: *Emitter, stmts: []const ast.Stmt, tail: ?*const ast.Expr) Io.Writer.Error!?*const ast.Stmt {
         for (stmts, 0..) |*st, idx| {
+            if (st.* == .use_stmt) {
+                if (self.useResultIsVoid(st)) {
+                    try self.writeIndent();
+                    try self.w.writeAll("_ = ");
+                    try self.emitUseValueExpr(st);
+                    try self.w.writeAll(";\n");
+                }
+                return st;
+            }
             try self.emitStmt(st, stmts[idx + 1 ..], tail);
         }
+        return null;
+    }
+
+    fn useResultIsVoid(self: *Emitter, stmt: *const ast.Stmt) bool {
+        const ty = self.checked.use_result_types.get(stmt) orelse return true;
+        return isVoidTy(ty);
+    }
+
+    fn emitUseValueExpr(self: *Emitter, stmt: *const ast.Stmt) Io.Writer.Error!void {
+        if (self.checked.use_desugared_calls.get(stmt)) |call_expr| {
+            try self.emitExpr(call_expr);
+            return;
+        }
+        const us = stmt.use_stmt;
+        const tres = self.checked.use_bind_resolutions.get(stmt).?;
+        const lam = self.checked.use_bind_lambdas.get(stmt).?;
+        try self.emitWitnessExpr(tres.kind.trait_method.witness);
+        try self.w.writeByte('.');
+        try self.emitIdent(tres.kind.trait_method.method_name);
+        try self.w.writeByte('(');
+        var emitted_any = false;
+        for (tres.type_args) |ta| {
+            if (emitted_any) try self.w.writeAll(", ");
+            emitted_any = true;
+            try self.emitTy(ta);
+        }
+        if (emitted_any) try self.w.writeAll(", ");
+        try self.emitExpr(us.expr);
+        try self.w.writeAll(", ");
+        try self.emitLambdaExpr(lam, &lam.lambda);
+        try self.w.writeByte(')');
     }
 
     fn emitStmt(
@@ -3138,29 +3198,12 @@ const Emitter = struct {
                     },
                 }
             },
-            .use_stmt => |us| {
-                const tmp_id = self.nextLabel();
+            .use_stmt => {
+                // Normally intercepted by emitStmtsWithRest; emit as a discarded value if reached directly.
                 try self.writeIndent();
-                try self.w.print("const __use_{d} = ", .{tmp_id});
-                try self.emitExpr(us.expr);
+                try self.w.writeAll("_ = ");
+                try self.emitUseValueExpr(stmt);
                 try self.w.writeAll(";\n");
-                if (us.patterns.len > 0 and us.patterns[0].* == .ident) {
-                    const bn = self.sourceOf(us.patterns[0].ident.name);
-                    try self.writeIndent();
-                    try self.w.writeAll("const ");
-                    try self.emitIdent(bn);
-                    try self.w.print(" = __use_{d};\n", .{tmp_id});
-                    self.bindScopeVar(bn, self.checked.exprType(us.expr), false);
-                    if (!self.stmtsMentionIdent(rest_stmts, rest_tail, bn)) {
-                        try self.writeIndent();
-                        try self.w.writeAll("_ = ");
-                        try self.emitIdent(bn);
-                        try self.w.writeAll(";\n");
-                    }
-                } else {
-                    try self.writeIndent();
-                    try self.w.print("_ = __use_{d};\n", .{tmp_id});
-                }
             },
             .assign_stmt => |asg| {
                 const target_ty = self.checked.exprType(asg.target) orelse if (asg.target.* == .ident) blk: {
@@ -3440,8 +3483,9 @@ const Emitter = struct {
                 try self.emitExpr(ws.cond);
                 try self.w.writeAll(") {\n");
                 self.indent += 1;
-                try self.emitStmtsWithRest(ws.body.stmts, ws.body.tail);
-                if (ws.body.tail) |t| try self.emitTailStmt(t);
+                if ((try self.emitStmtsWithRest(ws.body.stmts, ws.body.tail)) == null) {
+                    if (ws.body.tail) |t| try self.emitTailStmt(t);
+                }
                 self.indent -= 1;
                 try self.writeIndent();
                 try self.w.writeAll("}\n");
@@ -3588,24 +3632,25 @@ const Emitter = struct {
             }
             self.indent += 1;
 
+            const fsv_mark = self.pushScopeVars();
+            defer self.popScopeVars(fsv_mark);
             if (fs.pattern.* == .ident) {
                 const pname = self.sourceOf(fs.pattern.ident.name);
+                self.bindScopeVar(pname, iter_ty, false);
                 try self.writeIndent();
                 try self.w.writeAll("const ");
-                try self.emitIdent(pname);
+                try self.emitBoundIdent(pname);
                 try self.w.print(" = __i_{d};\n", .{idx_id});
-                self.bindScopeVar(pname, iter_ty, false);
                 if (!self.blockMentionsIdent(&fs.body, pname)) {
                     try self.writeIndent();
                     try self.w.writeAll("_ = ");
-                    try self.emitIdent(pname);
+                    try self.emitBoundIdent(pname);
                     try self.w.writeAll(";\n");
                 }
             }
-            const fsv_mark = self.pushScopeVars();
-            defer self.popScopeVars(fsv_mark);
-            try self.emitStmtsWithRest(fs.body.stmts, fs.body.tail);
-            if (fs.body.tail) |t| try self.emitTailStmt(t);
+            if ((try self.emitStmtsWithRest(fs.body.stmts, fs.body.tail)) == null) {
+                if (fs.body.tail) |t| try self.emitTailStmt(t);
+            }
 
             if (inclusive) {
                 try self.writeIndent();
@@ -3674,8 +3719,9 @@ const Emitter = struct {
                 },
                 else => {},
             }
-            try self.emitStmtsWithRest(fs.body.stmts, fs.body.tail);
-            if (fs.body.tail) |t| try self.emitTailStmt(t);
+            if ((try self.emitStmtsWithRest(fs.body.stmts, fs.body.tail)) == null) {
+                if (fs.body.tail) |t| try self.emitTailStmt(t);
+            }
             self.indent -= 1;
             try self.writeIndent();
             try self.w.writeAll("}\n");
@@ -3723,8 +3769,9 @@ const Emitter = struct {
                 self.indent += 1;
             },
         }
-        try self.emitStmtsWithRest(fs.body.stmts, fs.body.tail);
-        if (fs.body.tail) |t| try self.emitTailStmt(t);
+        if ((try self.emitStmtsWithRest(fs.body.stmts, fs.body.tail)) == null) {
+            if (fs.body.tail) |t| try self.emitTailStmt(t);
+        }
         self.indent -= 1;
         try self.writeIndent();
         try self.w.writeAll("}\n");
@@ -3784,10 +3831,10 @@ const Emitter = struct {
                         self.indent += 1;
                         const bsv = self.pushScopeVars();
                         defer self.popScopeVars(bsv);
-                        try self.emitStmtsWithRest(blk.stmts, blk.tail);
+                        const blk_use = try self.emitStmtsWithRest(blk.stmts, blk.tail);
                         try self.writeIndent();
                         try self.w.print("break :blk_{d} ", .{mlbl});
-                        try self.emitCoercedExpr(t, target);
+                        if (blk_use) |us| try self.emitUseValueExpr(us) else try self.emitCoercedExpr(t, target);
                         try self.w.writeAll(";\n");
                         self.indent -= 1;
                         try self.writeIndent();
@@ -3807,8 +3854,13 @@ const Emitter = struct {
                         try self.w.print(") blk_{d}: {{\n", .{mlbl});
                         self.indent += 1;
                         const tsv = self.pushScopeVars();
-                        try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
-                        if (ie.then_block.tail) |tt| {
+                        const then_use = try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
+                        if (then_use) |us| {
+                            try self.writeIndent();
+                            try self.w.print("break :blk_{d} ", .{mlbl});
+                            try self.emitUseValueExpr(us);
+                            try self.w.writeAll(";\n");
+                        } else if (ie.then_block.tail) |tt| {
                             try self.writeIndent();
                             try self.w.print("break :blk_{d} ", .{mlbl});
                             try self.emitCoercedExpr(tt, target);
@@ -4686,8 +4738,15 @@ const Emitter = struct {
                         try self.w.writeAll(";\n");
                     }
                 }
-                try self.emitStmtsWithRest(vw.body.stmts, vw.body.tail);
-                if (vw.body.tail) |t| {
+                const vw_use = try self.emitStmtsWithRest(vw.body.stmts, vw.body.tail);
+                if (vw_use) |us| {
+                    if (!res_void) {
+                        try self.writeIndent();
+                        try self.w.print("break :blk_{d} ", .{lbl});
+                        try self.emitUseValueExpr(us);
+                        try self.w.writeAll(";\n");
+                    }
+                } else if (vw.body.tail) |t| {
                     if (res_void) {
                         try self.emitTailStmt(t);
                     } else {
@@ -4711,8 +4770,9 @@ const Emitter = struct {
                         try self.writeIndent();
                         try self.w.writeAll("{\n");
                         self.indent += 1;
-                        try self.emitStmtsWithRest(br.stmts, br.tail);
-                        if (br.tail) |t| try self.emitTailStmt(t);
+                        if ((try self.emitStmtsWithRest(br.stmts, br.tail)) == null) {
+                            if (br.tail) |t| try self.emitTailStmt(t);
+                        }
                         self.indent -= 1;
                         try self.writeIndent();
                         try self.w.writeAll("}\n");
@@ -4784,8 +4844,9 @@ const Emitter = struct {
                             self.scope_vars = prev_scopes;
                         }
 
-                        try self.emitStmtsWithRest(br.stmts, br.tail);
-                        if (br.tail) |t| try self.emitTailStmt(t);
+                        if ((try self.emitStmtsWithRest(br.stmts, br.tail)) == null) {
+                            if (br.tail) |t| try self.emitTailStmt(t);
+                        }
                         self.indent -= 1;
                         try self.writeIndent();
                         try self.w.writeAll("}\n");
@@ -4833,8 +4894,9 @@ const Emitter = struct {
                         try self.writeIndent();
                         try self.w.writeAll("{\n");
                         self.indent += 1;
-                        try self.emitStmtsWithRest(br0.stmts, br0.tail);
-                        if (br0.tail) |t| try self.emitTailStmt(t);
+                        if ((try self.emitStmtsWithRest(br0.stmts, br0.tail)) == null) {
+                            if (br0.tail) |t| try self.emitTailStmt(t);
+                        }
                         self.indent -= 1;
                         try self.writeIndent();
                         try self.w.writeAll("}\n");
@@ -4909,6 +4971,133 @@ const Emitter = struct {
         if (target) |ty| {
             try self.emitCoercedExpr(expr, ty);
         } else try self.emitExpr(expr);
+    }
+
+    const PackedBoolLeaf = struct {
+        root: []const u8,
+        byte_idx: usize,
+        bit_in_byte: u3,
+        is_pos: bool,
+    };
+
+    fn matchPackedBoolLeaf(self: *const Emitter, expr: *const ast.Expr) ?PackedBoolLeaf {
+        var is_pos = true;
+        var inner = expr;
+        if (inner.* == .unary and inner.unary.op == .not) {
+            is_pos = false;
+            inner = inner.unary.operand;
+        }
+        if (inner.* != .field or inner.field.target.* != .ident) return null;
+        const root_name = self.sourceOf(inner.field.target.ident);
+        var target_ty = self.checked.exprType(inner.field.target) orelse return null;
+        if (target_ty.* == .view) target_ty = target_ty.view.target;
+        const ridx: usize = switch (target_ty.*) {
+            .record => |ri| ri,
+            .applied => |ap| if (ap.kind == .record) ap.decl_idx else return null,
+            else => return null,
+        };
+        if (ridx >= self.checked.records.len) return null;
+        const rec = &self.checked.records[ridx];
+        const reg = recordPackRegion(rec) orelse return null;
+        const fname = self.sourceOf(inner.field.name);
+        for (rec.fields, 0..) |f, fi| {
+            if (!std.mem.eql(u8, f.name, fname)) continue;
+            if (f.ty.* != .bool or fi >= rec.record_layout.fields.len) return null;
+            const fp = rec.record_layout.fields[fi];
+            const bit_off = fp.bit_offset orelse return null;
+            const rel_bit: usize = (fp.byte_offset - reg.base) * 8 + bit_off;
+            return .{
+                .root = root_name,
+                .byte_idx = rel_bit / 8,
+                .bit_in_byte = @intCast(rel_bit % 8),
+                .is_pos = is_pos,
+            };
+        }
+        return null;
+    }
+
+    fn flattenAndLeaves(expr: *const ast.Expr, out: *[32]*const ast.Expr, count: *usize) bool {
+        if (expr.* == .binary and expr.binary.op == .and_op) {
+            if (!flattenAndLeaves(expr.binary.left, out, count)) return false;
+            return flattenAndLeaves(expr.binary.right, out, count);
+        }
+        if (count.* >= out.len) return false;
+        out[count.*] = expr;
+        count.* += 1;
+        return true;
+    }
+
+    fn tryEmitFusedPackedBoolConj(self: *Emitter, full_expr: *const ast.Expr) Io.Writer.Error!bool {
+        var leaves: [32]*const ast.Expr = undefined;
+        var count: usize = 0;
+        if (!flattenAndLeaves(full_expr, &leaves, &count) or count < 2) return false;
+
+        var matched: [32]?PackedBoolLeaf = undefined;
+        var target_root: ?[]const u8 = null;
+        var target_byte: usize = 0;
+
+        for (0..count) |i| {
+            matched[i] = self.matchPackedBoolLeaf(leaves[i]);
+        }
+        outer: for (0..count) |i| {
+            const mi = matched[i] orelse continue;
+            var hits: usize = 1;
+            for (i + 1..count) |j| {
+                const mj = matched[j] orelse continue;
+                if (mj.byte_idx == mi.byte_idx and std.mem.eql(u8, mj.root, mi.root)) {
+                    hits += 1;
+                }
+            }
+            if (hits >= 2) {
+                target_root = mi.root;
+                target_byte = mi.byte_idx;
+                break :outer;
+            }
+        }
+        const root = target_root orelse return false;
+
+        var mask: u8 = 0;
+        var expected: u8 = 0;
+        var conflict = false;
+        var other_indices: [32]usize = undefined;
+        var other_count: usize = 0;
+
+        for (0..count) |i| {
+            if (matched[i]) |mi| {
+                if (mi.byte_idx == target_byte and std.mem.eql(u8, mi.root, root)) {
+                    const bit: u8 = @as(u8, 1) << mi.bit_in_byte;
+                    if ((mask & bit) != 0) {
+                        const prev_pos = (expected & bit) != 0;
+                        if (prev_pos != mi.is_pos) conflict = true;
+                    } else {
+                        mask |= bit;
+                        if (mi.is_pos) expected |= bit;
+                    }
+                    continue;
+                }
+            }
+            other_indices[other_count] = i;
+            other_count += 1;
+        }
+
+        try self.w.writeByte('(');
+        var need_and = false;
+        if (conflict) {
+            try self.w.writeAll("false");
+            need_and = true;
+        } else {
+            try self.w.writeAll("((");
+            try self.emitBoundIdent(root);
+            try self.w.print(".__aethel_pack[{d}] & 0x{x:0>2}) == 0x{x:0>2})", .{ target_byte, mask, expected });
+            need_and = true;
+        }
+        for (0..other_count) |oi| {
+            if (need_and) try self.w.writeAll(" and ");
+            try self.emitExpr(leaves[other_indices[oi]]);
+            need_and = true;
+        }
+        try self.w.writeByte(')');
+        return true;
     }
 
     fn emitBinary(self: *Emitter, full_expr: *const ast.Expr, b: anytype) Io.Writer.Error!void {
@@ -5020,6 +5209,9 @@ const Emitter = struct {
                 try self.w.writeByte(')');
             },
             .and_op, .or_op => {
+                if (b.op == .and_op and (try self.tryEmitFusedPackedBoolConj(full_expr))) {
+                    return;
+                }
                 const sym = if (b.op == .and_op) "and" else "or";
                 try self.w.writeByte('(');
                 try self.emitExpr(b.left);
@@ -5071,6 +5263,54 @@ const Emitter = struct {
                 }
                 try self.emitTypedBinOp(full_expr, b.op, b.left, b.right);
             },
+            .div_checked, .rem_checked => {
+                const res_ty = self.checked.exprType(full_expr);
+                const inner_it: int_range.IntType = if (res_ty != null and res_ty.?.* == .option)
+                    res_ty.?.option.isInteger() orelse .{ .signed = false, .bits = 64 }
+                else
+                    .{ .signed = false, .bits = 64 };
+                const lt = self.checked.exprType(b.left);
+                const rt = self.checked.exprType(b.right);
+                const li = if (lt) |t| t.isInteger() else null;
+                const ri = if (rt) |t| t.isInteger() else null;
+                var calc_it = inner_it;
+                if (li) |l| calc_it = commonIntType(calc_it, l);
+                if (ri) |r| calc_it = commonIntType(calc_it, r);
+                const calc_ty = sema.Ty{ .int = calc_it };
+                const need_cast = calc_it.signed != inner_it.signed or calc_it.bits != inner_it.bits;
+                const lbl = self.nextLabel();
+                const i_sign: u8 = if (inner_it.signed) 'i' else 'u';
+                const c_sign: u8 = if (calc_it.signed) 'i' else 'u';
+                try self.w.print("blk_{d}: {{ const __lhs: {c}{d} = ", .{ lbl, c_sign, calc_it.bits });
+                try self.emitCoercedExpr(b.left, &calc_ty);
+                try self.w.print("; const __rhs: {c}{d} = ", .{ c_sign, calc_it.bits });
+                try self.emitCoercedExpr(b.right, &calc_ty);
+                try self.w.print("; if (__rhs == 0) break :blk_{d} @as(?{c}{d}, null); ", .{ lbl, i_sign, inner_it.bits });
+                if (b.op == .div_checked) {
+                    if (calc_it.signed) {
+                        try self.w.print("if (__lhs == std.math.minInt({c}{d}) and __rhs == -1) break :blk_{d} @as(?{c}{d}, null); ", .{
+                            c_sign, calc_it.bits, lbl, i_sign, inner_it.bits,
+                        });
+                        try self.w.writeAll("const __q = @divTrunc(__lhs, __rhs); ");
+                    } else {
+                        try self.w.writeAll("const __q = __lhs / __rhs; ");
+                    }
+                } else {
+                    if (calc_it.signed) {
+                        try self.w.print("if (__rhs == -1) break :blk_{d} @as(?{c}{d}, 0); ", .{ lbl, i_sign, inner_it.bits });
+                        try self.w.writeAll("const __q = @rem(__lhs, __rhs); ");
+                    } else {
+                        try self.w.writeAll("const __q = __lhs % __rhs; ");
+                    }
+                }
+                if (need_cast) {
+                    try self.w.print("if (__q < std.math.minInt({c}{d}) or __q > std.math.maxInt({c}{d})) break :blk_{d} @as(?{c}{d}, null); break :blk_{d} @as(?{c}{d}, @intCast(__q)); }}", .{
+                        i_sign, inner_it.bits, i_sign, inner_it.bits, lbl, i_sign, inner_it.bits, lbl, i_sign, inner_it.bits,
+                    });
+                } else {
+                    try self.w.print("break :blk_{d} @as(?{c}{d}, __q); }}", .{ lbl, i_sign, inner_it.bits });
+                }
+            },
             .div, .rem => {
                 if (b.op == .div) {
                     if (self.checked.call_trait_resolutions.get(full_expr)) |tres| {
@@ -5088,35 +5328,85 @@ const Emitter = struct {
                     }
                 }
                 const res_ty = self.checked.exprType(full_expr);
-                const it_opt = if (res_ty) |t| t.isInteger() else null;
-                if (it_opt) |it| {
-                    if (it.signed) {
-                        const c_ty = sema.Ty{ .int = it };
+                const lt = self.checked.exprType(b.left);
+                const rt = self.checked.exprType(b.right);
+                const target_opt = if (res_ty) |t| t.isInteger() else null;
+                const li = if (lt) |t| t.isInteger() else null;
+                const ri = if (rt) |t| t.isInteger() else null;
+                if (target_opt) |target_it| {
+                    var calc_it = target_it;
+                    if (li != null and ri != null) {
+                        calc_it = commonIntType(commonIntType(li.?, ri.?), target_it);
+                    }
+                    const need_cast = calc_it.signed != target_it.signed or calc_it.bits != target_it.bits;
+                    const calc_ty = sema.Ty{ .int = calc_it };
+                    if (need_cast) {
+                        try self.w.print("@as({c}{d}, @intCast(", .{
+                            if (target_it.signed) @as(u8, 'i') else @as(u8, 'u'),
+                            target_it.bits,
+                        });
+                    }
+                    if (calc_it.signed) {
                         const fn_name = if (b.op == .div) "@divTrunc(" else "@rem(";
                         try self.w.writeAll(fn_name);
-                        try self.emitCoercedExpr(b.left, &c_ty);
+                        try self.emitCoercedExpr(b.left, &calc_ty);
                         try self.w.writeAll(", ");
-                        try self.emitCoercedExpr(b.right, &c_ty);
+                        try self.emitCoercedExpr(b.right, &calc_ty);
                         try self.w.writeByte(')');
-                        return;
+                    } else {
+                        try self.w.writeByte('(');
+                        try self.emitCoercedExpr(b.left, &calc_ty);
+                        try self.w.print(" {s} ", .{b.op.symbol()});
+                        try self.emitCoercedExpr(b.right, &calc_ty);
+                        try self.w.writeByte(')');
                     }
+                    if (need_cast) {
+                        try self.w.writeAll("))");
+                    }
+                    return;
                 }
                 try self.emitTypedBinOp(full_expr, b.op, b.left, b.right);
             },
             .shl, .shr => {
                 const res_ty = self.checked.exprType(full_expr);
-                const it_opt = if (res_ty) |t| t.isInteger() else null;
-                if (it_opt) |it| {
-                    const c_ty = sema.Ty{ .int = it };
+                const lt = self.checked.exprType(b.left);
+                const rt = self.checked.exprType(b.right);
+                const target_opt = if (res_ty) |t| t.isInteger() else null;
+                const li = if (lt) |t| t.isInteger() else null;
+                const ri = if (rt) |t| t.isInteger() else null;
+                if (target_opt) |target_it| {
+                    const base_it = if (li) |l| commonIntType(l, target_it) else target_it;
+                    const r2_range: ?int_range.IntRange = if (rt) |t| t.rangeOf() else null;
+                    const shift_min_bits: u16 = if (r2_range != null and r2_range.? == .bounded and r2_range.?.bounded.hi >= 0)
+                        @min(@as(u16, 65535), @as(u16, @intCast(@min(r2_range.?.bounded.hi, 65534))) + 1)
+                    else if (ri) |r|
+                        @min(@as(u16, 65535), @as(u16, 1) << @min(@as(u4, 15), @as(u4, @intCast(@min(r.bits, 15)))))
+                    else
+                        base_it.bits;
+                    const calc_it = int_range.IntType{
+                        .signed = base_it.signed,
+                        .bits = @max(base_it.bits, shift_min_bits),
+                    };
+                    const need_cast = calc_it.signed != target_it.signed or calc_it.bits != target_it.bits;
+                    const calc_ty = sema.Ty{ .int = calc_it };
+                    if (need_cast) {
+                        try self.w.print("@as({c}{d}, @intCast(", .{
+                            if (target_it.signed) @as(u8, 'i') else @as(u8, 'u'),
+                            target_it.bits,
+                        });
+                    }
                     try self.w.writeByte('(');
-                    try self.emitCoercedExpr(b.left, &c_ty);
+                    try self.emitCoercedExpr(b.left, &calc_ty);
                     try self.w.print(" {s} @as(std.math.Log2Int({c}{d}), @intCast(", .{
                         b.op.symbol(),
-                        if (it.signed) @as(u8, 'i') else @as(u8, 'u'),
-                        it.bits,
+                        if (calc_it.signed) @as(u8, 'i') else @as(u8, 'u'),
+                        calc_it.bits,
                     });
                     try self.emitExpr(b.right);
                     try self.w.writeAll(")))");
+                    if (need_cast) {
+                        try self.w.writeAll("))");
+                    }
                     return;
                 }
                 try self.emitTypedBinOp(full_expr, b.op, b.left, b.right);
@@ -5164,6 +5454,9 @@ const Emitter = struct {
                 const calc_bits: u16 = switch (op) {
                     .add, .sub => @min(@as(u16, 65535), @max(li.?.bits, ri.?.bits) +| extra),
                     .mul => @min(@as(u16, 65535), (li.?.bits +| ri.?.bits) +| (if (need_signed and !base_it.signed) @as(u16, 1) else @as(u16, 0))),
+                    // Bitwise ops compute at the common operand width: the result is never
+                    // wider, and sema's interval analysis guarantees it fits the target.
+                    .bit_and, .bit_or, .bit_xor => base_it.bits,
                     else => base_it.bits,
                 };
                 const calc_it = int_range.IntType{ .signed = need_signed, .bits = calc_bits };
@@ -5285,7 +5578,7 @@ const Emitter = struct {
                     .ty = cp,
                     .is_mut = lp.mutable or isPointerType(cp),
                 }) catch {};
-                if (!self.blockMentionsIdent(&lam.body, pname)) {
+                if (!std.mem.eql(u8, pname, "_") and !self.blockMentionsIdent(&lam.body, pname)) {
                     try self.writeIndent();
                     try self.w.writeAll("_ = &");
                     try self.emitIdent(pname);
@@ -5301,8 +5594,15 @@ const Emitter = struct {
                 self.ctx_value_idents = prev_ctx_vals;
                 self.scope_vars = prev_scopes;
             }
-            try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail);
-            if (lam.body.tail) |t| {
+            const lam_use = try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail);
+            if (lam_use) |us| {
+                if (!ret_void and !self.useResultIsVoid(us)) {
+                    try self.writeIndent();
+                    try self.w.writeAll("return ");
+                    try self.emitUseValueExpr(us);
+                    try self.w.writeAll(";\n");
+                }
+            } else if (lam.body.tail) |t| {
                 if (ret_void) {
                     try self.emitTailStmt(t);
                 } else {
@@ -6349,12 +6649,16 @@ const Emitter = struct {
     fn emitBlockExpr(self: *Emitter, blk: *const ast.Block) Io.Writer.Error!void {
         const bsv_mark = self.pushScopeVars();
         defer self.popScopeVars(bsv_mark);
-        const is_void = if (blk.tail) |t| self.isVoidExpr(t) else true;
+        const use_cons: ?*const ast.Stmt = for (blk.stmts) |*st| {
+            if (st.* == .use_stmt) break st;
+        } else null;
+        const is_void = if (use_cons) |us| self.useResultIsVoid(us) else if (blk.tail) |t| self.isVoidExpr(t) else true;
         if (is_void) {
             try self.w.writeAll("{\n");
             self.indent += 1;
-            try self.emitStmtsWithRest(blk.stmts, blk.tail);
-            if (blk.tail) |t| try self.emitTailStmt(t);
+            if ((try self.emitStmtsWithRest(blk.stmts, blk.tail)) == null) {
+                if (blk.tail) |t| try self.emitTailStmt(t);
+            }
             self.indent -= 1;
             try self.writeIndent();
             try self.w.writeByte('}');
@@ -6363,10 +6667,10 @@ const Emitter = struct {
         const lbl = self.nextLabel();
         try self.w.print("blk_{d}: {{\n", .{lbl});
         self.indent += 1;
-        try self.emitStmtsWithRest(blk.stmts, blk.tail);
+        const blk_use = try self.emitStmtsWithRest(blk.stmts, blk.tail);
         try self.writeIndent();
         try self.w.print("break :blk_{d} ", .{lbl});
-        if (blk.tail) |t| try self.emitExpr(t);
+        if (blk_use) |us| try self.emitUseValueExpr(us) else if (blk.tail) |t| try self.emitExpr(t);
         try self.w.writeAll(";\n");
         self.indent -= 1;
         try self.writeIndent();
@@ -6386,10 +6690,12 @@ const Emitter = struct {
             {
                 const tsv = self.pushScopeVars();
                 defer self.popScopeVars(tsv);
-                try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
+                const then_use = try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
                 try self.writeIndent();
                 try self.w.print("break :blk_{d} ", .{lbl});
-                if (ie.then_block.tail) |t| {
+                if (then_use) |us| {
+                    try self.emitUseValueExpr(us);
+                } else if (ie.then_block.tail) |t| {
                     if (res_ty) |rt| try self.emitCoercedExpr(t, rt) else try self.emitExpr(t);
                 } else {
                     try self.w.writeAll("{}");
@@ -6407,10 +6713,12 @@ const Emitter = struct {
                 {
                     const esv = self.pushScopeVars();
                     defer self.popScopeVars(esv);
-                    try self.emitStmtsWithRest(eb.block.stmts, eb.block.tail);
+                    const else_use = try self.emitStmtsWithRest(eb.block.stmts, eb.block.tail);
                     try self.writeIndent();
                     try self.w.print("break :blk_{d} ", .{el_lbl});
-                    if (eb.block.tail) |t| {
+                    if (else_use) |us| {
+                        try self.emitUseValueExpr(us);
+                    } else if (eb.block.tail) |t| {
                         if (res_ty) |rt| try self.emitCoercedExpr(t, rt) else try self.emitExpr(t);
                     } else {
                         try self.w.writeAll("{}");
@@ -6429,8 +6737,9 @@ const Emitter = struct {
             {
                 const tsv = self.pushScopeVars();
                 defer self.popScopeVars(tsv);
-                try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail);
-                if (ie.then_block.tail) |t| try self.emitTailStmt(t);
+                if ((try self.emitStmtsWithRest(ie.then_block.stmts, ie.then_block.tail)) == null) {
+                    if (ie.then_block.tail) |t| try self.emitTailStmt(t);
+                }
             }
             self.indent -= 1;
             try self.writeIndent();
@@ -6442,8 +6751,9 @@ const Emitter = struct {
                 } else if (eb.* == .block) {
                     try self.w.writeAll("{\n");
                     self.indent += 1;
-                    try self.emitStmtsWithRest(eb.block.stmts, eb.block.tail);
-                    if (eb.block.tail) |t| try self.emitTailStmt(t);
+                    if ((try self.emitStmtsWithRest(eb.block.stmts, eb.block.tail)) == null) {
+                        if (eb.block.tail) |t| try self.emitTailStmt(t);
+                    }
                     self.indent -= 1;
                     try self.writeIndent();
                     try self.w.writeByte('}');
@@ -8237,7 +8547,7 @@ const Emitter = struct {
                 .ty = pty,
                 .is_mut = p.mutable or (pty != null and isPointerType(pty.?)),
             }) catch {};
-            if (!self.blockMentionsIdent(&lam.body, pname)) {
+            if (!std.mem.eql(u8, pname, "_") and !self.blockMentionsIdent(&lam.body, pname)) {
                 try self.writeIndent();
                 try self.w.writeAll("_ = ");
                 try self.emitIdent(pzn orelse pname);
@@ -8254,8 +8564,15 @@ const Emitter = struct {
             self.scope_vars = prev_scopes;
         }
 
-        try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail);
-        if (lam.body.tail) |t| {
+        const lam_use = try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail);
+        if (lam_use) |us| {
+            if (!ret_is_void and !self.useResultIsVoid(us)) {
+                try self.writeIndent();
+                try self.w.writeAll("return ");
+                try self.emitUseValueExpr(us);
+                try self.w.writeAll(";\n");
+            }
+        } else if (lam.body.tail) |t| {
             if (ret_is_void) {
                 try self.emitTailStmt(t);
             } else {
@@ -8853,8 +9170,9 @@ const Emitter = struct {
                 try self.emitIdent(elem_param);
                 try self.w.writeAll(";\n");
             }
-            try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail);
-            if (lam.body.tail) |t| try self.emitTailStmt(t);
+            if ((try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail)) == null) {
+                if (lam.body.tail) |t| try self.emitTailStmt(t);
+            }
             for (rec.fields, 0..) |f, fi| {
                 if (!usage.writes[fi]) continue;
                 try self.writeIndent();
@@ -8890,8 +9208,9 @@ const Emitter = struct {
                 try self.emitIdent(elem_param);
                 try self.w.writeAll(";\n");
             }
-            try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail);
-            if (lam.body.tail) |t| try self.emitTailStmt(t);
+            if ((try self.emitStmtsWithRest(lam.body.stmts, lam.body.tail)) == null) {
+                if (lam.body.tail) |t| try self.emitTailStmt(t);
+            }
             if (is_phys_soa or is_phys_aosoa) {
                 try self.writeIndent();
                 try self.w.print("__col_{d}.set({s}, __el_{d});\n", .{ id, idx_expr, id });

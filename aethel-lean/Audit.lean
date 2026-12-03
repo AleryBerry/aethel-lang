@@ -1,6 +1,6 @@
-import Aethel.RecordInvariant
+import Aethel.Layout.RecordInvariant
 import Aethel
-import Aethel.LitmusCorpus
+import Aethel.Tests.LitmusCorpus
 
 -- Run through `lake env lean Audit.lean`; the verification script rejects
 -- nonstandard axioms in these exported proof dependencies.

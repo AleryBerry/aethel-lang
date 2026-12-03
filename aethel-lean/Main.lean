@@ -1,34 +1,34 @@
-import Aethel.Tests
-import Aethel.CoreTests
-import Aethel.FunctionalTests
-import Aethel.StructuredTests
-import Aethel.AutomaticLayoutTests
-import Aethel.PackedMIRTests
-import Aethel.RecordRuntimeTests
-import Aethel.FunctionSummariesTests
-import Aethel.BorrowGraphTests
-import Aethel.IterationTests
-import Aethel.CoreASTTests
-import Aethel.RepresentationTests
-import Aethel.CoreSoundnessTests
-import Aethel.Phase1Tests
-import Aethel.Phase2Tests
-import Aethel.Phase3Tests
-import Aethel.Phase4Tests
-import Aethel.Phase5And6Tests
-import Aethel.Phase7Tests
-import Aethel.Phase8Tests
-import Aethel.IntInferenceTests
-import Aethel.LitmusCorpus
-import Aethel.SourceVerification
-import Aethel.SourcePacked
-import Aethel.RecordInvariant
-import Aethel.LawPackage
-import Aethel.SourceLaws
-import Aethel.SourcePureLaws
-import Aethel.SourceCollection
-import Aethel.SourceOwnership
-import Aethel.SourceRustCall
+import Aethel.Tests.Tests
+import Aethel.Tests.CoreTests
+import Aethel.Tests.FunctionalTests
+import Aethel.Tests.StructuredTests
+import Aethel.Tests.AutomaticLayoutTests
+import Aethel.Tests.PackedMIRTests
+import Aethel.Tests.RecordRuntimeTests
+import Aethel.Tests.FunctionSummariesTests
+import Aethel.Tests.BorrowGraphTests
+import Aethel.Tests.IterationTests
+import Aethel.Tests.CoreASTTests
+import Aethel.Tests.RepresentationTests
+import Aethel.Tests.CoreSoundnessTests
+import Aethel.Tests.BorrowAndStateTests
+import Aethel.Tests.LayoutAndCacheTests
+import Aethel.Tests.CategoricalFusionTests
+import Aethel.Tests.ConstitutionalLawTests
+import Aethel.Tests.MirAndFfiTests
+import Aethel.Tests.TraitBridgeTests
+import Aethel.Tests.DynamicAndInteropTests
+import Aethel.Tests.IntInferenceTests
+import Aethel.Tests.LitmusCorpus
+import Aethel.Source.SourceVerification
+import Aethel.Source.SourcePacked
+import Aethel.Layout.RecordInvariant
+import Aethel.Laws.LawPackage
+import Aethel.Source.SourceLaws
+import Aethel.Source.SourcePureLaws
+import Aethel.Source.SourceCollection
+import Aethel.Source.SourceOwnership
+import Aethel.Source.SourceRustCall
 
 open Aethel
 open Aethel.LitmusCorpus
@@ -297,13 +297,13 @@ def main (args : List String) : IO UInt32 := do
     CoreAST.Tests.runCoreASTTests
     Representation.Tests.runRepresentationTests
     CoreSoundness.Tests.run
-    Phase1.Tests.run
-    Phase2.Tests.run
-    Phase3.Tests.run
-    Phase4.Tests.run
-    Phase5And6.Tests.run
-    Phase7.Tests.run
-    Phase8.Tests.run
+    Tests.BorrowAndState.run
+    Tests.LayoutAndCache.run
+    Tests.CategoricalFusion.run
+    Tests.ConstitutionalLaw.run
+    Tests.MirAndFfi.run
+    Tests.TraitBridge.run
+    Tests.DynamicAndInterop.run
     IntInference.Tests.run
     runLitmusCorpus
     IO.println "Lean component checks passed. Full program checker and safety gate remain open."

@@ -1,8 +1,8 @@
 import Aethel
-import Aethel.CoreAST
-import Aethel.CoreSemantics
-import Aethel.Representation
-import Aethel.CoreSoundnessFull
+import Aethel.Core.CoreAST
+import Aethel.Core.CoreSemantics
+import Aethel.Layout.Representation
+import Aethel.Core.CoreSoundnessFull
 
 namespace Aethel.Litmus
 

@@ -208,6 +208,47 @@ pub fn checkAuthorizedPathAccess(self: *Analyzer, root_name: []const u8, field_i
 }
 
 
+pub fn knownCollectionLength(self: *Analyzer, expr: *const ast.Expr) ?usize {
+    return switch (expr.*) {
+        .ident => |name| if (self.lookupVar(name.slice(self.source))) |binding| binding.known_collection_len else null,
+        .index => |ix| blk: {
+            const parent_len = knownCollectionLength(self, ix.target) orelse break :blk null;
+            if (ix.idx.* != .binary) break :blk null;
+            const interval = ix.idx.binary;
+            if (interval.op != .range and interval.op != .range_eq) break :blk null;
+            const start = knownBoundValue(self, interval.left) orelse break :blk null;
+            const end = knownBoundValue(self, interval.right) orelse break :blk null;
+            if (start < 0 or end < start or end > parent_len) break :blk null;
+            if (interval.op == .range_eq and end == parent_len) break :blk null;
+            break :blk @as(usize, @intCast(end - start)) + @intFromBool(interval.op == .range_eq);
+        },
+        else => null,
+    };
+}
+
+pub fn knownBoundValue(self: *Analyzer, expr: *const ast.Expr) ?i128 {
+    if (expr.* == .field and std.mem.eql(u8, expr.field.name.slice(self.source), "len")) {
+        if (knownCollectionLength(self, expr.field.target)) |length| return @intCast(length);
+    }
+    return evalConstInt(self.source, expr);
+}
+
+pub fn checkFixedCollectionBound(
+    self: *Analyzer,
+    target: *const ast.Expr,
+    index: *const ast.Expr,
+    value: ExprResult,
+    allow_end: bool,
+) void {
+    if (self.in_dead_branch or value.ty.* == .err) return;
+    const length = knownCollectionLength(self, target) orelse return;
+    if (value.range orelse value.ty.rangeOf()) |range| {
+        if (range == .bounded and range.bounded.lo >= 0 and
+            (range.bounded.hi < length or (allow_end and range.bounded.hi == length))) return;
+    }
+    self.addError(.borrow_conflict, index.getSpan(), "collection access requires a dominating in-bounds range");
+}
+
 pub fn checkWriteTarget(self: *Analyzer, target: *const ast.Expr, stmt_span: ast.Span) std.mem.Allocator.Error!WriteTargetInfo {
     switch (target.*) {
         .ident => |sp| {
@@ -234,6 +275,8 @@ pub fn checkWriteTarget(self: *Analyzer, target: *const ast.Expr, stmt_span: ast
                     vb.view_index_key,
                     vb.view_id,
                 );
+            } else if (recordOfType(vb.ty) != null or isVariantType(vb.ty)) {
+                try self.recordAccess(name, recordOfType(vb.ty), null, true, stmt_span, null, vb.view_id);
             } else if (self.active_fork_start) |fstart| {
                 if (!self.in_projection_base and vb.decl_span.start < fstart and vb.ty.* != .fn_ty) {
                     try self.recordAccess(name, recordOfType(vb.ty), null, true, stmt_span, null, vb.view_id);
@@ -241,6 +284,7 @@ pub fn checkWriteTarget(self: *Analyzer, target: *const ast.Expr, stmt_span: ast
             }
             // Assigning to an integer/local variable advances its SSA identity for AffineIndex facts.
             vb.ssa_version +|= 1;
+            vb.known_collection_len = null;
             return .{ .ty = vb.ty, .range = vb.range };
         },
         .field => |fld| {
@@ -300,7 +344,8 @@ pub fn checkWriteTarget(self: *Analyzer, target: *const ast.Expr, stmt_span: ast
                     }
                 }
             }
-            _ = try self.checkExpr(ix.idx, null);
+            const index = try self.checkExpr(ix.idx, null);
+            self.checkFixedCollectionBound(ix.target, ix.idx, index, false);
             self.in_projection_base = prev_proj;
             const elem_ty: *const Ty = switch (base.ty.*) {
                 .slice => |sl| sl.elem,
@@ -345,6 +390,10 @@ pub fn findRecordField(self: *const Analyzer, ridx: usize, fname: []const u8) ?u
 }
 
 
+fn isVariantType(ty: *const Ty) bool {
+    return ty.* == .adt or (ty.* == .applied and ty.applied.kind == .adt);
+}
+
 pub fn extractRootIdent(self: *const Analyzer, expr: *const ast.Expr) ?[]const u8 {
     var cur = expr;
     while (true) {
@@ -352,6 +401,11 @@ pub fn extractRootIdent(self: *const Analyzer, expr: *const ast.Expr) ?[]const u
             .ident => |sp| return sp.slice(self.source),
             .field => |f| cur = f.target,
             .index => |ix| cur = ix.target,
+            .cast => |cast| {
+                const input = self.expr_types.get(cast.expr) orelse return null;
+                if (!isVariantType(input)) return null;
+                cur = cast.expr;
+            },
             else => return null,
         }
     }
@@ -532,8 +586,19 @@ pub fn recordAccess(
             break :blk_fl false;
         } else false;
         if (!is_fork_local) {
+            const root_decl_start = if (self.lookupVar(root_name)) |binding| binding.decl_span.start else null;
+            var access_decl_start = root_decl_start;
+            if (through_view_id) |id| {
+                for (self.active_views.items) |view| {
+                    if (view.id == id) {
+                        access_decl_start = view.root_decl_start orelse root_decl_start;
+                        break;
+                    }
+                }
+            }
             try acc_list.append(self.alloc, .{
                 .root_name = root_name,
+                .root_decl_start = access_decl_start,
                 .record_idx = record_idx,
                 .field_idx = field_idx,
                 .index_key = index_key,
@@ -776,7 +841,7 @@ pub fn applyBranchGuard(self: *Analyzer, cond: *const ast.Expr, truthy: bool) st
                 return;
             }
             if (b.left.* == .ident) {
-                if (evalConstInt(self.source, b.right)) |bound| {
+                if (knownBoundValue(self, b.right)) |bound| {
                     const vname = b.left.ident.slice(self.source);
                     if (self.lookupVar(vname)) |vb| {
                         if (vb.range orelse vb.ty.rangeOf()) |cur| {
@@ -787,7 +852,7 @@ pub fn applyBranchGuard(self: *Analyzer, cond: *const ast.Expr, truthy: bool) st
                     }
                 }
             } else if (b.right.* == .ident) {
-                if (evalConstInt(self.source, b.left)) |bound| {
+                if (knownBoundValue(self, b.left)) |bound| {
                     const vname = b.right.ident.slice(self.source);
                     if (self.lookupVar(vname)) |vb| {
                         if (vb.range orelse vb.ty.rangeOf()) |cur| {
@@ -800,7 +865,7 @@ pub fn applyBranchGuard(self: *Analyzer, cond: *const ast.Expr, truthy: bool) st
                     }
                 }
             } else if (self.extractPureFieldPath(b.left)) |fp| {
-                if (evalConstInt(self.source, b.right)) |bound| {
+                if (knownBoundValue(self, b.right)) |bound| {
                     if (self.resolveFieldBaseRange(fp.root, fp.field)) |cur| {
                         if (if (truthy) b.op else invertCmpOp(b.op)) |effective_op| {
                             if (narrowByCmp(cur, effective_op, bound)) |nr| {
@@ -810,7 +875,7 @@ pub fn applyBranchGuard(self: *Analyzer, cond: *const ast.Expr, truthy: bool) st
                     }
                 }
             } else if (self.extractPureFieldPath(b.right)) |fp| {
-                if (evalConstInt(self.source, b.left)) |bound| {
+                if (knownBoundValue(self, b.left)) |bound| {
                     if (self.resolveFieldBaseRange(fp.root, fp.field)) |cur| {
                         if (flipCmpOp(b.op)) |flipped| {
                             if (if (truthy) flipped else invertCmpOp(flipped)) |effective_op| {
@@ -1057,6 +1122,8 @@ pub fn elemDisjointFromSlice(self: *const Analyzer, idx: AffineForm, s: Symbolic
 
 
 pub fn accessIndicesDisjoint(self: *Analyzer, a: AccessIndex, b: AccessIndex, record_cert: bool) bool {
+    if ((a == .slice and a.slice.hi.eqlVar(a.slice.lo) and a.slice.hi.offset == a.slice.lo.offset) or
+        (b == .slice and b.slice.hi.eqlVar(b.slice.lo) and b.slice.hi.offset == b.slice.lo.offset)) return true;
     switch (a) {
         .unknown => return false,
         .elem => |ea| switch (b) {
@@ -1247,13 +1314,18 @@ pub fn attachReturnedViewBinding(
                     self.extractAccessIndex(arg_expr.index.idx)
                 else
                     null;
-                const init_perm: BorrowPerm = if (vty.mode == .exclusive) .reserved else .shared;
                 const field = self.returnedFieldOnArgument(fsig.returned_field, arg_expr);
                 const ridx = if (field) |precise| precise.record_idx else vty.target_record;
                 const field_idx = if (field) |precise| precise.field_idx else null;
+                const init_perm: BorrowPerm = if (vty.mode == .shared)
+                    .shared
+                else if (field_idx != null and vty.target.isInteger() != null)
+                    .active_exclusive
+                else
+                    .reserved;
 
                 for (self.active_views.items) |av| {
-                    if (!av.active or av.is_sentinel) continue;
+                    if (!av.active or (av.is_sentinel and av.perm != .shared)) continue;
                     if (std.mem.eql(u8, av.root_name, root_name) and root_name.len > 0) {
                         if (av.index_key != null and idx_key != null) {
                             if (self.accessIndicesDisjoint(av.index_key.?, idx_key.?, true)) continue;
@@ -1281,6 +1353,7 @@ pub fn attachReturnedViewBinding(
                         .id = vid,
                         .binding_name = vb.name,
                         .root_name = root_name,
+                        .root_decl_start = if (self.lookupVar(root_name)) |owner| owner.decl_span.start else null,
                         .record_idx = ridx,
                         .field_idx = field_idx,
                         .index_key = idx_key,

@@ -548,6 +548,30 @@ pub fn checkUseStmtDesugar(
 }
 
 
+fn knownVariant(self: *Analyzer, ty: *const Ty, expr: *const ast.Expr) ?[]const u8 {
+    if (self.in_dead_branch) return null;
+    const adt = switch (ty.*) {
+        .adt => |index| index,
+        .applied => |applied| if (applied.kind == .adt) applied.decl_idx else return null,
+        else => return null,
+    };
+    const constructor = if (expr.* == .call) expr.call.callee else expr;
+    if (self.resolved_fn_calls.get(constructor) != null) return null;
+    const name = switch (constructor.*) {
+        .upper_ident => |span| span.slice(self.source),
+        .field => |field| field.name.slice(self.source),
+        else => return null,
+    };
+    for (self.adt_defs.items[adt].variants) |variant| {
+        if (std.mem.eql(u8, variant.name, name)) return variant.name;
+    }
+    return null;
+}
+
+fn forgetKnownVariants(self: *Analyzer) void {
+    for (self.scopes.items) |*binding| binding.known_variant = null;
+}
+
 pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error!void {
     switch (stmt.*) {
         .let_stmt => |ls| {
@@ -593,7 +617,16 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
                 }
             }
             const scopes_before = self.scopes.items.len;
+            const collection_len = if (final_ty.* == .collection and ls.value.* == .list)
+                ls.value.list.elems.len
+            else
+                self.knownCollectionLength(ls.value);
             try self.bindPattern(ls.pattern, final_ty, final_range, ls.mutable);
+            if (ls.pattern.* == .ident) {
+                const binding = &self.scopes.items[self.scopes.items.len - 1];
+                binding.known_collection_len = collection_len;
+                binding.known_variant = knownVariant(self, final_ty, ls.value);
+            }
             if (ls.pattern.* == .ident and ls.value.* == .record_lit) {
                 if (recordOfType(final_ty)) |ridx| {
                     const root_nm = ls.pattern.ident.name.slice(self.source);
@@ -703,6 +736,7 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
                 const rname = asg.target.ident.slice(self.source);
                 self.invalidateRootFieldRanges(rname);
                 if (self.lookupVar(rname)) |vb| {
+                    vb.known_variant = if (asg.op == .assign) knownVariant(self, vb.ty, asg.value) else null;
                     if (vb.view_root != null and vb.view_record_idx != null and vb.view_field_idx != null) {
                         const vr = vb.view_root.?;
                         const ridx = vb.view_record_idx.?;
@@ -784,7 +818,10 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
             }
         },
         .while_stmt => |ws| {
+            forgetKnownVariants(self);
+            defer forgetKnownVariants(self);
             _ = try self.checkExpr(ws.cond, null);
+            const zero_iterations = self.evalStaticBoolCond(ws.cond) == false;
             if (ws.decreases) |dec| {
                 _ = try self.checkExpr(dec, null);
                 try self.verifyWhileDecreasesStmt(ws.span, ws.cond, dec, ws.body);
@@ -818,7 +855,17 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
                 try self.pushScope();
                 defer self.popScope();
                 try self.applyBranchGuard(ws.cond, true);
+                const prev_dead = self.in_dead_branch;
+                if (zero_iterations) self.in_dead_branch = true;
+                defer self.in_dead_branch = prev_dead;
+                const access_start = if (self.current_accesses) |list| list.items.len else 0;
                 _ = try self.checkBlock(&ws.body, null, false);
+                if (ws.decreases != null and !self.in_dead_branch) {
+                    const dec = ws.decreases.?;
+                    if (self.current_accesses) |list| {
+                        checkByteCountdownWrites(self, dec, list.items[access_start..], ws.span);
+                    }
+                }
             }
             for (0..saved_ranges.len) |si| {
                 if (si < self.scopes.items.len) {
@@ -839,6 +886,8 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
             try self.applyBranchGuard(ws.cond, false);
         },
         .for_stmt => |fs| {
+            forgetKnownVariants(self);
+            defer forgetKnownVariants(self);
             const iter_res = try self.checkExpr(fs.iter, null);
             if (fs.decreases) |dec| _ = try self.checkExpr(dec, null);
             try self.pushScope();
@@ -853,13 +902,18 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
                     }
                 }
                 break :blk iter_res.ty;
-            } else switch (iter_res.ty.*) {
-                .collection => |c| c.elem_ty,
-                .vec => |v| v.elem_ty,
-                .slice => |s| s.elem,
-                else => try self.allocTy(.{ .int = .{ .signed = false, .bits = 64 } }),
-            };
+            } else collectionElemTy(iter_res.ty) orelse
+                try self.allocTy(.{ .int = .{ .signed = false, .bits = 64 } });
             try self.bindPattern(fs.pattern, elem_ty, elem_range orelse elem_ty.rangeOf(), false);
+            if (iter_res.ty.* == .path_borrow) {
+                if (try self.extractAuthorizedPaths(fs.iter.getSpan(), iter_res.ty)) |paths| {
+                    switch (fs.pattern.*) {
+                        .ident => self.scopes.items[self.scopes.items.len - 1].authorized_paths = paths,
+                        .wildcard => {},
+                        else => self.addError(.unauthorized_field_access, fs.pattern.getSpan(), "cannot destructure a path-restricted row"),
+                    }
+                }
+            }
             var is_zero_trip = false;
             if (fs.iter.* == .binary and (fs.iter.binary.op == .range or fs.iter.binary.op == .range_eq)) {
                 const rb = fs.iter.binary;
@@ -962,6 +1016,32 @@ pub fn findCollectionTargetInExpr(self: *Analyzer, expr: *const ast.Expr) ?struc
 }
 
 
+fn checkByteCountdownWrites(self: *Analyzer, measure: *const ast.Expr, accesses: []const AccessRecord, span: ast.Span) void {
+    const ty = self.expr_types.get(measure) orelse return;
+    if (!ty.eql(.{ .int = .{ .bits = 8, .signed = false } })) return;
+    const path = self.extractPureFieldPath(measure) orelse return;
+    const binding = self.lookupVar(path.root) orelse return;
+    const record = recordOfType(binding.ty) orelse return;
+    const field = self.findRecordField(record, path.field) orelse return;
+    const root = binding.view_root orelse path.root;
+    const owner = self.lookupVar(root) orelse return;
+
+    var saw_write = false;
+    for (accesses) |access| {
+        if (!access.is_write or !std.mem.eql(u8, access.root_name, root) or
+            access.root_decl_start != owner.decl_span.start or !fieldsMayOverlap(access.field_idx, field)) continue;
+        if (saw_write) {
+            self.addError(.termination_error, span, "byte countdown may write its measure more than once");
+            return;
+        }
+        saw_write = true;
+    }
+    if (!saw_write) {
+        self.addError(.termination_error, span, "byte countdown does not write the measured binding");
+    }
+}
+
+
 pub fn bindPattern(
     self: *Analyzer,
     pat: *const ast.Pattern,
@@ -972,8 +1052,14 @@ pub fn bindPattern(
     switch (pat.*) {
         .wildcard, .literal, .range => {},
         .ident => |id| {
+            const name = id.name.slice(self.source);
+            if (self.lookupVar(name)) |previous| {
+                if (previous.explicitly_moved) {
+                    self.addError(.use_after_move, id.span, "cannot reuse a retired owner name");
+                }
+            }
             try self.scopes.append(self.alloc, .{
-                .name = id.name.slice(self.source),
+                .name = name,
                 .ty = ty,
                 .range = range,
                 .mutable = default_mut or id.mutable,
@@ -1450,16 +1536,8 @@ pub fn evalStaticBoolCond(self: *Analyzer, cond: *const ast.Expr) ?bool {
                 if (l == false and r == false) return false;
                 return null;
             }
-            const lr_opt: ?IntRange = if (b.left.* == .int_lit) blk: {
-                const p = int_range.parseIntLiteral(b.left.int_lit.slice(self.source)) orelse break :blk null;
-                if (p.value <= @as(u128, @intCast(std.math.maxInt(i128)))) break :blk IntRange.singleton(@intCast(p.value));
-                break :blk null;
-            } else if (self.expr_types.get(b.left)) |lt| lt.rangeOf() else null;
-            const rr_opt: ?IntRange = if (b.right.* == .int_lit) blk: {
-                const p = int_range.parseIntLiteral(b.right.int_lit.slice(self.source)) orelse break :blk null;
-                if (p.value <= @as(u128, @intCast(std.math.maxInt(i128)))) break :blk IntRange.singleton(@intCast(p.value));
-                break :blk null;
-            } else if (self.expr_types.get(b.right)) |rt| rt.rangeOf() else null;
+            const lr_opt: ?IntRange = if (self.knownBoundValue(b.left)) |value| IntRange.singleton(value) else if (self.expr_types.get(b.left)) |lt| lt.rangeOf() else null;
+            const rr_opt: ?IntRange = if (self.knownBoundValue(b.right)) |value| IntRange.singleton(value) else if (self.expr_types.get(b.right)) |rt| rt.rangeOf() else null;
             if (lr_opt != null and rr_opt != null and lr_opt.? == .bounded and rr_opt.? == .bounded) {
                 const lr = lr_opt.?.bounded;
                 const rr = rr_opt.?.bounded;
@@ -1555,6 +1633,11 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 if (vb.moved) {
                     self.addError(.use_after_move, sp, "use of moved affine resource");
                     return .{ .ty = try self.allocTy(.err), .range = null };
+                }
+                if (!self.in_projection_base and vb.authorized_paths != null and
+                    (vb.ty.* == .record or vb.ty.* == .applied))
+                {
+                    self.checkAuthorizedPathAccess(name, null, false, false, sp);
                 }
                 if (self.active_fork_start) |fstart| {
                     if (!self.in_projection_base and vb.decl_span.start < fstart and vb.ty.* != .fn_ty) {
@@ -1675,11 +1758,14 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             }
             if (u.op == .move_op) {
                 const op_res = try self.checkExpr(u.operand, expected);
-                if (u.operand.* == .ident) {
+                if (!self.in_dead_branch and u.operand.* == .ident) {
                     const vname = u.operand.ident.slice(self.source);
                     if (self.lookupVar(vname)) |vb| {
-                        if (!vb.ty.isCopyable()) {
+                        const is_record = vb.ty.* == .record or
+                            (vb.ty.* == .applied and vb.ty.applied.kind == .record);
+                        if (!vb.ty.isCopyable() or is_record) {
                             vb.moved = true;
+                            vb.explicitly_moved = true;
                         }
                     }
                 }
@@ -1773,6 +1859,15 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 if (adt_idx_opt) |ai| {
                     for (self.adt_defs.items[ai].variants) |v| {
                         if (std.mem.eql(u8, v.name, vname)) {
+                            if (!self.in_dead_branch and c.expr.* == .ident) {
+                                if (self.lookupVar(c.expr.ident.slice(self.source))) |binding| {
+                                    if (binding.known_variant) |active| {
+                                        if (!std.mem.eql(u8, active, vname)) {
+                                            self.addError(.type_mismatch, c.span, "projection names an inactive variant");
+                                        }
+                                    }
+                                }
+                            }
                             return .{ .ty = try self.allocTy(.{ .tuple = v.field_types }), .range = null };
                         }
                     }
@@ -1862,7 +1957,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             var idx_key: ?AccessIndex = null;
             var resolved: ResolvedRoot = .{};
             const prev_proj = self.in_projection_base;
-            self.in_projection_base = true;
+            self.in_projection_base = fld.target.* == .ident or fld.target.* == .index;
             if (fld.target.* == .index) {
                 const prev_sup = self.suppress_index_access;
                 self.suppress_index_access = true;
@@ -1884,7 +1979,10 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                     else => false,
                 };
                 if (is_len_container) {
-                    return .{ .ty = try self.allocTy(.{ .int = .{ .signed = false, .bits = 64 } }), .range = null };
+                    return .{
+                        .ty = try self.allocTy(.{ .int = .{ .signed = false, .bits = 64 } }),
+                        .range = if (self.knownCollectionLength(fld.target)) |length| IntRange.singleton(@intCast(length)) else null,
+                    };
                 }
             }
             if (recordOfType(base.ty)) |ridx| {
@@ -1947,8 +2045,12 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             const base = try self.checkExpr(ix.target, null);
             self.in_projection_base = false;
             if (ix.idx.* == .binary and (ix.idx.binary.op == .range or ix.idx.binary.op == .range_eq)) {
-                _ = try self.checkExpr(ix.idx.binary.left, null);
-                _ = try self.checkExpr(ix.idx.binary.right, null);
+                const interval = ix.idx.binary;
+                const start = try self.checkExpr(interval.left, null);
+                const end = try self.checkExpr(interval.right, null);
+                const half_open = interval.op == .range;
+                self.checkFixedCollectionBound(ix.target, interval.left, start, half_open);
+                self.checkFixedCollectionBound(ix.target, interval.right, end, half_open);
                 self.in_projection_base = prev_proj;
                 const elem: *const Ty = switch (base.ty.*) {
                     .slice => |sl| sl.elem,
@@ -1998,7 +2100,8 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                     }
                 }
             }
-            _ = try self.checkExpr(ix.idx, null);
+            const index = try self.checkExpr(ix.idx, null);
+            self.checkFixedCollectionBound(ix.target, ix.idx, index, false);
             self.in_projection_base = prev_proj;
             const elem: *const Ty = switch (base.ty.*) {
                 .slice => |sl| sl.elem,
@@ -2076,9 +2179,16 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                         }
                     }
                 }
+                const initialized = try self.alloc.alloc(bool, rdef.fields.len);
+                defer self.alloc.free(initialized);
+                @memset(initialized, false);
                 for (rl.fields) |rf_init| {
                     const fnm = rf_init.name.slice(self.source);
                     if (self.findRecordField(ridx, fnm)) |fi| {
+                        if (initialized[fi]) {
+                            self.addError(.duplicate_decl, rf_init.name, "duplicate record field initializer");
+                        }
+                        initialized[fi] = true;
                         const raw_fty = rdef.fields[fi].ty;
                         const fty = try self.substituteType(raw_fty, &subst);
                         const has_free = containsUnresolvedTypeVar(fty, &subst);
@@ -2092,9 +2202,19 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                             } else {
                                 try self.checkAssignmentValue(rf_init.span, fty, vr);
                             }
+                        } else if (self.lookupVar(fnm)) |binding| {
+                            if (binding.authorized_paths != null) {
+                                self.checkAuthorizedPathAccess(fnm, null, false, false, rf_init.name);
+                            }
                         }
                     } else {
                         self.addError(.unknown_ident, rf_init.name, "unknown field in record literal");
+                    }
+                }
+                for (rdef.fields, initialized) |field, has_initializer| {
+                    if (!has_initializer) {
+                        const message = try std.fmt.allocPrint(self.alloc, "missing initializer for record field '{s}'", .{field.name});
+                        self.addError(.type_mismatch, rl.span, message);
                     }
                 }
                 if (rdef.invariants.items.len > 0) {
@@ -2200,10 +2320,21 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
         .if_expr => |ie| {
             _ = try self.checkExpr(ie.cond, try self.allocTy(.bool));
             const static_cond = self.evalStaticBoolCond(ie.cond);
+            forgetKnownVariants(self);
+            defer forgetKnownVariants(self);
             const saved_perms = try self.alloc.alloc(BorrowPerm, self.active_views.items.len);
             for (self.active_views.items, 0..) |av, vi| saved_perms[vi] = av.perm;
             const saved_ranges = try self.alloc.alloc(?IntRange, self.scopes.items.len);
             for (self.scopes.items, 0..) |sb, si| saved_ranges[si] = sb.range;
+            const MoveState = struct { moved: bool, explicitly_moved: bool };
+            const saved_moves: []MoveState = if (ie.else_branch != null)
+                try self.alloc.alloc(MoveState, self.scopes.items.len)
+            else
+                &.{};
+            defer self.alloc.free(saved_moves);
+            for (saved_moves, self.scopes.items[0..saved_moves.len]) |*move, binding| {
+                move.* = .{ .moved = binding.moved, .explicitly_moved = binding.explicitly_moved };
+            }
             const saved_field_ranges = try self.alloc.dupe(FieldRangeEntry, self.field_ranges.items);
             defer {
                 for (0..saved_ranges.len) |si| {
@@ -2246,6 +2377,11 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             self.field_ranges.clearRetainingCapacity();
             try self.field_ranges.appendSlice(self.alloc, saved_field_ranges);
             if (ie.else_branch) |eb| {
+                forgetKnownVariants(self);
+                for (saved_moves, self.scopes.items[0..saved_moves.len]) |*move, *binding| {
+                    std.mem.swap(bool, &move.moved, &binding.moved);
+                    std.mem.swap(bool, &move.explicitly_moved, &binding.explicitly_moved);
+                }
                 const then_perms = try self.alloc.alloc(BorrowPerm, saved_perms.len);
                 for (0..saved_perms.len) |vi| {
                     then_perms[vi] = self.active_views.items[vi].perm;
@@ -2260,6 +2396,10 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 try self.current_sym_guards.append(self.alloc, try self.invertCondExpr(ie.cond));
                 const else_exp = expected orelse if (then_res.ty.* == .fn_ty) then_res.ty else null;
                 const else_res = try self.checkExpr(eb, else_exp);
+                for (saved_moves, self.scopes.items[0..saved_moves.len]) |move, *binding| {
+                    binding.moved = binding.moved or move.moved;
+                    binding.explicitly_moved = binding.explicitly_moved or move.explicitly_moved;
+                }
                 for (0..saved_perms.len) |vi| {
                     if (then_perms[vi] == .active_exclusive) {
                         self.active_views.items[vi].perm = .active_exclusive;
@@ -2311,7 +2451,9 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             var out: ExprResult = .{ .ty = expected orelse try self.allocTy(.unit), .range = null };
             var joined_int_range: ?IntRange = null;
             var all_int_arms = ce.arms.len > 0;
+            defer forgetKnownVariants(self);
             for (ce.arms, 0..) |arm, ai| {
+                forgetKnownVariants(self);
                 for (0..saved_perms.len) |vi| self.active_views.items[vi].perm = saved_perms[vi];
                 try self.pushScope();
                 defer self.popScope();
@@ -2322,7 +2464,19 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                     }
                 }
                 if (arm.guard) |g| _ = try self.checkExpr(g, try self.allocTy(.bool));
-                const br = try self.checkExpr(arm.body, expected);
+                const arm_expected = expected orelse if (ai > 0 and out.ty.* == .fn_ty) out.ty else null;
+                var capture_check: analyzer_mod.CaseCaptureCheck = .{
+                    .first_arm_binding = self.scope_marks.items[self.scope_marks.items.len - 1],
+                    .parent = self.case_capture_check,
+                };
+                self.case_capture_check = &capture_check;
+                defer self.case_capture_check = capture_check.parent;
+                const br = try self.checkExpr(arm.body, arm_expected);
+                if (br.ty.* == .fn_ty) {
+                    if (capture_check.capture) |capture_span| {
+                        self.addError(.affine_capture, capture_span, "case callback cannot capture an arm-local mutable binding or borrow");
+                    }
+                }
                 for (0..saved_perms.len) |vi| {
                     if (self.active_views.items[vi].perm == .active_exclusive) {
                         joined_perms[vi] = .active_exclusive;
@@ -2365,7 +2519,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             var free_refs: std.ArrayList(FreeVarRef) = .empty;
             try self.collectFreeRefsBlock(&lam.body, &free_refs);
 
-            var captured_indices: std.ArrayList(usize) = .empty;
+            var affine_captures: std.ArrayList(struct { index: usize, span: ast.Span }) = .empty;
             var seen_outer = std.AutoHashMapUnmanaged(usize, void).empty;
             for (free_refs.items) |fref| {
                 var is_param_shadow = false;
@@ -2384,13 +2538,19 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                     if (std.mem.eql(u8, ob.name, fref.name)) {
                         if (!seen_outer.contains(si)) {
                             try seen_outer.put(self.alloc, si, {});
+                            if (ob.mutable or ob.ty.* == .view or ob.ty.* == .slice or ob.ty.* == .path_borrow) {
+                                var current_check = self.case_capture_check;
+                                while (current_check) |capture_check| : (current_check = capture_check.parent) {
+                                    if (si >= capture_check.first_arm_binding and capture_check.capture == null) {
+                                        capture_check.capture = fref.span;
+                                    }
+                                }
+                            }
                             if (!ob.ty.isCopyable()) {
                                 if (ob.moved) {
                                     self.addError(.use_after_move, fref.span, "use of moved affine resource in closure capture");
-                                } else if (!lam.is_once and !(self.in_scoped_callback_arg and (ob.ty.* == .view or ob.ty.* == .slice or ob.ty.* == .path_borrow or ob.ty.* == .collection or ob.ty.* == .vec))) {
-                                    self.addError(.affine_capture, fref.span, "reusable 'fn' closure cannot capture affine resource; use 'once fn'");
                                 }
-                                try captured_indices.append(self.alloc, si);
+                                try affine_captures.append(self.alloc, .{ .index = si, .span = fref.span });
                             }
                         }
                         break;
@@ -2435,21 +2595,43 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             const saved_lam_dec = self.current_fn_decreases;
             self.current_fn_decreases = null;
             defer self.current_fn_decreases = saved_lam_dec;
+            forgetKnownVariants(self);
             const body_res = try self.checkBlock(&lam.body, ret_exp, ret_exp != null);
+            forgetKnownVariants(self);
             if (ret_exp) |re| {
                 if (re.* != .unit or lam.body.tail != null) {
                     try self.checkAssignmentValue(lam.body.span, re, body_res);
                 }
             }
-            const ret = ret_exp orelse try self.finalizeInferredType(lam.body.span, body_res);
-
-            if (lam.is_once) {
-                for (captured_indices.items) |idx| {
-                    self.scopes.items[idx].moved = true;
+            var ret = ret_exp orelse try self.finalizeInferredType(lam.body.span, body_res);
+            if (ret.* == .int_range) {
+                const inferred = ret.int_range;
+                if (inferred.range.containsRange(IntRange.ofType(inferred.synthesized))) {
+                    ret = try self.allocTy(.{ .int = inferred.synthesized });
                 }
             }
 
-            return .{ .ty = try self.allocTy(.{ .fn_ty = .{ .params = ps, .ret = ret, .is_once = lam.is_once } }), .range = null };
+            var is_once = lam.is_once;
+            var captures = seen_outer.keyIterator();
+            while (captures.next()) |index| {
+                if (self.scopes.items[index.*].explicitly_moved) {
+                    is_once = true;
+                    break;
+                }
+            }
+            for (affine_captures.items) |capture| {
+                const binding = &self.scopes.items[capture.index];
+                if (is_once) {
+                    binding.moved = true;
+                } else if (!(self.in_scoped_callback_arg and
+                    (binding.ty.* == .view or binding.ty.* == .slice or binding.ty.* == .path_borrow or
+                        binding.ty.* == .collection or binding.ty.* == .vec)))
+                {
+                    self.addError(.affine_capture, capture.span, "reusable 'fn' closure cannot capture affine resource; use 'once fn'");
+                }
+            }
+
+            return .{ .ty = try self.allocTy(.{ .fn_ty = .{ .params = ps, .ret = ret, .is_once = is_once } }), .range = null };
         },
         .view_expr => |vw| {
             const prev_sup = self.suppress_index_access;
@@ -2458,7 +2640,17 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             self.suppress_index_access = prev_sup;
 
             const mode = vw.mode orelse .shared;
-            const init_perm: BorrowPerm = if (mode == .exclusive) .reserved else .shared;
+            const is_scalar_field_view = vw.target.* == .field and
+                (target_res.ty.isInteger() != null or target_res.ty.* == .bool or
+                    target_res.ty.* == .f32 or target_res.ty.* == .f64);
+            const is_fixed_collection_view = vw.target.* == .index and
+                self.knownCollectionLength(vw.target.index.target) != null;
+            const init_perm: BorrowPerm = if (mode == .shared)
+                .shared
+            else if (is_scalar_field_view or is_fixed_collection_view)
+                .active_exclusive
+            else
+                .reserved;
 
             const target_resolved = if (vw.target.* == .index)
                 self.resolveAccessRoot(vw.target.index.target)
@@ -2466,6 +2658,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 self.resolveAccessRoot(vw.target);
             const root_name = target_resolved.root_name orelse "";
             if (mode == .exclusive and root_name.len > 0) {
+                if (self.lookupVar(root_name)) |binding| binding.known_variant = null;
                 self.invalidateRootFieldRanges(root_name);
             }
 
@@ -2502,9 +2695,11 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
 
             // Hierarchical view reborrowing: validate parent view mode & suspend parent.
             const parent_view_id = target_resolved.through_view_id;
+            var root_decl_start: ?usize = if (self.lookupVar(root_name)) |owner| owner.decl_span.start else null;
             if (parent_view_id) |pvid| {
                 for (self.active_views.items) |pav| {
                     if (pav.id == pvid) {
+                        root_decl_start = pav.root_decl_start orelse root_decl_start;
                         if (pav.frozen_by != null) {
                             self.addError(.borrow_conflict, vw.span, "cannot reborrow from an already suspended parent view");
                         }
@@ -2519,7 +2714,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             // Detect conflict with currently active views using the 4-state permission lattice + AffineIndex disjointness.
             for (self.active_views.items) |av| {
                 if (!av.active or (av.is_sentinel and av.perm != .shared)) continue;
-                if (parent_view_id != null and av.id == parent_view_id.?) continue;
+                if (self.isViewAncestor(av.id, parent_view_id)) continue;
                 if (std.mem.eql(u8, av.root_name, root_name) and root_name.len > 0) {
                     if (av.index_key != null and idx_key != null) {
                         if (self.accessIndicesDisjoint(av.index_key.?, idx_key.?, true)) continue;
@@ -2545,10 +2740,15 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             if (vw.binding) |bspan| {
                 const bn = bspan.slice(self.source);
                 bname_opt = bn;
+                if (self.lookupVar(bn)) |previous| {
+                    if (previous.view_id != null) {
+                        self.addError(.duplicate_decl, bspan, "cannot shadow a scoped view binding");
+                    }
+                }
                 if (self.blockMentionsIdent(&vw.body, bn)) {
                     early_rel_idx = self.lastUseStmtInBlock(&vw.body, bn);
                 } else {
-                    is_sentinel = true;
+                    is_sentinel = init_perm == .reserved or init_perm == .shared;
                 }
             }
 
@@ -2578,6 +2778,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 .id = vid,
                 .binding_name = bname_opt,
                 .root_name = root_name,
+                .root_decl_start = root_decl_start,
                 .record_idx = ridx,
                 .field_idx = field_idx,
                 .index_key = idx_key,
@@ -2601,6 +2802,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                     }
                 }
                 const elem_target_ty = if (target_res.ty.* == .view) target_res.ty.view.target else target_res.ty;
+                const known_extent = self.knownCollectionLength(vw.target);
                 const view_ty = try self.allocTy(.{ .view = .{
                     .mode = mode,
                     .target = elem_target_ty,
@@ -2621,6 +2823,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                     .view_field_idx = field_idx,
                     .view_index_key = idx_key,
                     .view_is_caller_rooted = target_is_caller_rooted,
+                    .known_collection_len = known_extent,
                 });
             }
 
@@ -2636,7 +2839,9 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 self.active_fork_start = prev_fork_start;
             }
 
+            defer forgetKnownVariants(self);
             for (fk.branches, 0..) |*br, bi| {
+                forgetKnownVariants(self);
                 branch_lists[bi] = .empty;
                 self.current_accesses = &branch_lists[bi];
                 self.active_fork_start = fk.span.start;
@@ -3908,6 +4113,7 @@ pub fn checkCall(
     piped_recv_expr: ?*const ast.Expr,
     expected: ?*const Ty,
 ) std.mem.Allocator.Error!ExprResult {
+    defer forgetKnownVariants(self);
     // Built-in I/O (`println`, `print`, `eprintln`, `eprint` and `io.*` forms).
     if (self.builtinPrintKind(callee)) {
         for (args) |arg| {
@@ -4193,7 +4399,9 @@ pub fn checkCall(
                         self.addError(.type_mismatch, span, "generic receiver type mismatch");
                     }
                 } else {
-                    try self.checkAssignmentValue(span, fsig.params[0], pr);
+                    const lent_byte = fsig.rust_target != null and piped_recv_expr != null and
+                        try self.checkRustByteFieldArgument(piped_recv_expr.?, fsig.params[0], pr.ty);
+                    if (!lent_byte) try self.checkAssignmentValue(span, fsig.params[0], pr);
                 }
             }
         }
@@ -4206,7 +4414,9 @@ pub fn checkCall(
                 const has_free = containsUnresolvedTypeVar(ep_sub, &subst);
                 const pass_expected: ?*const Ty = if (!has_free or (arg.value.* == .lambda and ep_sub.* == .fn_ty)) ep_sub else null;
                 const saved_sc = self.in_scoped_callback_arg;
-                if (arg.value.* == .lambda and !arg.value.lambda.is_once) self.in_scoped_callback_arg = true;
+                if (arg.value.* == .lambda and !arg.value.lambda.is_once) {
+                    self.in_scoped_callback_arg = fsig.ret.* != .fn_ty;
+                }
                 const ar = try self.checkExpr(arg.value, pass_expected);
                 self.in_scoped_callback_arg = saved_sc;
                 const final_ar_ty = if (has_free)
@@ -4248,7 +4458,9 @@ pub fn checkCall(
                 }
             } else {
                 const saved_sc = self.in_scoped_callback_arg;
-                if (arg.value.* == .lambda and !arg.value.lambda.is_once) self.in_scoped_callback_arg = true;
+                if (arg.value.* == .lambda and !arg.value.lambda.is_once) {
+                    self.in_scoped_callback_arg = fsig.ret.* != .fn_ty;
+                }
                 const ar = try self.checkExpr(arg.value, expected_p);
                 self.in_scoped_callback_arg = saved_sc;
                 if (expected_p) |ep| {
@@ -4271,7 +4483,9 @@ pub fn checkCall(
                             }
                         }
                     }
-                    try self.checkAssignmentValue(arg.span, ep, ar);
+                    const lent_byte = fsig.rust_target != null and
+                        try self.checkRustByteFieldArgument(arg.value, ep, ar.ty);
+                    if (!lent_byte) try self.checkAssignmentValue(arg.span, ep, ar);
                 }
             }
         }
@@ -4372,6 +4586,11 @@ pub fn checkCall(
             else
                 null;
             if (ae) |actual| {
+                if (fsig.rust_target != null) {
+                    if (self.expr_types.get(actual)) |actual_ty| {
+                        if (self.rustByteFieldArgument(actual, ep, actual_ty) != null) continue;
+                    }
+                }
                 if (recordOfType(ep) == null) {
                     const is_slice_mut = ep.* == .slice and ep.slice.mutable;
                     const is_view_mut = ep.* == .view and ep.view.mode == .exclusive;
@@ -4545,6 +4764,9 @@ pub fn checkCall(
             }
         }
         return .{ .ty = ft.ret, .range = ft.ret.rangeOf() };
+    }
+    if (callee_res.ty.* != .err) {
+        self.addError(.type_mismatch, callee.getSpan(), "cannot call a non-function value");
     }
 
     for (args) |arg| {

@@ -454,34 +454,107 @@ def compare_production_mir(checker: Path, compiler: Path, sources: Path) -> bool
     return True
 
 
+def write_native_rust_model(source: Path, bridge: Path) -> bool:
+    model = source.with_suffix(".model.json")
+    if not model.is_file():
+        return False
+
+    ident = r"[A-Za-z_][A-Za-z0-9_]*"
+    declarations = re.findall(
+        rf'@external\(rust,\s*"({ident})",\s*"({ident})"\)\s*'
+        rf'(?:pub\s+)?fn\s+{ident}\(([^()]*)\)\s*->\s*\(\)',
+        source.read_text(),
+    )
+    signatures = {(package, symbol): params for package, symbol, params in declarations}
+    modules: dict[str, list[str]] = {}
+    seen = set()
+    for function in json.loads(model.read_text()):
+        target = function["target"]
+        key = (target["package"], target["symbol"])
+        if key not in signatures or key in seen:
+            raise SystemExit(f"{source.name}: native model target has no unique byte-slice declaration")
+        seen.add(key)
+        package, symbol = key
+        param_types = []
+        for param in signatures[key].split(","):
+            match = re.fullmatch(rf"\s*{ident}:\s*\[(mut\s+)?u8\]\s*", param)
+            if not match:
+                raise SystemExit(f"{source.name}: native model requires byte-slice parameters")
+            param_types.append("&mut [u8]" if match[1] else "&[u8]")
+        params = ", ".join(f"arg{index}: {ty}" for index, ty in enumerate(param_types))
+        lines = [f"    pub fn {symbol}({params}) {{"]
+        for access in function["accesses"]:
+            argument, byte = (access["address"][key] for key in ("argument", "byte"))
+            value = access["write"]
+            if not (type(argument) is int and 0 <= argument < len(param_types) and
+                    type(byte) is int and byte >= 0 and
+                    (value is None or type(value) is int and 0 <= value <= 255)):
+                raise SystemExit(f"{source.name}: invalid byte access in native model")
+            place = f"arg{argument}[{byte}]"
+            lines.append(f"        let _ = {place};" if value is None else f"        {place} = {value};")
+        lines.append("    }")
+        modules.setdefault(package, []).extend(lines)
+
+    if seen != signatures.keys():
+        raise SystemExit(f"{source.name}: missing native model for a Rust declaration")
+    bridge.write_text("".join(
+        f"pub mod {package} {{\n" + "\n".join(lines) + "\n}\n"
+        for package, lines in modules.items()
+    ))
+    return True
+
+
 def compare_native(checker: Path, compiler: Path, sources: Path, expected: dict) -> None:
     compiler = compiler.resolve()
     matched_results = 0
     matched_rejections = 0
+    rejected_rust_models = 0
     results = sum(isinstance(verdict, int) for verdict in expected.values())
     with tempfile.TemporaryDirectory(prefix="aethel-native-source-") as directory:
         for name, verdict in sorted(expected.items()):
             accepts = isinstance(verdict, int)
-            process = subprocess.run(
-                [str(compiler), "run" if accepts else "check", str(sources / name)],
-                cwd=directory,
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
+            source = sources / name
+            bridge = Path(directory) / "model.rs"
+            has_model = write_native_rust_model(source, bridge)
+            command = [str(compiler), "run" if accepts or has_model else "check"]
+            if has_model:
+                command.extend(["--rust", str(bridge)])
+            try:
+                process = subprocess.run(
+                    [*command, str(source)],
+                    cwd=directory,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"{name}: native compiler timed out")
+                continue
             if accepts:
                 if process.returncode == verdict and not process.stderr:
                     matched_results += 1
                 else:
                     print(f"{name}: expected native result {verdict}, got exit {process.returncode}")
                     print(process.stderr.rstrip())
-            elif process.returncode != 0 and process.stderr:
+            elif (has_model and verdict == "rustTraceRejected" and process.returncode == 1 and
+                  not process.stdout and re.search(r"^error\[E0594\]:", process.stderr, re.MULTILINE)):
+                matched_rejections += 1
+                rejected_rust_models += 1
+            elif not has_model and process.returncode == 1 and not process.stdout and re.search(
+                rf"^{re.escape(str(source))}:\d+:\d+: error: ",
+                process.stderr,
+                re.MULTILINE,
+            ):
                 matched_rejections += 1
             else:
                 print(f"{name}: reference rejected with {verdict}, native check exited {process.returncode}")
+                if process.stderr:
+                    print(process.stderr.rstrip())
 
     rejections = len(expected) - results
     print(f"Native matched {matched_results}/{results} results and {matched_rejections}/{rejections} rejections")
+    if rejected_rust_models:
+        print(f"Rust rejected {rejected_rust_models} companion model(s) that write through shared slices")
     mir_distinguishes_stores = compare_production_mir(checker, compiler, sources)
     if matched_results != results or matched_rejections != rejections or not mir_distinguishes_stores:
         raise SystemExit(1)

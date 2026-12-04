@@ -294,6 +294,42 @@ test "4. multi-file module_loader, qualified/unqualified imports, diamond dedup,
     try std.testing.expect(cyc_loaded.hasErrors());
 }
 
+test "one-byte Rust slice loans require exclusive access for mutable arguments" {
+    var checked = try analyzeOk(
+        \\@external(rust, "batch", "change")
+        \\pub fn change(value: [mut u8]) -> ()
+        \\type Pair { left: u8, right: u8 }
+        \\fn main() {
+        \\  let mut row = Pair { left: 1, right: 2 };
+        \\  view shared held = row.right {
+        \\    change(row.left);
+        \\    let _ = held;
+        \\  }
+        \\}
+    );
+    defer checked.deinit();
+
+    try expectSemaError(
+        \\@external(rust, "batch", "overlap")
+        \\pub fn overlap(a: [mut u8], b: [u8]) -> ()
+        \\type Pair { value: u8, other: u8 }
+        \\fn main() {
+        \\  let mut row = Pair { value: 1, other: 2 };
+        \\  overlap(row.value, row.value);
+        \\}
+    , .borrow_conflict);
+
+    try expectSemaError(
+        \\@external(rust, "batch", "change")
+        \\pub fn change(value: [mut u8]) -> ()
+        \\type Pair { value: u8, other: u8 }
+        \\fn main() {
+        \\  let row = Pair { value: 1, other: 2 };
+        \\  change(row.value);
+        \\}
+    , .mutability_error);
+}
+
 test "5. Rust FFI slice aliasing, RustOwn single-drop, and C-ABI bridge codegen" {
     // Disjoint half-open &mut slices accepted + mutable->immutable coercion allowed.
     var ok = try analyzeOk(

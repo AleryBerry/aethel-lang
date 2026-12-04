@@ -1,0 +1,19 @@
+@layout(soa)
+type Reading { sample: u8, coordinate: u8, }
+fn main() -> u8 {
+  let mut rows: Collection(Reading) = [
+    Reading { sample: 17, coordinate: 200, },
+    Reading { sample: 29, coordinate: 0, },
+    Reading { sample: 63, coordinate: 0, },
+  ];
+  let tile = rows[0].coordinate;
+  let lane = rows[1].coordinate;
+  if tile == 200 {
+    if lane == 0 {
+      view exclusive selected = rows[tile * 2 + lane..tile * 2 + lane + 1] {
+        selected[0].sample = 77;
+      };
+    } else { };
+  } else { };
+  rows[2].sample
+}

@@ -1,0 +1,11 @@
+type Entry { value: u8, }
+type Stage { Pending(Collection(Entry)), Complete(Collection(Entry)), }
+fn main() -> u8 {
+  let mut stage: Stage = Pending([Entry { value: 26, }]);
+  view shared old = stage as Pending[0][0].value {
+    stage = Complete([Entry { value: 48, }]);
+    let _ = old;
+  };
+  stage = Complete([Entry { value: 63, }]);
+  stage as Complete[0][0].value
+}

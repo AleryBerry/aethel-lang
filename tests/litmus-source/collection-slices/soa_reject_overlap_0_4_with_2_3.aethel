@@ -1,0 +1,17 @@
+@layout(soa)
+type Reading { sample: u8, quality: u8, }
+
+fn main() -> u8 {
+  let mut rows: Collection(Reading) = [
+    Reading { sample: 15, quality: 3, },
+    Reading { sample: 47, quality: 4, },
+    Reading { sample: 81, quality: 5, },
+    Reading { sample: 92, quality: 6, },
+  ];
+  view exclusive destination = rows[0..4] {
+    view exclusive source = rows[2..3] {
+      destination[0].quality = source[0].sample;
+    };
+  };
+  rows[0].quality
+}

@@ -677,31 +677,6 @@ theorem BranchFacts.resolve_sound {facts : BranchFacts ctx} {env : Env ctx}
   | byteInterval _ _ _ => contradiction
   | uint16Interval _ _ _ => contradiction
 
-def BranchFacts.checkArms (facts : BranchFacts ctx) (condition : Term ctx .bool)
-    (yes no : BranchFacts ctx → Bool) : Bool :=
-  let yesFacts := facts.learn condition true
-  let noFacts := facts.learn condition false
-  match facts.resolve condition with
-  | some true => yes yesFacts
-  | some false => no noFacts
-  | none => yes yesFacts && no noFacts
-
-theorem BranchFacts.checkArms_sound {facts : BranchFacts ctx} {env : Env ctx}
-    {condition : Term ctx .bool} {yes no : BranchFacts ctx → Bool} {result : Bool}
-    (valid : facts.Valid env) (evaluated : condition.eval env = result)
-    (checked : facts.checkArms condition yes no = true) :
-    (if result then yes (facts.learn condition true) else no (facts.learn condition false)) = true := by
-  cases found : facts.resolve condition with
-  | none =>
-    have both := Bool.and_eq_true_iff.mp (by simpa only [checkArms, found] using checked)
-    cases result
-    · exact both.2
-    · exact both.1
-  | some known =>
-    have equal := (resolve_sound valid found).symm.trans evaluated
-    subst known
-    cases result <;> simpa [checkArms, found] using checked
-
 private def Guard.bytePeer (guard : Guard ctx) (v : Var ctx .byte) : Option (Var ctx .byte) :=
   match guard with
   | .byteVar left right =>
@@ -851,9 +826,137 @@ private theorem BranchFacts.byteBounds_sound {facts : BranchFacts ctx} {env : En
         ⟨BranchFact.byteInterval_sound (valid head List.mem_cons_self) v,
           ih (fun fact member => valid fact (.tail _ member))⟩
 
+/-- Inclusive upper bounds for nonnegative linear arithmetic over captures. -/
+def BranchFacts.natUpper (facts : BranchFacts ctx) : Term ctx .nat → Option Nat
+  | .nat value => some value
+  | .byteToNat value => some ((facts.byteBounds value).hi - 1)
+  | .natAdd a b => return (← facts.natUpper a) + (← facts.natUpper b)
+  | .natScale factor value => (facts.natUpper value).map (factor * ·)
+  | _ => none
+
+theorem BranchFacts.natUpper_sound {facts : BranchFacts ctx} {env : Env ctx}
+    (valid : facts.Valid env) {term : Term ctx .nat} {upper : Nat}
+    (bounded : facts.natUpper term = some upper) : term.eval env ≤ upper := by
+  cases term with
+  | nat value =>
+    simp only [natUpper, Option.some.injEq] at bounded
+    subst upper
+    exact Nat.le_refl _
+  | byteToNat term =>
+    simp only [natUpper, Option.some.injEq] at bounded
+    subst upper
+    have high := (BranchFacts.byteBounds_sound valid term).2
+    exact Nat.le_sub_one_of_lt high
+  | natAdd a b =>
+    obtain ⟨av, ha, bv, hb, equal⟩ := by
+      simpa only [natUpper, bind, pure, Option.bind_eq_some_iff, Option.some.injEq] using bounded
+    subst upper
+    exact Nat.add_le_add (natUpper_sound valid ha) (natUpper_sound valid hb)
+  | natScale factor term =>
+    rw [natUpper] at bounded
+    obtain ⟨value, hv, equal⟩ := Option.map_eq_some_iff.mp bounded
+    subst upper
+    exact Nat.mul_le_mul_left factor (natUpper_sound valid hv)
+  | var | app | branch | optionCase | encodeStatus => simp [natUpper] at bounded
+termination_by sizeOf term
+
+private def BranchFacts.resolveCondition (facts : BranchFacts ctx) (condition : Term ctx .bool) :
+    Option Bool :=
+  match condition with
+  | .natLt left (.nat limit) => do
+    let upper ← facts.natUpper left
+    if upper < limit then some true else none
+  | _ => facts.resolve condition
+
+private theorem BranchFacts.resolveCondition_sound {facts : BranchFacts ctx} {env : Env ctx}
+    (valid : facts.Valid env) {condition : Term ctx .bool} {result : Bool}
+    (resolved : facts.resolveCondition condition = some result) : condition.eval env = result := by
+  cases condition <;> try exact resolve_sound valid resolved
+  case natLt left right =>
+    cases right <;> try exact resolve_sound valid resolved
+    case nat limit =>
+      obtain ⟨upper, bounded, checked⟩ := Option.bind_eq_some_iff.mp resolved
+      split at checked
+      · rename_i fits
+        cases checked
+        exact decide_eq_true (Nat.lt_of_le_of_lt (BranchFacts.natUpper_sound valid bounded) fits)
+      · cases checked
+
+def BranchFacts.checkArms (facts : BranchFacts ctx) (condition : Term ctx .bool)
+    (yes no : BranchFacts ctx → Bool) : Bool :=
+  let yesFacts := facts.learn condition true
+  let noFacts := facts.learn condition false
+  match facts.resolveCondition condition with
+  | some true => yes yesFacts
+  | some false => no noFacts
+  | none => yes yesFacts && no noFacts
+
+theorem BranchFacts.checkArms_sound {facts : BranchFacts ctx} {env : Env ctx}
+    {condition : Term ctx .bool} {yes no : BranchFacts ctx → Bool} {result : Bool}
+    (valid : facts.Valid env) (evaluated : condition.eval env = result)
+    (checked : facts.checkArms condition yes no = true) :
+    (if result then yes (facts.learn condition true) else no (facts.learn condition false)) = true := by
+  cases found : facts.resolveCondition condition with
+  | none =>
+    have both := Bool.and_eq_true_iff.mp (by simpa only [checkArms, found] using checked)
+    cases result
+    · exact both.2
+    · exact both.1
+  | some known =>
+    have equal := (resolveCondition_sound valid found).symm.trans evaluated
+    subst known
+    cases result <;> simpa [checkArms, found] using checked
+
+private def BranchFacts.natLower (facts : BranchFacts ctx) : Term ctx .nat → Nat
+  | .nat value => value
+  | .byteToNat value => (facts.byteBounds value).lo
+  | .natAdd a b => facts.natLower a + facts.natLower b
+  | .natScale factor value => factor * facts.natLower value
+  | _ => 0
+
+private theorem BranchFacts.natLower_sound {facts : BranchFacts ctx} {env : Env ctx}
+    (valid : facts.Valid env) (term : Term ctx .nat) :
+    facts.natLower term ≤ term.eval env := by
+  cases term with
+  | nat => simp [natLower, Term.eval]
+  | byteToNat value => simpa [natLower, Term.eval] using (BranchFacts.byteBounds_sound valid value).1
+  | natAdd a b =>
+    simpa [natLower, Term.eval] using Nat.add_le_add (natLower_sound valid a) (natLower_sound valid b)
+  | natScale factor value =>
+    simpa [natLower, Term.eval] using Nat.mul_le_mul_left factor (natLower_sound valid value)
+  | var | app | branch | optionCase | encodeStatus => simp [natLower]
+termination_by sizeOf term
+
+private def BranchFacts.byteDispatchBounds (facts : BranchFacts ctx) :
+    Term ctx .byte → Interval
+  | .natToByte value =>
+    match facts.natUpper value with
+    | some upper => if upper < 256 then ⟨facts.natLower value, upper + 1⟩ else allBytes
+    | none => allBytes
+  | operand => facts.byteBounds operand
+
+private theorem BranchFacts.byteDispatchBounds_sound {facts : BranchFacts ctx} {env : Env ctx}
+    (valid : facts.Valid env) (operand : Term ctx .byte) :
+    (facts.byteDispatchBounds operand).Contains (operand.eval env : UInt8).toNat := by
+  cases operand <;> try exact BranchFacts.byteBounds_sound valid _
+  case natToByte value =>
+    cases bounded : facts.natUpper value with
+    | none => exact (by simpa only [byteDispatchBounds, bounded, Term.eval] using
+        allBytes_contains (UInt8.ofNat (value.eval env)))
+    | some upper =>
+      by_cases fits : upper < 256
+      · have upperBound := BranchFacts.natUpper_sound valid bounded
+        have noWrap := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt upperBound fits)
+        simp only [byteDispatchBounds, bounded, fits, ite_true]
+        change facts.natLower value ≤ value.eval env % 256 ∧ value.eval env % 256 < upper + 1
+        rw [noWrap]
+        exact ⟨BranchFacts.natLower_sound valid value, Nat.lt_succ_of_le upperBound⟩
+      · simpa only [byteDispatchBounds, bounded, fits, ite_false] using
+          allBytes_contains ((Term.natToByte value).eval env)
+
 /-- Enumerate only the interval still allowed by the captured byte facts. -/
 def BranchFacts.byteCandidates (facts : BranchFacts ctx) (operand : Term ctx .byte) : List (Fin 256) :=
-  let bounds := facts.byteBounds operand
+  let bounds := facts.byteDispatchBounds operand
   (List.range' bounds.lo (bounds.hi - bounds.lo)).filterMap fun value =>
     if fits : value < 256 then some ⟨value, fits⟩ else none
 
@@ -861,9 +964,9 @@ theorem BranchFacts.byteCandidates_contains {facts : BranchFacts ctx} {env : Env
     (valid : facts.Valid env) (operand : Term ctx .byte) :
     (operand.eval env : UInt8).toFin ∈ facts.byteCandidates operand := by
   let value : UInt8 := operand.eval env
-  have ⟨low, high⟩ := BranchFacts.byteBounds_sound valid operand
-  change (facts.byteBounds operand).lo ≤ value.toNat at low
-  change value.toNat < (facts.byteBounds operand).hi at high
+  have ⟨low, high⟩ := BranchFacts.byteDispatchBounds_sound valid operand
+  change (facts.byteDispatchBounds operand).lo ≤ value.toNat at low
+  change value.toNat < (facts.byteDispatchBounds operand).hi at high
   apply List.mem_filterMap.mpr
   refine ⟨value.toNat, List.mem_range'_1.mpr ⟨low, ?_⟩, ?_⟩
   · omega

@@ -1,3 +1,4 @@
+import Aethel.Borrow.LinearIndexSolver
 import Aethel.Source.SourceVerification
 import Aethel.Borrow.IndexedBorrow
 import Aethel.Layout.DynamicMemory
@@ -8,10 +9,38 @@ open Core Functional Structured CacheLayout Lean
 
 deriving instance ToJson, FromJson for CollectionLayout
 
+structure SliceSummand where
+  operand : ByteOperand String
+  scale : Option UInt8 := none
+  deriving Repr, DecidableEq, ToJson, FromJson
+
 structure SliceEndpoint where
+  first : SliceSummand
+  rest : List SliceSummand := []
+  deriving Repr, DecidableEq
+
+private structure SimpleSliceEndpoint where
   base : ByteOperand String
   offset : Option UInt8
-  deriving Repr, DecidableEq, ToJson, FromJson
+  deriving ToJson, FromJson
+
+instance : ToJson SliceEndpoint where
+  toJson endpoint :=
+    match endpoint.first.scale, endpoint.rest with
+    | none, [] => toJson (⟨endpoint.first.operand, none⟩ : SimpleSliceEndpoint)
+    | none, [⟨.literal offset, none⟩] =>
+      toJson (⟨endpoint.first.operand, some offset⟩ : SimpleSliceEndpoint)
+    | _, _ => Json.mkObj [("first", toJson endpoint.first), ("rest", toJson endpoint.rest)]
+
+instance : FromJson SliceEndpoint where
+  fromJson? value :=
+    match fromJson? (α := SimpleSliceEndpoint) value with
+    | .ok simple =>
+      .ok ⟨⟨simple.base, none⟩, simple.offset.toList.map (fun offset => ⟨.literal offset, none⟩)⟩
+    | .error _ => do
+      let first ← value.getObjValAs? SliceSummand "first"
+      let rest ← value.getObjValAs? (List SliceSummand) "rest"
+      return ⟨first, rest⟩
 
 inductive CollectionPlace where
   | cell (root : String) (index : ByteOperand String) (field : String)
@@ -35,7 +64,7 @@ inductive CollectionInitializer where
   | vector (capacity : UInt8)
   deriving Repr, DecidableEq, ToJson, FromJson
 
-def currentCollectionMIRVersion : Nat := 17
+def currentCollectionMIRVersion : Nat := 18
 
 structure CollectionMIR where
   version : Nat
@@ -50,11 +79,14 @@ structure CollectionMIR where
 
 private def identifierTokens (name : String) : Tokens := [name]
 
-private def SliceEndpoint.tokens (endpoint : SliceEndpoint) : Tokens :=
-  endpoint.base.tokens identifierTokens ++
-    match endpoint.offset with
+private def SliceSummand.tokens (summand : SliceSummand) : Tokens :=
+  summand.operand.tokens identifierTokens ++
+    match summand.scale with
     | none => []
-    | some offset => ["+"] ++ (ByteOperand.literal offset).tokens identifierTokens
+    | some scale => ["*"] ++ (ByteOperand.literal scale).tokens identifierTokens
+
+private def SliceEndpoint.tokens (endpoint : SliceEndpoint) : Tokens :=
+  endpoint.first.tokens ++ endpoint.rest.flatMap (fun term => ["+"] ++ term.tokens)
 
 private def CollectionPlace.tokens : CollectionPlace → Tokens
   | .cell root index field => [root, "["] ++ index.tokens identifierTokens ++ ["]", ".", field]
@@ -101,11 +133,28 @@ def CollectionMIR.tokens (source : CollectionMIR) : Tokens :=
 private def readIndex : Tokens → Except Error (ByteOperand String × Tokens) :=
   parseOperand (readName false)
 
-private def readSliceEndpointTail (base : ByteOperand String) : Tokens → Except Error (SliceEndpoint × Tokens)
-  | "+" :: rest => do
-    let (offset, tail) ← parseByte rest
-    return (⟨base, some offset⟩, tail)
-  | rest => .ok (⟨base, none⟩, rest)
+private def readSliceSummandTail (operand : ByteOperand String) :
+    Tokens → Except Error (SliceSummand × Tokens)
+  | "*" :: rest => do
+    let (scale, tail) ← parseByte rest
+    return (⟨operand, some scale⟩, tail)
+  | rest => .ok (⟨operand, none⟩, rest)
+
+private def readSliceRest (fuel : Nat) (tokens : Tokens) :
+    Except Error (List SliceSummand × Tokens) :=
+  match fuel, tokens with
+  | fuel + 1, "+" :: rest => do
+    let (operand, rest) ← readIndex rest
+    let (summand, rest) ← readSliceSummandTail operand rest
+    let (tail, tokens) ← readSliceRest fuel rest
+    return (summand :: tail, tokens)
+  | _, rest => .ok ([], rest)
+
+private def readSliceEndpointTail (base : ByteOperand String) (tokens : Tokens) :
+    Except Error (SliceEndpoint × Tokens) := do
+  let (first, rest) ← readSliceSummandTail base tokens
+  let (tail, rest) ← readSliceRest rest.length rest
+  return (⟨first, tail⟩, rest)
 
 private def readCollectionPlace (input : Tokens) : Except Error (CollectionPlace × Tokens) := do
   let (name, rest) ← readName false input
@@ -119,7 +168,7 @@ private def readCollectionPlace (input : Tokens) : Except Error (CollectionPlace
       let (stop, rest) ← readSliceEndpointTail base rest
       return (.slice name first stop, ← expect ["]"] rest)
     | _ =>
-      if first.offset.isSome then throw (.syntax "slice range")
+      if first.first.scale.isSome || !first.rest.isEmpty then throw (.syntax "slice range")
       let (field, rest) ← readName false (← expect ["]", "."] rest)
       return (.cell name index field, rest)
   | _ => return (.binding name, rest)
@@ -375,33 +424,88 @@ private theorem CollectionScope.index_sound {scope : CollectionScope ctx} {opera
         have same : value = captured := by simpa [index, lookedUp] using found
         exact same ▸ .captured lookedUp
 
-inductive CollectionEndpointAt (scope : CollectionScope ctx) (env : Env ctx) :
-    SliceEndpoint → UInt8 → Prop where
-  | captured : CollectionIndexAt scope env endpoint.base base →
-      value.toNat = base.toNat + (endpoint.offset.getD 0).toNat →
-      CollectionEndpointAt scope env endpoint value
+/-- Source evaluation resolves each capture separately and forms a natural sum.
+Narrowing is admitted only when that mathematical result fits in a byte. -/
+inductive CollectionSumAt (scope : CollectionScope ctx) (env : Env ctx) :
+    List SliceSummand → Nat → Prop where
+  | nil : CollectionSumAt scope env [] 0
+  | cons : CollectionIndexAt scope env term.operand value →
+      CollectionSumAt scope env terms sum →
+      CollectionSumAt scope env (term :: terms) ((term.scale.getD 1).toNat * value.toNat + sum)
 
-private def SliceEndpoint.dispatch (endpoint : SliceEndpoint) (base : CapturedByte ctx)
-    (arm : UInt8 → Code ctx) : Code ctx :=
-  Code.dispatchByte base.term fun index =>
-    let value := index.val + (endpoint.offset.getD 0).toNat
-    if value < 256 then arm (UInt8.ofNat value) else .unreachable
+def CollectionEndpointAt (scope : CollectionScope ctx) (env : Env ctx)
+    (endpoint : SliceEndpoint) (value : UInt8) : Prop :=
+  CollectionSumAt scope env (endpoint.first :: endpoint.rest) value.toNat
+
+private def lowerSliceSum (scope : CollectionScope ctx) :
+    List SliceSummand → Except Error (Term ctx .nat)
+  | [] => .ok (.nat 0)
+  | term :: rest => do
+    let captured ← scope.index term.operand
+    let tail ← lowerSliceSum scope rest
+    return .natAdd (.natScale (term.scale.getD 1).toNat (.byteToNat captured.term)) tail
+
+private theorem lowerSliceSum_sound {scope : CollectionScope ctx} {terms : List SliceSummand}
+    {code : Term ctx .nat} (lowered : lowerSliceSum scope terms = .ok code) (env : Env ctx) :
+    CollectionSumAt scope env terms (code.eval env) := by
+  induction terms generalizing code with
+  | nil =>
+    cases lowered
+    exact .nil
+  | cons term rest ih =>
+    cases captured : scope.index term.operand with
+    | error err => simp [lowerSliceSum, captured, bind, Except.bind] at lowered
+    | ok value =>
+      cases tail : lowerSliceSum scope rest with
+      | error err => simp [lowerSliceSum, captured, tail, bind, Except.bind] at lowered
+      | ok sum =>
+        simp only [lowerSliceSum, captured, tail, bind, Except.bind, pure, Except.pure,
+          Except.ok.injEq] at lowered
+        subst code
+        exact .cons (scope.index_sound captured env) (ih tail)
+
+private def SliceEndpoint.lower (endpoint : SliceEndpoint) (scope : CollectionScope ctx) :
+    Except Error (Term ctx .nat) :=
+  lowerSliceSum scope (endpoint.first :: endpoint.rest)
+
+/-- A direct capture keeps its identity so selecting a byte refines later
+endpoints that use the same capture. -/
+private def SliceEndpoint.selector (sum : Term ctx .nat) : Term ctx .byte :=
+  match sum with
+  | .natAdd (.natScale 1 (.byteToNat value)) (.nat 0) => value
+  | _ => .natToByte sum
+
+private theorem SliceEndpoint.selector_eval (sum : Term ctx .nat) (env : Env ctx) :
+    (selector sum).eval env = (Term.natToByte sum).eval env := by
+  unfold selector
+  split
+  · simp [Term.eval]
+  · rfl
+
+private def SliceEndpoint.dispatch (sum : Term ctx .nat) (arm : UInt8 → Code ctx) : Code ctx :=
+  .branch (.natLt sum (.nat 256)) (Code.dispatchByte (selector sum) fun index =>
+    arm (UInt8.ofNat index.val)) .unreachable
 
 theorem SliceEndpoint.dispatch_executes {endpoint : SliceEndpoint} {scope : CollectionScope ctx}
-    {base : CapturedByte ctx} {arm : UInt8 → Code ctx} {env : Env ctx} {state final : State}
-    {steps : Program} (captured : scope.index endpoint.base = .ok base)
-    (ran : Structured.Executes env state (endpoint.dispatch base arm) steps final) :
+    {sum : Term ctx .nat} {arm : UInt8 → Code ctx} {env : Env ctx} {state final : State}
+    {steps : Program} (lowered : endpoint.lower scope = .ok sum)
+    (ran : Structured.Executes env state (SliceEndpoint.dispatch sum arm) steps final) :
     ∃ value, CollectionEndpointAt scope env endpoint value ∧
       Structured.Executes env state (arm value) steps final := by
-  have selected := Code.dispatchByte_correct.mp ran
-  let value := (base.term.eval env : UInt8).toNat + (endpoint.offset.getD 0).toNat
-  change Structured.Executes env state
-    (if value < 256 then arm (UInt8.ofNat value) else .unreachable) steps final at selected
-  by_cases fits : value < 256
-  · simp only [fits, ↓reduceIte] at selected
-    exact ⟨UInt8.ofNat value, .captured (scope.index_sound captured env) (Nat.mod_eq_of_lt fits), selected⟩
-  · simp only [fits, ↓reduceIte] at selected
-    cases selected
+  cases ran with
+  | branchTrue guard selected =>
+    have ranArm := Code.dispatchByte_correct.mp selected
+    rw [selector_eval] at ranArm
+    have exactValue := Term.eval_natToByte_exact guard.agrees
+    refine ⟨UInt8.ofNat (sum.eval env), ?_, ?_⟩
+    · change CollectionSumAt scope env (endpoint.first :: endpoint.rest)
+          (UInt8.ofNat (sum.eval env)).toNat
+      rw [← show sum.eval env = (UInt8.ofNat (sum.eval env)).toNat from exactValue.symm]
+      exact lowerSliceSum_sound lowered env
+    · change Structured.Executes env state
+        (arm (UInt8.ofNat ((UInt8.ofNat (sum.eval env)).toNat))) steps final at ranArm
+      exact exactValue ▸ ranArm
+  | branchFalse _ unreachable => cases unreachable
 
 private def checkedArm : Except Error (Code ctx) → Code ctx
   | .ok code => code
@@ -1005,10 +1109,10 @@ private def lowerCollectionBlock (mir : CollectionMIR) (valid : mir.layout.Valid
         fun inner storage locals => lowerCollectionBlock mir valid next storage inner (locals.retain scope.length) depth tail
     | .slice root first stop =>
       if root ≠ mir.root then throw (.unknownBinding root)
-      let firstBase ← scope.index first.base
-      let stopBase ← scope.index stop.base
-      return first.dispatch firstBase fun firstValue =>
-        stop.dispatch stopBase fun stopValue => checkedArm (do
+      let firstBase ← first.lower scope
+      let stopBase ← stop.lower scope
+      return SliceEndpoint.dispatch firstBase fun firstValue =>
+        SliceEndpoint.dispatch stopBase fun stopValue => checkedArm (do
           if ¬ (firstValue.toNat ≤ stopValue.toNat ∧ stopValue.toNat ≤ storage.length) then
             throw .resourceConflict
           let slice := CollectionSlice.ofEndpoints firstValue stopValue depth mode
@@ -1288,10 +1392,10 @@ theorem lowerCollectionBlock_executes (mir : CollectionMIR) (valid : mir.layout.
           · simp [lowerCollectionBlock, found, allowed, bind, Except.bind] at lowered
     | slice root first stop =>
       by_cases owns : root = mir.root
-      · cases firstCode : scope.index first.base with
+      · cases firstCode : first.lower scope with
         | error err => simp [lowerCollectionBlock, owns, firstCode, bind, Except.bind] at lowered
         | ok firstBase =>
-          cases stopCode : scope.index stop.base with
+          cases stopCode : stop.lower scope with
           | error err => simp [lowerCollectionBlock, owns, firstCode, stopCode, bind, Except.bind] at lowered
           | ok stopBase =>
             simp only [lowerCollectionBlock, owns, ne_eq, not_true_eq_false, ↓reduceIte,

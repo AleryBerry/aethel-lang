@@ -111,16 +111,6 @@ pub const Emitter = struct {
         try self.emitIdent(name);
     }
 
-    pub fn bindOwnedScopeVar(self: *Emitter, name: []const u8, ty: ?*const sema.Ty, is_mut: bool, has_moved_flag: bool) void {
-        self.scope_vars.append(self.alloc, .{
-            .name = name,
-            .ty = ty,
-            .is_mut = is_mut,
-            .is_owned_dyn = true,
-            .has_moved_flag = has_moved_flag,
-        }) catch {};
-    }
-
     pub fn isOwnedDynamicTy(ty: ?*const sema.Ty) bool {
         const t = ty orelse return false;
         return switch (t.*) {
@@ -431,30 +421,36 @@ pub const Emitter = struct {
             \\    const Args = if (is_empty) void else std.meta.ArgsTuple(@typeInfo(FnPtr).pointer.child);
             \\    return struct {
             \\        ctx: [128]u8 align(16) = std.mem.zeroes([128]u8),
+            \\        large_ctx: ?*const anyopaque = null,
             \\        call_ptr: *const fn (*const anyopaque, Args) Ret,
             \\
-            \\        pub fn from(val: anytype) @This() {
+            \\        pub fn from(value: anytype) @This() {
+            \\            const val = if (@typeInfo(@TypeOf(value)) == .@"fn") &value else value;
             \\            const V = @TypeOf(val);
             \\            if (@typeInfo(V) == .@"struct" and @hasDecl(V, "invoke")) return val;
-            \\            var out: @This() = undefined;
-            \\            out.ctx = std.mem.zeroes([128]u8);
+            \\            var out: @This() = .{ .call_ptr = undefined };
+            \\            const size = @sizeOf(V);
+            \\            if (size > out.ctx.len or @alignOf(V) > @alignOf(@This())) {
+            \\                const stored = aethel_raw_arena.create(V) catch @panic("could not allocate closure context");
+            \\                stored.* = val;
+            \\                out.large_ctx = stored;
+            \\            } else if (size != 0) {
+            \\                @memcpy(out.ctx[0..size], std.mem.asBytes(&val));
+            \\            }
             \\            if (@typeInfo(V) == .@"struct" and @hasDecl(V, "call")) {
-            \\                const sz = @sizeOf(V);
-            \\                if (sz > 0) @memcpy(out.ctx[0..sz], std.mem.asBytes(&val));
             \\                out.call_ptr = &(struct {
             \\                    fn thunk(raw: *const anyopaque, args: Args) Ret {
             \\                        const ptr: *const V = @ptrCast(@alignCast(raw));
-            \\                        if (is_void_arg) return ptr.call({});
+            \\                        if (is_empty and @typeInfo(@TypeOf(V.call)).@"fn".param_types.len == 2) return ptr.call({});
             \\                        if (is_empty) return ptr.call();
             \\                        return @call(.auto, V.call, .{ptr.*} ++ args);
             \\                    }
             \\                }).thunk;
             \\            } else {
-            \\                @memcpy(out.ctx[0..@sizeOf(V)], std.mem.asBytes(&val));
             \\                out.call_ptr = &(struct {
             \\                    fn thunk(raw: *const anyopaque, args: Args) Ret {
             \\                        const fptr: *const V = @ptrCast(@alignCast(raw));
-            \\                        if (is_void_arg) return fptr.*({});
+            \\                        if (is_empty and @typeInfo(@typeInfo(V).pointer.child).@"fn".param_types.len == 1) return fptr.*({});
             \\                        if (is_empty) return fptr.*();
             \\                        return @call(.auto, fptr.*, args);
             \\                    }
@@ -464,8 +460,9 @@ pub const Emitter = struct {
             \\        }
             \\
             \\        pub fn invoke(self: @This(), args: anytype) Ret {
-            \\            if (is_empty) return self.call_ptr(&self.ctx, {});
-            \\            return self.call_ptr(&self.ctx, args);
+            \\            const raw: *const anyopaque = self.large_ctx orelse @ptrCast(&self.ctx);
+            \\            if (is_empty) return self.call_ptr(raw, {});
+            \\            return self.call_ptr(raw, args);
             \\        }
             \\    };
             \\}
@@ -1540,6 +1537,15 @@ pub const Emitter = struct {
         const wrap_noalias = !is_main and mut_slice_count >= 1 and !has_fn_param and !has_owned_param and
             (cf == null or (cf.?.type_params.len == 0 and cf.?.hkt_params.len == 0 and cf.?.constraint_count == 0));
 
+        const param_names = self.alloc.alloc([]const u8, fd.params.len) catch return error.WriteFailed;
+        for (fd.params, param_names) |param, *name| {
+            const source_name = self.sourceOf(param.name);
+            name.* = if (self.findCheckedFn(source_name) != null)
+                std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ source_name, self.nextLabel() }) catch return error.WriteFailed
+            else
+                source_name;
+        }
+
         var fn_sig_rest: Io.Writer.Allocating = .init(self.alloc);
         const fn_outer_w = self.w;
         self.w = &fn_sig_rest.writer;
@@ -1556,7 +1562,7 @@ pub const Emitter = struct {
             } else if (is_mut_by_val) {
                 try self.w.print("__param_{s}", .{pname});
             } else {
-                try self.emitIdent(pname);
+                try self.emitIdent(param_names[pi]);
             }
             try self.w.writeAll(": ");
             if (pty != null and pty.?.* == .fn_ty) {
@@ -1602,15 +1608,18 @@ pub const Emitter = struct {
             const has_mv = is_owned and self.stmtsMayMoveIdent(fd.body.stmts, fd.body.tail, pname);
             const is_mut_by_val = (p.mutable or has_mv) and !(pty != null and isPointerType(pty.?));
             const is_var_or_ptr = is_mut_by_val or (pty != null and isPointerType(pty.?));
-            if (is_owned) {
-                self.bindOwnedScopeVar(pname, pty, is_var_or_ptr, has_mv);
-            } else {
-                self.bindScopeVar(pname, pty, is_var_or_ptr);
-            }
+            self.scope_vars.append(self.alloc, .{
+                .name = pname,
+                .zig_name = param_names[pi],
+                .ty = pty,
+                .is_mut = is_var_or_ptr,
+                .is_owned_dyn = is_owned,
+                .has_moved_flag = has_mv,
+            }) catch return error.WriteFailed;
             if (is_mut_by_val) {
                 try self.writeIndent();
                 try self.w.writeAll("var ");
-                try self.emitIdent(pname);
+                try self.emitIdent(param_names[pi]);
                 if (pty != null and pty.?.* != .fn_ty) {
                     try self.w.writeAll(": ");
                     try self.emitTy(pty.?);
@@ -1621,19 +1630,19 @@ pub const Emitter = struct {
                 if (!has_mv and !self.blockMutatesOrBorrowsIdent(&fd.body, pname)) {
                     try self.writeIndent();
                     try self.w.writeAll("_ = &");
-                    try self.emitIdent(pname);
+                    try self.emitIdent(param_names[pi]);
                     try self.w.writeAll(";\n");
                 }
             } else if (!is_owned and !self.blockMentionsIdent(&fd.body, pname)) {
                 try self.writeIndent();
                 try self.w.writeAll("_ = ");
-                try self.emitIdent(pname);
+                try self.emitIdent(param_names[pi]);
                 try self.w.writeAll(";\n");
             }
             if (is_owned) {
                 try self.writeIndent();
                 try self.w.writeAll("defer ");
-                try self.emitIdent(pname);
+                try self.emitIdent(param_names[pi]);
                 try self.w.writeAll(".deinit();\n");
             }
         }
@@ -1691,7 +1700,7 @@ pub const Emitter = struct {
                     const prev_w = self.w;
                     var na_pbuf: Io.Writer.Allocating = .init(self.alloc);
                     self.w = &na_pbuf.writer;
-                    try self.emitIdent(pname);
+                    try self.emitIdent(param_names[pi]);
                     self.w = prev_w;
                     const p_id = na_pbuf.written();
                     const is_owned = isOwnedDynamicTy(pty);
@@ -1738,7 +1747,7 @@ pub const Emitter = struct {
                     const prev_w = self.w;
                     var sl_id_buf: Io.Writer.Allocating = .init(self.alloc);
                     self.w = &sl_id_buf.writer;
-                    try self.emitIdent(pname);
+                    try self.emitIdent(param_names[pi]);
                     try self.w.writeAll(": ");
                     try self.emitTy(pty.?);
                     self.w = prev_w;

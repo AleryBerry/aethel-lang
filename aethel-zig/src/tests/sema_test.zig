@@ -178,8 +178,9 @@ test "4. layout synthesis: FFD packing ([i7, u5, u3, u1]=2B), i24 ABI, and co-bo
         \\fn touch_both(mut fl: Flags) {
         \\  view exclusive va = fl.flag_a {
         \\    view exclusive vb = fl.flag_b {
-        \\      fl.flag_b = 1
+        \\      vb = 1
         \\    }
+        \\    let _ = va
         \\  }
         \\}
     );
@@ -207,7 +208,94 @@ test "5. Benton LNL affine ownership catches use-after-move" {
     , .use_after_move);
 }
 
+test "explicit record moves do not retire owners in sibling or unreachable branches" {
+    var checked = try analyzeOk(
+        \\type Pair { left: u8, right: u8 }
+        \\fn choose(flag: bool) -> u8 {
+        \\  let owner = Pair { left: 42, right: 11 };
+        \\  if flag {
+        \\    let moved = move owner;
+        \\    moved.left
+        \\  } else {
+        \\    let owner: u8 = 4;
+        \\    owner
+        \\  }
+        \\}
+        \\fn keep() -> u8 {
+        \\  let owner = Pair { left: 42, right: 11 };
+        \\  if false { let _ = move owner; };
+        \\  owner.left
+        \\}
+    ,);
+    defer checked.deinit();
+}
+
+test "a shadowing scalar cannot be called as the top-level function" {
+    try expectSemaError(
+        \\fn target() -> u8 { 1 }
+        \\fn main() -> u8 {
+        \\  let target: u8 = 2;
+        \\  target()
+        \\}
+    , .type_mismatch);
+}
+
+test "byte countdown cannot decrease a shadow of the measured binding" {
+    try expectSemaError(
+        \\type Meter { remaining: u8 }
+        \\fn main() -> u8 {
+        \\  let mut meter = Meter { remaining: 5 };
+        \\  while meter.remaining > 0 decreases meter.remaining {
+        \\    let mut meter = Meter { remaining: 1 };
+        \\    meter.remaining = meter.remaining -| 1;
+        \\  }
+        \\  meter.remaining
+        \\}
+    , .termination_error);
+}
+
+test "case result cannot carry a callback borrowing an arm local" {
+    try expectSemaError(
+        \\fn main() -> u8 {
+        \\  let result = Ok(7): Result(u8, bool);
+        \\  let callback = case result {
+        \\    Ok(value) -> {
+        \\      let mut count = value;
+        \\      fn() -> u8 { count = count +| 1; count }
+        \\    }
+        \\    Err(_) -> fn() -> u8 { 0 }
+        \\  };
+        \\  callback()
+        \\}
+    , .affine_capture);
+}
+
+test "fixed collection length guards a captured index" {
+    var checked = try analyzeOk(
+        \\@layout(soa)
+        \\type Cell { value: u8, next: u8 }
+        \\fn main() -> u8 {
+        \\  let cells: Collection(Cell) = [Cell { value: 44, next: 0 }, Cell { value: 94, next: 0 }];
+        \\  let index = cells[0].next;
+        \\  if index < cells.len { cells[index].value } else { 0 }
+        \\}
+    );
+    defer checked.deinit();
+}
+
 test "6. path-scoped borrow enforcement (~>.{...}) and active view conflict detection" {
+    try expectSemaError(
+        \\type Row { first: u8, second: u8 }
+        \\fn read(rows: Collection(Row) ~>.{first}) -> u8 {
+        \\  let mut result: u8 = 0;
+        \\  for row in rows {
+        \\    let alias = row;
+        \\    result = alias.second;
+        \\  }
+        \\  result
+        \\}
+    , .unauthorized_field_access);
+
     try expectSemaError(
         \\type Entity {
         \\  pos: u32,

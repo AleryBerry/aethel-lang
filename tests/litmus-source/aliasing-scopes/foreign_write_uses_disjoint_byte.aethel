@@ -1,0 +1,9 @@
+@external(rust, "telemetry", "update")
+pub fn update(output: [mut u8], input: [u8]) -> ()
+
+type Packet { input: u8, output: u8, }
+fn main() -> u8 {
+  let mut packet = Packet { input: 19, output: 4, };
+  update(packet.output, packet.input);
+  packet.output
+}

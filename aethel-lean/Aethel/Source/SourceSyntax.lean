@@ -42,6 +42,7 @@ inductive Body where
   | call (name argument : String) (next : Body)
   | scopedCall (name : String) (callback next : Body)
   | bindView (binding callee argument : String) (inside : Body)
+  | bindViewMany (binding callee first : String) (additional : List String) (inside : Body)
   | fork (tasks : List SourceTask) (next : Body)
 
 private def SourcePlace.viewUses : SourcePlace → List String
@@ -67,12 +68,24 @@ def Body.viewUses : Body → List String
   | .view _ _ target body next => target.viewUses ++ body.viewUses ++ next.viewUses
   | .countdown _ _ _ _ body next => body.viewUses ++ next.viewUses
   | .scopedCall _ callback next => callback.viewUses ++ next.viewUses
-  | .call _ _ next | .bindView _ _ _ next | .fork _ next => next.viewUses
+  | .call _ _ next | .bindView _ _ _ next | .bindViewMany _ _ _ _ next | .fork _ next => next.viewUses
+
+inductive ViewResult where
+  | field (path : FieldPath)
+  | branch (guard : FieldPath) (comparison : Comparison) (right : ByteOperand FieldPath)
+      (yes no : ViewResult)
 
 inductive HelperResult where
   | unit
   | byte (field : FieldPath)
   | view (mode : AccessMode) (field : FieldPath)
+  | viewIf (mode : AccessMode) (guard : FieldPath) (comparison : Comparison)
+      (right : ByteOperand FieldPath) (yes no : FieldPath)
+  | viewTree (mode : AccessMode) (result : ViewResult)
+
+structure RecordParameter where
+  name : String
+  paths : List String
 
 structure Helper where
   name : String
@@ -80,6 +93,11 @@ structure Helper where
   paths : List String
   body : Body
   result : HelperResult
+  additionalParameters : List RecordParameter := []
+
+structure SourceRecordInitializer where
+  name : String
+  fields : List (String × UInt8)
 
 structure Source where
   record : String
@@ -90,6 +108,7 @@ structure Source where
   body : Body
   result : FieldPath
   scopedHelpers : List ScopedHelper
+  additionalRecords : List SourceRecordInitializer := []
 
 def ownerAfter (owner : String) : List OwnerMove → String
   | [] => owner
@@ -201,6 +220,9 @@ private def Body.tokens : Body → List String
     [name, "(", "fn", "(", ")", "{"] ++ callback.tokens ++ ["}", ")", ";"] ++ next.tokens
   | .bindView binding callee argument inside =>
     ["let", binding, "=", callee, "(", argument, ")", ";"] ++ inside.tokens
+  | .bindViewMany binding callee first additional inside =>
+    ["let", binding, "=", callee, "("] ++ List.intersperse "," (first :: additional) ++ [")", ";"] ++
+      inside.tokens
   | .fork tasks next =>
     ["fork", "{"] ++ tasks.flatMap (fun task => ["{"] ++ task.tokens ++ ["}"]) ++
       ["}", "join", ";"] ++ next.tokens
@@ -219,7 +241,7 @@ binding keeps its entire lexical continuation together. -/
 private def Body.head (body : Body) : Option (Body.Head body) := by
   cases body
   case done => exact none
-  case bindView => exact none
+  case bindView | bindViewMany => exact none
   case' discard place next => refine some ⟨next, .discard place, rfl, ?_, ?_, ?_, ?_⟩
   case' assign path value next => refine some ⟨next, .assign path value, rfl, ?_, ?_, ?_, ?_⟩
   case' copy path source next => refine some ⟨next, .copy path source, rfl, ?_, ?_, ?_, ?_⟩
@@ -304,16 +326,30 @@ def Body.loanWindow (name : String) (body : Body) : Body.LoanWindow name body :=
 private def HelperResult.signatureTokens : HelperResult → List String
   | .unit => []
   | .byte _ => ["->", "u8"]
-  | .view mode _ => ["->", "View", "(", "u8", ",", modeTypeToken mode, ")"]
+  | .view mode _ | .viewIf mode _ _ _ _ _ | .viewTree mode _ => ["->", "View", "(", "u8", ",", modeTypeToken mode, ")"]
+
+private def ViewResult.tokens : ViewResult → List String
+  | .field path => path.tokens
+  | .branch guard comparison right yes no =>
+    ["if"] ++ guard.tokens ++ [comparisonToken comparison] ++ right.tokens FieldPath.tokens ++
+      ["{"] ++ yes.tokens ++ ["}", "else", "{"] ++ no.tokens ++ ["}"]
 
 private def HelperResult.valueTokens : HelperResult → List String
   | .unit => []
   | .byte field | .view _ field => field.tokens
+  | .viewIf _ guard comparison right yes no =>
+    ["return", "if"] ++ guard.tokens ++ [comparisonToken comparison] ++
+      right.tokens FieldPath.tokens ++ ["{"] ++ yes.tokens ++ ["}", "else", "{"] ++ no.tokens ++ ["}"]
+
+  | .viewTree _ result => "return" :: result.tokens
+
+private def RecordParameter.tokens (record : String) (parameter : RecordParameter) : List String :=
+  [parameter.name, ":", record, "~>", ".", "{"] ++ List.intersperse "," parameter.paths ++ ["}"]
 
 private def Helper.tokens (record : String) (helper : Helper) : List String :=
-  ["fn", helper.name, "(", helper.parameter, ":", record, "~>", ".", "{"] ++
-    List.intersperse "," helper.paths ++ ["}", ")"] ++ helper.result.signatureTokens ++ ["{"] ++
-    helper.body.tokens ++ helper.result.valueTokens ++ ["}"]
+  let parameters := (⟨helper.parameter, helper.paths⟩ : RecordParameter) :: helper.additionalParameters
+  ["fn", helper.name, "("] ++ (List.intersperse [","] (parameters.map (RecordParameter.tokens record))).flatten ++
+    [")"] ++ helper.result.signatureTokens ++ ["{"] ++ helper.body.tokens ++ helper.result.valueTokens ++ ["}"]
 
 private def scopedCallbackType : List String := ["fn", "(", ")", "->", "(", ")"]
 
@@ -335,6 +371,8 @@ def Source.tokensWithCallTrailer (source : Source) (trailer : List String) : Lis
     source.scopedHelpers.flatMap ScopedHelper.tokens ++
     source.functions.flatMap (Helper.tokens source.record) ++
     byteMainPrefix ++ ["let", "mut", source.root, "="] ++ recordLiteralTokens source.record source.fields ++ [";"] ++
+    source.additionalRecords.flatMap (fun entry =>
+      ["let", "mut", entry.name, "="] ++ recordLiteralTokens source.record entry.fields ++ [";"]) ++
     source.moves.flatMap (fun move => ["let", "mut", move.toName, "=", "move", move.fromName, ";"]) ++
     source.body.tokens ++ trailer ++ source.result.tokens ++ ["}"]
 
@@ -470,6 +508,13 @@ private def parseTasks : Nat → Tokens → Except Error (List SourceTask × Tok
     return (task :: tail, rest)
   | _, _ => .error (.syntax "fork task block or }")
 
+private def parseCallArguments : Nat → Tokens → Except Error (List String × Tokens)
+  | fuel + 1, "," :: input => do
+    let (argument, rest) ← readName false input
+    let (tail, rest) ← parseCallArguments fuel rest
+    return (argument :: tail, rest)
+  | _, rest => return ([], rest)
+
 private def parseBody : Nat → Tokens → Except Error (Body × Tokens)
   | 0, _ => .error (.syntax "end of block")
   | fuel + 1, input =>
@@ -478,12 +523,15 @@ private def parseBody : Nat → Tokens → Except Error (Body × Tokens)
       let (place, rest) ← parsePlace rest
       let (next, rest) ← parseBody fuel (← expect [";"] rest)
       return (.discard place next, rest)
-    | "let" :: binding :: "=" :: callee :: "(" :: argument :: ")" :: ";" :: rest => do
+    | "let" :: binding :: "=" :: callee :: "(" :: arguments => do
       let (binding, _) ← readName false [binding]
       let (callee, _) ← readName false [callee]
-      let (argument, _) ← readName false [argument]
-      let (inside, rest) ← parseBody fuel rest
-      return (.bindView binding callee argument inside, rest)
+      let (first, rest) ← readName false arguments
+      let (additional, rest) ← parseCallArguments fuel rest
+      let (inside, rest) ← parseBody fuel (← expect [")", ";"] rest)
+      match additional with
+      | [] => return (.bindView binding callee first inside, rest)
+      | _ :: _ => return (.bindViewMany binding callee first additional inside, rest)
     | "view" :: rest => do
       let (mode, rest) ← parseMode rest
       let (name, rest) ← readName false rest
@@ -593,30 +641,79 @@ private def parseScopedHelpers (bound : Nat) : Nat → Tokens → Except Error (
     return (⟨name, parameter, invocations, returned⟩ :: tail, rest)
   | _, rest => .ok ([], rest)
 
+private def parseViewTree : Nat → Tokens → Except Error (ViewResult × Tokens)
+  | 0, _ => .error (.syntax "view return expression")
+  | fuel + 1, "if" :: rest => do
+    let (guard, rest) ← parseField rest
+    let (comparison, rest) ← parseComparison rest
+    let (right, rest) ← parseOperand parseField rest
+    let (yes, rest) ← parseViewTree fuel (← expect ["{"] rest)
+    let (no, rest) ← parseViewTree fuel (← expect ["}", "else", "{"] rest)
+    return (.branch guard comparison right yes no, ← expect ["}"] rest)
+  | _ + 1, rest => do
+    let (field, rest) ← parseField rest
+    return (.field field, rest)
+
+private def parseViewResult (mode : AccessMode) : Tokens → Except Error (HelperResult × Tokens)
+  | "return" :: input@("if" :: _) => do
+    let (result, rest) ← parseViewTree input.length input
+    match result with
+    | .branch guard comparison right (.field yes) (.field no) =>
+      return (.viewIf mode guard comparison right yes no, rest)
+    | _ => return (.viewTree mode result, rest)
+  | rest => do
+    let (field, rest) ← parseField rest
+    return (.view mode field, rest)
+
+private def parseRecordParameter (record : String) (bound : Nat)
+    (input : Tokens) : Except Error (RecordParameter × Tokens) := do
+  let (name, rest) ← readName false input
+  let (paths, rest) ← parsePaths bound (← expect [":", record, "~>", ".", "{"] rest)
+  return (⟨name, paths⟩, rest)
+
+private def parseAdditionalParameters (record : String) (bound : Nat) :
+    Nat → Tokens → Except Error (List RecordParameter × Tokens)
+  | fuel + 1, "," :: input => do
+    let (parameter, rest) ← parseRecordParameter record bound input
+    let (remaining, rest) ← parseAdditionalParameters record bound fuel rest
+    return (parameter :: remaining, rest)
+  | _, rest => return ([], rest)
+
 private def parseHelpers (record : String) (bound : Nat) :
     Nat → Tokens → Except Error (List Helper × Tokens)
   | _, "fn" :: "main" :: rest => .ok ([], "fn" :: "main" :: rest)
   | 0, _ => .error (.syntax "fn main")
   | fuel + 1, input => do
     let (name, rest) ← readName false (← expect ["fn"] input)
-    let (parameter, rest) ← readName false (← expect ["("] rest)
-    let (paths, rest) ← parsePaths bound (← expect [":", record, "~>", ".", "{"] rest)
+    let (parameter, rest) ← parseRecordParameter record bound (← expect ["("] rest)
+    let (additional, rest) ← parseAdditionalParameters record bound bound rest
     let rest ← expect [")"] rest
-    let (resultKind, rest) ← match rest with
-      | "->" :: "u8" :: more => pure (some HelperResult.byte, more)
+    let (resultKind, rest) : Option (Tokens → Except Error (HelperResult × Tokens)) × Tokens ← match rest with
+      | "->" :: "u8" :: more => pure (some (fun rest => do
+          let (field, rest) ← parseField rest
+          return (HelperResult.byte field, rest)), more)
       | "->" :: "View" :: "(" :: "u8" :: "," :: mode :: ")" :: more =>
         match mode with
-        | "Shared" => pure (some (HelperResult.view .shared), more)
-        | "Exclusive" => pure (some (HelperResult.view .exclusive), more)
+        | "Shared" => pure (some (parseViewResult .shared), more)
+        | "Exclusive" => pure (some (parseViewResult .exclusive), more)
         | _ => throw (.syntax "Shared or Exclusive")
       | more => pure (none, more)
     let (body, rest) ← parseBody bound (← expect ["{"] rest)
-    let (result, rest) ← if let some makeResult := resultKind then do
-      let (field, tail) ← parseField rest
-      pure (makeResult field, tail)
-    else pure (HelperResult.unit, rest)
+    let (result, rest) ← match resultKind with
+      | some parseResult => parseResult rest
+      | none => pure (HelperResult.unit, rest)
     let (functions, rest) ← parseHelpers record bound fuel (← expect ["}"] rest)
-    return (⟨name, parameter, paths, body, result⟩ :: functions, rest)
+    return (⟨name, parameter.name, parameter.paths, body, result, additional⟩ :: functions, rest)
+
+private def parseAdditionalRecords (record : String) (fields : List String) :
+    Nat → Tokens → Except Error (List SourceRecordInitializer × Tokens)
+  | fuel + 1, "let" :: "mut" :: name :: "=" :: kind :: "{" :: rest => do
+    let (name, _) ← readName false [name]
+    let input ← expect [record] (kind :: rest)
+    let (initial, rest) ← parseInitializers ["}", ";"] fields input
+    let (tail, rest) ← parseAdditionalRecords record fields fuel rest
+    return (⟨name, initial⟩ :: tail, rest)
+  | _, rest => return ([], rest)
 
 private def parseMoves : Nat → Tokens → Except Error (List OwnerMove × Tokens)
   | fuel + 1, "let" :: "mut" :: toName :: "=" :: "move" :: fromName :: ";" :: tail => do
@@ -635,12 +732,13 @@ def parseSourceWithCallTrailer {α : Type} (parseTrailer : Tokens → Except Err
   let (root, rest) ← readName false
     (← expect (byteMainPrefix ++ ["let", "mut"]) rest)
   let (initial, rest) ← parseInitializers ["}", ";"] fields (← expect ["=", record, "{"] rest)
+  let (additional, rest) ← parseAdditionalRecords record fields input.length rest
   let (moves, rest) ← parseMoves input.length rest
   let (body, rest) ← parseBody input.length rest
   let (trailer, rest) ← parseTrailer rest
   let (result, rest) ← parseField rest
   let [] ← expect ["}"] rest | throw (.syntax "end of file")
-  return (⟨record, root, initial, moves, functions, body, result, scopedHelpers⟩, trailer)
+  return (⟨record, root, initial, moves, functions, body, result, scopedHelpers, additional⟩, trailer)
 
 def parseSource (input : Tokens) : Except Error Source := do
   return (← parseSourceWithCallTrailer (fun rest => pure ((), rest)) input).1

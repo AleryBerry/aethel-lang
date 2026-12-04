@@ -1,0 +1,9 @@
+type Parcel { payload: u8, delivered: u8, }
+
+fn main() -> u8 {
+  let mut packed = Parcel { payload: 47, delivered: 0, };
+  let mut dispatched = move packed;
+  let mut received = move dispatched;
+  received.delivered = dispatched.payload;
+  received.delivered
+}

@@ -259,7 +259,7 @@ pub fn emitStmt(
                     const has_mv = is_owned and self.stmtsMayMoveIdent(rest_stmts, rest_tail, vname);
                     const emit_var = (is_mut and (is_owned or self.stmtsMutateOrBorrowIdent(rest_stmts, rest_tail, vname))) or has_mv;
                     const prev_sv = self.lookupScopeVar(vname);
-                    const shadowed_zname: ?[]const u8 = if (prev_sv != null)
+                    const shadowed_zname: ?[]const u8 = if (prev_sv != null or self.findCheckedFn(vname) != null)
                         std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ vname, self.nextLabel() }) catch null
                     else
                         null;
@@ -279,8 +279,15 @@ pub fn emitStmt(
                         try self.emitExpr(ls.value);
                     }
                     try self.w.writeAll(";\n");
+                    self.scope_vars.append(self.alloc, .{
+                        .name = vname,
+                        .zig_name = shadowed_zname,
+                        .ty = eff_ty,
+                        .is_mut = emit_var,
+                        .is_owned_dyn = is_owned,
+                        .has_moved_flag = has_mv,
+                    }) catch return error.WriteFailed;
                     if (is_owned) {
-                        self.bindOwnedScopeVar(vname, eff_ty, emit_var, has_mv);
                         try self.writeIndent();
                         try self.w.writeAll("defer ");
                         try self.emitBoundIdent(vname);
@@ -293,14 +300,6 @@ pub fn emitStmt(
                         }
                         return;
                     }
-                    self.scope_vars.append(self.alloc, .{
-                        .name = vname,
-                        .zig_name = shadowed_zname,
-                        .ty = eff_ty,
-                        .is_mut = emit_var,
-                        .is_owned_dyn = false,
-                        .has_moved_flag = false,
-                    }) catch {};
                     if (!self.stmtsMentionIdent(rest_stmts, rest_tail, vname)) {
                         try self.writeIndent();
                         try self.w.writeAll("_ = ");
@@ -768,9 +767,9 @@ pub fn tryEmitMoveOwnedExpr(self: *Emitter, expr: *const ast.Expr, target: *cons
                 if (sv.is_owned_dyn and sv.has_moved_flag) {
                     const mlbl = self.nextLabel();
                     try self.w.print("blk_{d}: {{ const __mv_{d} = ", .{ mlbl, mlbl });
-                    try self.emitIdent(vname);
+                    try self.emitBoundIdent(vname);
                     try self.w.writeAll("; ");
-                    try self.emitIdent(vname);
+                    try self.emitBoundIdent(vname);
                     try self.w.print(" = .{{}}; break :blk_{d} __mv_{d}; }}", .{ mlbl, mlbl });
                     return true;
                 }
@@ -835,6 +834,19 @@ pub fn tryEmitMoveOwnedExpr(self: *Emitter, expr: *const ast.Expr, target: *cons
 }
 
 
+fn emitRuntimeClosure(self: *Emitter, expr: *const ast.Expr, ty: *const sema.Ty) Io.Writer.Error!void {
+    try self.w.writeAll("AethelClosure(");
+    try self.emitTy(ty);
+    try self.w.writeAll(").from(");
+    try self.emitExpr(expr);
+    try self.w.writeByte(')');
+}
+
+fn emitCaseArmValue(self: *Emitter, expr: *const ast.Expr, ty: *const sema.Ty) Io.Writer.Error!void {
+    if (ty.* == .fn_ty) return emitRuntimeClosure(self, expr, ty);
+    return self.emitCoercedExpr(expr, ty);
+}
+
 pub fn emitCoercedExpr(self: *Emitter, expr: *const ast.Expr, target: *const sema.Ty) Io.Writer.Error!void {
     if (target.* == .err) {
         try self.emitExpr(expr);
@@ -872,12 +884,7 @@ pub fn emitCoercedExpr(self: *Emitter, expr: *const ast.Expr, target: *const sem
         return;
     }
     if (target.* == .fn_ty and self.current_fn_ret != null and self.current_fn_ret.?.* == .fn_ty) {
-        try self.w.writeAll("AethelClosure(");
-        try self.emitTy(target);
-        try self.w.writeAll(").from(");
-        try self.emitExpr(expr);
-        try self.w.writeByte(')');
-        return;
+        return emitRuntimeClosure(self, expr, target);
     }
     if (self.checked.numeral_trait_resolutions.get(expr)) |w| {
         if (self.isUnsizedIntLit(expr)) |lit| {
@@ -2618,7 +2625,7 @@ pub fn emitCall(
     const resolved_name = self.checked.resolvedCallName(callee);
     const cf: ?*const sema.CheckedFunction = if (resolved_name) |rn|
         self.findCheckedFn(rn)
-    else if (callee.* == .ident)
+    else if (callee.* == .ident and self.lookupScopeVar(self.sourceOf(callee.ident)) == null)
         self.findCheckedFn(self.sourceOf(callee.ident))
     else
         null;
@@ -2685,7 +2692,13 @@ pub fn emitCall(
             try self.w.print("const __ffi_{d}_{d}: ", .{ lbl, pidx });
             try self.emitTy(pt);
             try self.w.writeAll(" = ");
-            try self.emitCoercedExpr(arg_val, pt);
+            if (isByteFieldSliceArg(self, arg_val, pt)) {
+                try self.w.writeAll(if (pt.slice.mutable) "@as(*[1]u8, @ptrCast(&" else "@as(*const [1]u8, @ptrCast(&");
+                try self.emitExpr(arg_val);
+                try self.w.writeAll("))");
+            } else {
+                try self.emitCoercedExpr(arg_val, pt);
+            }
             try self.w.writeAll("; ");
         }
         if (!ret_void) {
@@ -2949,6 +2962,13 @@ pub fn substCallParamTy(
     }
 }
 
+
+fn isByteFieldSliceArg(self: *const Emitter, arg: *const ast.Expr, param: *const sema.Ty) bool {
+    if (arg.* != .field or param.* != .slice) return false;
+    const byte = sema.Ty{ .int = .{ .bits = 8, .signed = false } };
+    const ty = self.checked.exprType(arg) orelse return false;
+    return param.slice.elem.eql(byte) and ty.eql(byte);
+}
 
 pub fn emitCallArg(self: *Emitter, val: *const ast.Expr, expected: ?*const sema.Ty) Io.Writer.Error!void {
     if (expected) |ep| {
@@ -3346,7 +3366,7 @@ pub fn emitOptionCaseExpr(
                 }
             } else {
                 try self.w.print("break :blk_{d} ", .{opt_lbl});
-                if (res_ty) |rt| try self.emitCoercedExpr(sb, rt) else try self.emitExpr(sb);
+                if (res_ty) |rt| try emitCaseArmValue(self, sb, rt) else try self.emitExpr(sb);
                 try self.w.writeAll(";\n");
             }
         } else {
@@ -3387,7 +3407,7 @@ pub fn emitOptionCaseExpr(
                 }
             } else {
                 try self.w.print("break :blk_{d} ", .{opt_lbl});
-                if (res_ty) |rt| try self.emitCoercedExpr(nb, rt) else try self.emitExpr(nb);
+                if (res_ty) |rt| try emitCaseArmValue(self, nb, rt) else try self.emitExpr(nb);
                 try self.w.writeAll(";\n");
             }
         } else {
@@ -3587,7 +3607,7 @@ pub fn emitCaseExpr(self: *Emitter, full_expr: *const ast.Expr, ce: anytype) Io.
                             try self.w.writeAll("; }");
                         }
                     } else if (res_ty) |rt| {
-                        try self.emitCoercedExpr(arm.body, rt);
+                        try emitCaseArmValue(self, arm.body, rt);
                     } else {
                         try self.emitExpr(arm.body);
                     }
@@ -3665,7 +3685,7 @@ pub fn emitCaseExpr(self: *Emitter, full_expr: *const ast.Expr, ce: anytype) Io.
                     }
                 } else {
                     try self.w.print("break :blk_{d} ", .{lbl});
-                    if (res_ty) |rt| try self.emitCoercedExpr(arm.body, rt) else try self.emitExpr(arm.body);
+                    if (res_ty) |rt| try emitCaseArmValue(self, arm.body, rt) else try self.emitExpr(arm.body);
                     try self.w.writeAll(";\n");
                 }
                 self.indent -= 1;
@@ -3681,7 +3701,7 @@ pub fn emitCaseExpr(self: *Emitter, full_expr: *const ast.Expr, ce: anytype) Io.
                         try self.w.writeAll("; }");
                     }
                 } else if (res_ty) |rt| {
-                    try self.emitCoercedExpr(arm.body, rt);
+                    try emitCaseArmValue(self, arm.body, rt);
                 } else {
                     try self.emitExpr(arm.body);
                 }
@@ -3788,7 +3808,7 @@ pub fn emitCaseExpr(self: *Emitter, full_expr: *const ast.Expr, ce: anytype) Io.
             try self.w.print("break :blk_{d};\n", .{lbl});
         } else {
             try self.w.print("break :blk_{d} ", .{lbl});
-            if (res_ty) |rt| try self.emitCoercedExpr(arm.body, rt) else try self.emitExpr(arm.body);
+            if (res_ty) |rt| try emitCaseArmValue(self, arm.body, rt) else try self.emitExpr(arm.body);
             try self.w.writeAll(";\n");
         }
         if (arm.guard != null) {
@@ -4201,6 +4221,13 @@ pub fn exprMayMoveIdent(self: *const Emitter, expr: *const ast.Expr, name: []con
 }
 
 
+fn mutatingCallArg(self: *const Emitter, cf: *const sema.CheckedFunction, arg: *const ast.Expr, param: *const sema.Ty, name: []const u8) bool {
+    if (!isPointerType(param) and
+        !(cf.has_extern_abi and isByteFieldSliceArg(self, arg, param) and param.slice.mutable)) return false;
+    const root = self.rootIdentOf(arg) orelse return false;
+    return std.mem.eql(u8, root, name);
+}
+
 pub fn exprMutatesOrBorrowsIdent(self: *const Emitter, expr: *const ast.Expr, name: []const u8) bool {
     return switch (expr.*) {
         .unary => |u| (u.op == .addr_of and blk: {
@@ -4227,9 +4254,11 @@ pub fn exprMutatesOrBorrowsIdent(self: *const Emitter, expr: *const ast.Expr, na
                         if (b.right.call.callee.* == .ident) self.sourceOf(b.right.call.callee.ident) else null;
                     if (cn_opt) |cn| {
                         if (self.findCheckedFn(cn)) |cf| {
-                            if (cf.param_types.len > 0 and isPointerType(cf.param_types[0])) {
-                                if (self.rootIdentOf(b.left)) |rn| {
-                                    if (std.mem.eql(u8, rn, name)) break :blk true;
+                            if (cf.param_types.len > 0) {
+                                if (mutatingCallArg(self, cf, b.left, cf.param_types[0], name)) break :blk true;
+                                for (b.right.call.args, 1..) |arg, index| {
+                                    if (index >= cf.param_types.len) break;
+                                    if (mutatingCallArg(self, cf, arg.value, cf.param_types[index], name)) break :blk true;
                                 }
                             }
                         }
@@ -4251,11 +4280,8 @@ pub fn exprMutatesOrBorrowsIdent(self: *const Emitter, expr: *const ast.Expr, na
                 if (cn_opt) |cn| {
                     if (self.findCheckedFn(cn)) |cf| {
                         for (c.args, 0..) |a, ai| {
-                            if (ai < cf.param_types.len and isPointerType(cf.param_types[ai])) {
-                                if (self.rootIdentOf(a.value)) |rn| {
-                                    if (std.mem.eql(u8, rn, name)) break :blk true;
-                                }
-                            }
+                            if (ai >= cf.param_types.len) break;
+                            if (mutatingCallArg(self, cf, a.value, cf.param_types[ai], name)) break :blk true;
                         }
                     }
                 }
@@ -4520,8 +4546,12 @@ pub fn emitLambdaExpr(self: *Emitter, full_expr: *const ast.Expr, lam: anytype) 
     const ret_ty: ?*const sema.Ty = if (fn_info) |fi| fi.ret else null;
     const ret_is_void = if (ret_ty) |rt| isVoidTy(rt) else (lam.ret == null and lam.body.tail == null);
     const caps = self.collectFreeLambdaCaptures(lam) catch &.{};
+    const has_callback_parameter = if (fn_info) |info| for (info.params) |param| {
+        if (param.* == .fn_ty) break true;
+    } else false else false;
+    const use_callable_struct = caps.len != 0 or has_callback_parameter;
 
-    if (caps.len == 0) {
+    if (!use_callable_struct) {
         try self.w.writeAll("(&((struct {\n");
         self.indent += 1;
         try self.writeIndent();
@@ -4538,19 +4568,19 @@ pub fn emitLambdaExpr(self: *Emitter, full_expr: *const ast.Expr, lam: anytype) 
             try self.w.writeAll(",\n");
         }
         try self.writeIndent();
-        try self.w.writeAll("pub fn call(__ctx: @This()");
+        try self.w.writeAll(if (caps.len == 0) "pub fn call(_: @This()" else "pub fn call(__ctx: @This()");
     }
 
     const param_znames: []?[]const u8 = self.alloc.alloc(?[]const u8, lam.params.len) catch &.{};
     for (lam.params, 0..) |p, pi| {
         const pname = self.sourceOf(p.name);
         if (pi < param_znames.len) {
-            param_znames[pi] = if (self.lookupScopeVar(pname) != null)
+            param_znames[pi] = if (self.lookupScopeVar(pname) != null or self.findCheckedFn(pname) != null)
                 std.fmt.allocPrint(self.alloc, "{s}__sh_{d}", .{ pname, self.nextLabel() }) catch null
             else
                 null;
         }
-        if (caps.len > 0 or pi > 0) try self.w.writeAll(", ");
+        if (use_callable_struct or pi > 0) try self.w.writeAll(", ");
         try self.emitIdent((if (pi < param_znames.len) param_znames[pi] else null) orelse pname);
         try self.w.writeAll(": ");
         if (fn_info != null and pi < fn_info.?.params.len and fn_info.?.params[pi].* != .err) {
@@ -4653,9 +4683,10 @@ pub fn emitLambdaExpr(self: *Emitter, full_expr: *const ast.Expr, lam: anytype) 
     try self.w.writeAll("}\n");
     self.indent -= 1;
     try self.writeIndent();
-    if (caps.len == 0) {
+    if (!use_callable_struct) {
         try self.w.writeAll("}).call))");
     } else {
+        self.scope_vars = prev_scopes;
         try self.w.writeAll("}){ ");
         for (caps, 0..) |cap, ci| {
             if (ci > 0) try self.w.writeAll(", ");
@@ -4671,7 +4702,7 @@ pub fn emitLambdaExpr(self: *Emitter, full_expr: *const ast.Expr, lam: anytype) 
                 try self.w.writeAll("__ctx.");
                 try self.emitIdent(cap.name);
             } else {
-                try self.emitIdent(cap.name);
+                try self.emitBoundIdent(cap.name);
             }
         }
         try self.w.writeAll(" }");

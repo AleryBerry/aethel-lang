@@ -1719,29 +1719,40 @@ fn sameDirectField(source: [:0]const u8, left: *const ast.Expr, right: *const as
         std.mem.eql(u8, lhs.name.slice(source), rhs.name.slice(source));
 }
 
-// The caller has checked that the measure is a u8 field. Match the entire
-// body so the emitted Nat subtraction describes the actual single update.
+// The caller checks the measure type and overlapping writes. A positive
+// saturated step leaves at most current - 1 when the byte guard holds.
 pub fn byteFieldCountdown(
     alloc: std.mem.Allocator,
     source: [:0]const u8,
     condition: *const ast.Expr,
     measure: *const ast.Expr,
     body: ast.Block,
-) ?DecreasesCertEmit {
+) ?DecreasesResult {
     if (condition.* != .binary or condition.binary.op != .gt or body.tail != null) return null;
     const guard = condition.binary;
     if (!sameDirectField(source, measure, guard.left)) return null;
 
-    var found_step: ?u64 = null;
+    if (guard.right.* == .int_lit) {
+        const threshold = int_range.parseIntLiteral(guard.right.int_lit.slice(source));
+        if (threshold == null or threshold.?.value > 255) {
+            return .{ .failed = "byte countdown guard must fit u8" };
+        }
+    }
+
+    var found_step = false;
     for (body.stmts) |st| {
         if (st != .assign_stmt) continue;
         const update = st.assign_stmt;
         if (!sameDirectField(source, measure, update.target)) continue;
+        if (found_step) return .{ .failed = "byte countdown must update its measure once" };
         if (update.op == .sub_assign) {
             if (update.value.* == .int_lit) {
-                const sv = std.fmt.parseInt(u64, update.value.int_lit.slice(source), 10) catch null;
-                if (sv != null and sv.? >= 1) {
-                    found_step = sv.?;
+                const step = int_range.parseIntLiteral(update.value.int_lit.slice(source));
+                if (step == null or step.?.value > 255) {
+                    return .{ .failed = "byte countdown step must fit u8" };
+                }
+                if (step.?.value > 0) {
+                    found_step = true;
                     continue;
                 }
             }
@@ -1750,28 +1761,30 @@ pub fn byteFieldCountdown(
         if (update.op == .assign and update.value.* == .binary and update.value.binary.op == .sub_sat) {
             const rhs = update.value.binary;
             if (sameDirectField(source, measure, rhs.left) and rhs.right.* == .int_lit) {
-                const sv = std.fmt.parseInt(u64, rhs.right.int_lit.slice(source), 10) catch null;
-                if (sv != null and sv.? >= 1) {
-                    found_step = sv.?;
+                const step = int_range.parseIntLiteral(rhs.right.int_lit.slice(source));
+                if (step == null or step.?.value > 255) {
+                    return .{ .failed = "byte countdown step must fit u8" };
+                }
+                if (step.?.value > 0) {
+                    found_step = true;
                     continue;
                 }
             }
         }
         return null;
     }
-    const step = found_step orelse return null;
-    _ = step;
+    if (!found_step) return null;
 
     const current = mkLawExpr(alloc, .{ .var_id = 0 });
     const zero = mkLawExpr(alloc, .{ .const_val = 0 });
     const one = mkLawExpr(alloc, .{ .const_val = 1 });
     const when_positive = mkLawProp(alloc, .{ .lt = .{ .a = zero, .b = current } });
     const guards = alloc.dupe(*const LawProp, &.{when_positive}) catch return null;
-    return .{
+    return .{ .proved = .{
         .guards = guards,
         .cur_measure = current,
         .next_measure = mkLawExpr(alloc, .{ .sub = .{ .a = current, .b = one } }),
-    };
+    } };
 }
 
 fn substLawExprChecked(alloc: std.mem.Allocator, expr: *const LawExpr, mapping: *const std.AutoHashMapUnmanaged(u16, ?*const LawExpr)) ?*const LawExpr {

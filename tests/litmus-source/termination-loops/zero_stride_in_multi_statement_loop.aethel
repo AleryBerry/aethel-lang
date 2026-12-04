@@ -1,0 +1,10 @@
+type Timer { pending: u8, last: u8, }
+
+fn main() -> u8 {
+  let mut timer = Timer { pending: 11, last: 255, };
+  while timer.pending > 0 decreases timer.pending {
+    timer.pending = timer.pending -| 0;
+    timer.last = timer.pending;
+  };
+  timer.last
+}

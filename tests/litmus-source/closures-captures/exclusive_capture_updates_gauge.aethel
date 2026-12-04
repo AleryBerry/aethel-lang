@@ -1,0 +1,11 @@
+type Gauge { value: u8, }
+fn apply(action: fn() -> ()) {
+  action();
+}
+fn main() -> u8 {
+  let mut gauge = Gauge { value: 72, };
+  view exclusive loan = gauge.value {
+    apply(fn() { loan = loan -| 13; });
+  };
+  gauge.value
+}

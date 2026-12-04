@@ -1,0 +1,16 @@
+type Pair { left: u8, right: u8, result: u8, }
+fn localview(row: Pair ~>.{left, right, result}) -> View(u8, Exclusive) {
+  return if row.left == 0 { row.right } else { row.result }
+}
+fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+  return if x.left == 0 { y.right } else { x.left }
+}
+fn main() -> u8 {
+  let mut first = Pair { left: 0, right: 7, result: 0, };
+  let mut second = Pair { left: 3, right: 9, result: 0, };
+  let loan = choose(first, second);
+  let local = localview(second);
+  local = 17;
+  first.result = loan;
+  first.result
+}

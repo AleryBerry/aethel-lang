@@ -120,6 +120,11 @@ inductive Term : List Ty → Ty → Type where
   | byteEq : Term ctx .byte → Term ctx .byte → Term ctx .bool
   | byteLt : Term ctx .byte → Term ctx .byte → Term ctx .bool
   | byteLe : Term ctx .byte → Term ctx .byte → Term ctx .bool
+  | byteToNat : Term ctx .byte → Term ctx .nat
+  | natAdd : Term ctx .nat → Term ctx .nat → Term ctx .nat
+  | natScale : Nat → Term ctx .nat → Term ctx .nat
+  | natLt : Term ctx .nat → Term ctx .nat → Term ctx .bool
+  | natToByte : Term ctx .nat → Term ctx .byte
   | byteSubSat : Term ctx .byte → Term ctx .byte → Term ctx .byte
   | uint16Lt : Term ctx .uint16 → Term ctx .uint16 → Term ctx .bool
   | uint16Le : Term ctx .uint16 → Term ctx .uint16 → Term ctx .bool
@@ -156,6 +161,11 @@ def Term.eval {ctx : List Ty} {ty : Ty} (env : Env ctx) : Term ctx ty → ty.Val
   | .byteEq a b => (show UInt8 from a.eval env) == b.eval env
   | .byteLt a b => (show UInt8 from a.eval env) < b.eval env
   | .byteLe a b => (show UInt8 from a.eval env) ≤ b.eval env
+  | .byteToNat value => (show UInt8 from value.eval env).toNat
+  | .natAdd a b => (show Nat from a.eval env) + b.eval env
+  | .natScale factor value => factor * (show Nat from value.eval env)
+  | .natLt a b => (show Nat from a.eval env) < b.eval env
+  | .natToByte value => UInt8.ofNat (value.eval env)
   | .byteSubSat a b => subtractByteSat (a.eval env) (b.eval env)
   | .uint16Lt a b => (show UInt16 from a.eval env) < b.eval env
   | .uint16Le a b => (show UInt16 from a.eval env) ≤ b.eval env
@@ -186,6 +196,11 @@ inductive Raw where
   | byteEq (left right : Raw)
   | byteLt (left right : Raw)
   | byteLe (left right : Raw)
+  | byteToNat (value : Raw)
+  | natAdd (left right : Raw)
+  | natScale (factor : Nat) (value : Raw)
+  | natLt (left right : Raw)
+  | natToByte (value : Raw)
   | byteSubSat (left right : Raw)
   | uint16Lt (left right : Raw)
   | uint16Le (left right : Raw)
@@ -249,6 +264,23 @@ def infer (ctx : List Ty) : Raw → Except TypeError ((ty : Ty) × Term ctx ty)
     let left ← expect .byte (← infer ctx a)
     let right ← expect .byte (← infer ctx b)
     return ⟨.bool, .byteLe left right⟩
+  | .byteToNat value => do
+    let operand ← expect .byte (← infer ctx value)
+    return ⟨.nat, .byteToNat operand⟩
+  | .natAdd a b => do
+    let left ← expect .nat (← infer ctx a)
+    let right ← expect .nat (← infer ctx b)
+    return ⟨.nat, .natAdd left right⟩
+  | .natScale factor value => do
+    let operand ← expect .nat (← infer ctx value)
+    return ⟨.nat, .natScale factor operand⟩
+  | .natLt a b => do
+    let left ← expect .nat (← infer ctx a)
+    let right ← expect .nat (← infer ctx b)
+    return ⟨.bool, .natLt left right⟩
+  | .natToByte value => do
+    let operand ← expect .nat (← infer ctx value)
+    return ⟨.byte, .natToByte operand⟩
   | .byteSubSat a b => do
     let left ← expect .byte (← infer ctx a)
     let right ← expect .byte (← infer ctx b)
@@ -310,6 +342,11 @@ def Term.erase : Term ctx ty → Raw
   | .byteEq a b => .byteEq a.erase b.erase
   | .byteLt a b => .byteLt a.erase b.erase
   | .byteLe a b => .byteLe a.erase b.erase
+  | .byteToNat value => .byteToNat value.erase
+  | .natAdd a b => .natAdd a.erase b.erase
+  | .natScale factor value => .natScale factor value.erase
+  | .natLt a b => .natLt a.erase b.erase
+  | .natToByte value => .natToByte value.erase
   | .byteSubSat a b => .byteSubSat a.erase b.erase
   | .uint16Lt a b => .uint16Lt a.erase b.erase
   | .uint16Le a b => .uint16Le a.erase b.erase
@@ -354,6 +391,16 @@ inductive Evaluates : Env ctx → Term ctx ty → ty.Value → Prop where
       Evaluates env a x → Evaluates env b y → Evaluates env (.byteLt a b) (x < y)
   | byteLe {a b : Term ctx .byte} {x y : UInt8} :
       Evaluates env a x → Evaluates env b y → Evaluates env (.byteLe a b) (x ≤ y)
+  | byteToNat {term : Term ctx .byte} {value : UInt8} :
+      Evaluates env term value → Evaluates env (.byteToNat term) value.toNat
+  | natAdd {a b : Term ctx .nat} {x y : Nat} :
+      Evaluates env a x → Evaluates env b y → Evaluates env (.natAdd a b) (x + y)
+  | natScale {term : Term ctx .nat} {value : Nat} :
+      Evaluates env term value → Evaluates env (.natScale factor term) (factor * value)
+  | natLt {a b : Term ctx .nat} {x y : Nat} :
+      Evaluates env a x → Evaluates env b y → Evaluates env (.natLt a b) (x < y)
+  | natToByte {term : Term ctx .nat} {value : Nat} :
+      Evaluates env term value → Evaluates env (.natToByte term) (UInt8.ofNat value)
   | byteSubSat {a b : Term ctx .byte} {x y : UInt8} :
       Evaluates env a x → Evaluates env b y → Evaluates env (.byteSubSat a b) (subtractByteSat x y)
   | uint16Lt {a b : Term ctx .uint16} {x y : UInt16} :
@@ -394,6 +441,11 @@ theorem Term.evaluates (term : Term ctx ty) (env : Env ctx) :
   | byteEq _ _ left right => exact .byteEq (left env) (right env)
   | byteLt _ _ left right => exact .byteLt (left env) (right env)
   | byteLe _ _ left right => exact .byteLe (left env) (right env)
+  | byteToNat _ ih => exact .byteToNat (ih env)
+  | natAdd _ _ left right => exact .natAdd (left env) (right env)
+  | natScale _ _ ih => exact .natScale (ih env)
+  | natLt _ _ left right => exact .natLt (left env) (right env)
+  | natToByte _ ih => exact .natToByte (ih env)
   | byteSubSat _ _ left right => exact .byteSubSat (left env) (right env)
   | uint16Lt _ _ left right => exact .uint16Lt (left env) (right env)
   | uint16Le _ _ left right => exact .uint16Le (left env) (right env)
@@ -418,5 +470,16 @@ theorem Evaluates.agrees {ctx : List Ty} {ty : Ty} {env : Env ctx}
     {term : Term ctx ty} {value : ty.Value} (h : Evaluates env term value) :
     term.eval env = value := by
   induction h <;> simp_all [Term.eval] <;> rfl
+
+end Aethel.Functional
+
+namespace Aethel.Functional
+
+/-- A natural-number bound makes narrowing exact at a byte dispatch. -/
+theorem Term.eval_natToByte_exact {ctx : List Ty} {term : Term ctx .nat} {env : Env ctx}
+    (fits : (Term.natLt term (.nat 256)).eval env = true) :
+    ((Term.natToByte term).eval env : UInt8).toNat = term.eval env := by
+  have bound : term.eval env < 256 := of_decide_eq_true fits
+  exact Nat.mod_eq_of_lt bound
 
 end Aethel.Functional

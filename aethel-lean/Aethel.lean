@@ -1,3 +1,7 @@
+import Aethel.Core.ByteHeapSimulation
+import Aethel.Core.EffectfulHigherOrder
+import Aethel.Layout.TargetMachineAccess
+import Aethel.Borrow.LinearIndexSolver
 import Aethel.Borrow.PathRegex
 import Aethel.Borrow.Disjointness
 import Aethel.Borrow.Paths
@@ -14,6 +18,8 @@ import Aethel.Core.BoundedSearch
 import Aethel.Laws.StructuredLaws
 import Aethel.Core.FunctionSummaries
 import Aethel.Core.Iteration
+import Aethel.Core.GeneralRecursion
+import Aethel.Tests.FormalGateExtTests
 import Aethel.Core.CoreAST
 import Aethel.Core.CoreSemantics
 import Aethel.Core.CoreSpecialization

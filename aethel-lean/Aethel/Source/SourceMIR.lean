@@ -184,7 +184,7 @@ theorem ByteOperand.read_correct {operand : ByteOperand Place} {depth : Nat} {st
     | literal => rfl
     | place located step observed => exact Place.runRead_correct.mpr ⟨located, step, observed⟩
 
-private def ByteOperand.fixedRangeLength : ByteOperand Place → ByteOperand Place → Option Nat
+private def ByteOperand.fixedRangeLength [DecidableEq α] : ByteOperand α → ByteOperand α → Option Nat
   | .literal first, .literal stop => some (stop.toNat - first.toNat)
   | .literal first, .place _ => if first = 255 then some 0 else none
   | .place _, .literal stop => if stop = 0 then some 0 else none
@@ -347,7 +347,7 @@ def Operations.countdown (offset : Nat) (threshold amount : UInt8) (afterDecreas
 
 abbrev Continuation := (ctx : List Ty) → Code ctx
 
-private def repeatCode (body : Continuation → Continuation) :
+def repeatCode (body : Continuation → Continuation) :
     Nat → Continuation → Continuation
   | 0, rest => rest
   | count + 1, rest => body (repeatCode body count rest)
@@ -360,7 +360,7 @@ private theorem rangeExtent_value (env : Env ctx) (first stop : UInt8) :
       stop.toNat - first.toNat :=
   subtractByteSat_toNat stop first
 
-private def selectRange (first stop : ByteOperand Place)
+def selectRange [DecidableEq α] (first stop : ByteOperand α)
     (bodyAtCount : Nat → Code (.byte :: .byte :: ctx)) : Code (.byte :: .byte :: ctx) :=
   match first.fixedRangeLength stop with
   | some count => bodyAtCount count
@@ -1337,6 +1337,8 @@ inductive FunctionResult where
   | unit
   | byte (offset : Nat)
   | view (mode : AccessMode) (offset : Nat)
+  | viewIf (mode : AccessMode) (guard : Place) (comparison : Comparison)
+      (right : ByteOperand Place) (yes no : Nat)
   deriving Repr, DecidableEq, ToJson, FromJson
 
 structure FunctionMIR where
@@ -1345,6 +1347,20 @@ structure FunctionMIR where
   body : Operations
   result : FunctionResult
   deriving Repr, DecidableEq, ToJson, FromJson
+
+def FunctionMIR.discardResult (callee : FunctionMIR) (rest : Operations) : Operations :=
+  match callee.result with
+  | .unit => rest
+  | .byte offset => .discard (.field offset) rest
+  | .view mode offset => .withView mode offset .done rest
+  | .viewIf mode guard comparison right yes no =>
+    .branch guard comparison right (.withView mode yes .done .done)
+      (.withView mode no .done .done) rest
+
+private def FunctionMIR.checkedBody (callee : FunctionMIR) : Operations :=
+  match callee.result with
+  | .viewIf .. => .sequence callee.body (callee.discardResult .done)
+  | _ => callee.body
 
 structure OwnerMove where
   fromName : String
@@ -1402,6 +1418,72 @@ def currentRecordSourceMIRVersion : Nat := 16
 private def recordEntry (bytes : List UInt8) : Program :=
   Core.byteRegionEntry 0 bytes
 
+/-- Assign consecutive owner IDs and disjoint handle ranges. -/
+def recordEntries (owner : OwnerId) (first : HandleId) : List (List UInt8) → Program
+  | [] => []
+  | bytes :: rest =>
+    Core.byteRegionEntryFrom first owner bytes ++
+      recordEntries (owner + 1) (first + bytes.length) rest
+
+theorem recordEntries_preserves_earlier {records : List (List UInt8)} {owner first : Nat}
+    {initial final : State} (ran : Core.run initial (recordEntries owner first records) = some final)
+    {id : HandleId} (earlier : id < first) : final.handle id = initial.handle id := by
+  induction records generalizing owner first initial with
+  | nil =>
+    cases ran
+    rfl
+  | cons bytes rest ih =>
+    rw [recordEntries, Core.run_append] at ran
+    obtain ⟨middle, entry, tail⟩ := Option.bind_eq_some_iff.mp ran
+    have bound : id < first + bytes.length := Nat.lt_of_lt_of_le earlier (Nat.le_add_right ..)
+    rw [ih tail bound, (Core.byteRegionEntryFrom_exact _ _ _ entry).2.2]
+    simp [Nat.not_le.mpr earlier]
+
+theorem recordEntries_handle {records : List (List UInt8)} {owner first : Nat}
+    {initial final : State} (ran : Core.run initial (recordEntries owner first records) = some final)
+    {index offset : Nat} {bytes : List UInt8} (found : records[index]? = some bytes)
+    (within : offset < bytes.length) :
+    final.handle (first + ((records.take index).map List.length).sum + offset) =
+      some ⟨⟨owner + index, offset⟩, .exclusive⟩ := by
+  induction records generalizing owner first initial index with
+  | nil => simp at found
+  | cons head rest ih =>
+    rw [recordEntries, Core.run_append] at ran
+    obtain ⟨middle, entry, tail⟩ := Option.bind_eq_some_iff.mp ran
+    cases index with
+    | zero =>
+      have same : head = bytes := by simpa using found
+      subst head
+      simp only [List.take_zero, List.map_nil, List.sum_nil, Nat.add_zero]
+      rw [recordEntries_preserves_earlier tail (Nat.add_lt_add_left within first)]
+      rw [(Core.byteRegionEntryFrom_exact _ _ _ entry).2.2]
+      simp [within]
+    | succ index =>
+      have located := ih tail (by simpa using found)
+      simpa [List.take_succ_cons, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using located
+
+/-- Use separate owners and disjoint handle ranges for two caller records. -/
+def twoRecordEntry (left right : List UInt8) : Program :=
+  recordEntry left ++ Core.byteRegionEntryFrom left.length 1 right
+
+theorem twoRecordEntry_handles {left right : List UInt8} {entered : State}
+    (ran : Core.run {} (twoRecordEntry left right) = some entered) :
+    (∀ field, field < left.length →
+      entered.handle field = some ⟨⟨0, field⟩, .exclusive⟩) ∧
+    (∀ field, field < right.length →
+      entered.handle (left.length + field) = some ⟨⟨1, field⟩, .exclusive⟩) := by
+  rw [twoRecordEntry, Core.run_append] at ran
+  obtain ⟨initial, first, second⟩ := Option.bind_eq_some_iff.mp ran
+  have leftHandles := (Core.byteRegionEntry_exact 0 left first).2.2
+  have rightHandles := (Core.byteRegionEntryFrom_exact left.length 1 right second).2.2
+  constructor
+  · intro field within
+    rw [rightHandles, leftHandles]
+    simp [within, Nat.not_le.mpr within]
+  · intro field within
+    rw [rightHandles]
+    simp [within]
+
 def SourceMIR.entry (mir : SourceMIR) : Program :=
   recordEntry (mir.fields.map Prod.snd)
 
@@ -1430,7 +1512,7 @@ private def exitSteps (result : FunctionResult) : Program :=
   match result with
   | .byte offset => [.read offset, .destroy 0]
   | .view mode offset => [.reserve 0 offset mode, .release 0, .destroy 0]
-  | .unit => [.destroy 0]
+  | .unit | .viewIf .. => [.destroy 0]
 
 def SourceMIR.exit (mir : SourceMIR) : Program :=
   exitSteps (.byte mir.result)
@@ -1442,7 +1524,7 @@ def SourceMIR.code (mir : SourceMIR) : Code [] :=
   programCode (mir.fields.map Prod.snd) mir.body (.byte mir.result)
 
 def FunctionMIR.code (fnMir : FunctionMIR) (bytes : List UInt8) : Code [] :=
-  programCode bytes fnMir.body fnMir.result
+  programCode bytes fnMir.checkedBody fnMir.result
 
 private def programRun (bytes : List UInt8) (body : Operations) (result : FunctionResult) : Option State := do
   let initial ← Core.run {} (recordEntry bytes)
@@ -1457,7 +1539,7 @@ theorem SourceMIR.moves_erased (mir : SourceMIR) (moves : List OwnerMove) :
   ⟨rfl, rfl⟩
 
 def FunctionMIR.run (fnMir : FunctionMIR) (bytes : List UInt8) : Option State :=
-  programRun bytes fnMir.body fnMir.result
+  programRun bytes fnMir.checkedBody fnMir.result
 
 private theorem programRun_agrees (bytes : List UInt8) (body : Operations) (result : FunctionResult) :
     (runCode Env.empty {} (programCode bytes body result)).map Prod.snd = programRun bytes body result := by
@@ -1485,7 +1567,7 @@ private def checkProgram (bytes : List UInt8) (body : Operations) (result : Func
 /-- Verify each helper in isolation and check every call again under the
 reservations active at that point in the caller. -/
 def SourceMIR.check (mir : SourceMIR) : Bool :=
-  mir.functions.all (fun fnMir => checkProgram (List.replicate mir.fields.length 0) fnMir.body fnMir.result) &&
+  mir.functions.all (fun fnMir => checkProgram (List.replicate mir.fields.length 0) fnMir.checkedBody fnMir.result) &&
     checkProgram (mir.fields.map Prod.snd) mir.body (.byte mir.result)
 
 theorem SourceMIR.entry_runs {mir : SourceMIR} (ok : mir.check = true) :
@@ -1541,7 +1623,7 @@ private theorem checkProgram_input_length (body : Operations) (result : Function
     (bytes reference : List UInt8)
     (same : bytes.length = reference.length) :
     checkProgram bytes body result = checkProgram reference body result := by
-  simp only [checkProgram, recordEntry, Core.byteRegionEntry, checkResources, Core.checkInstruction, same]
+  simp only [checkProgram, recordEntry, Core.byteRegionEntry, Core.byteRegionEntryFrom, checkResources, Core.checkInstruction, same]
 
 theorem SourceMIR.helpers_execute {mir : SourceMIR} (ok : mir.check = true)
     (fnMir : FunctionMIR) (declared : fnMir ∈ mir.functions)
@@ -1549,7 +1631,7 @@ theorem SourceMIR.helpers_execute {mir : SourceMIR} (ok : mir.check = true)
     ∃ steps final, Structured.Executes Env.empty {} (fnMir.code bytes) steps final ∧ final.views = [] := by
   apply check_executes _ Env.empty {}
   have checked := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).1 fnMir declared
-  rw [← checkProgram_input_length fnMir.body fnMir.result bytes (List.replicate mir.fields.length 0)
+  rw [← checkProgram_input_length fnMir.checkedBody fnMir.result bytes (List.replicate mir.fields.length 0)
     (by simpa using size)] at checked
   exact checkProgram_sound checked
 
@@ -1720,7 +1802,7 @@ theorem FunctionMIR.result_observed {fnMir : FunctionMIR} {bytes : List UInt8} {
     ∃ before after value, Step before (.read offset) after ∧
       Step after (.destroy 0) final ∧ final.observations.head? = some value := by
   apply programCode_result (bytes := bytes) (body := fnMir.body)
-  simpa only [FunctionMIR.code, returns] using ran
+  simpa only [FunctionMIR.code, FunctionMIR.checkedBody, returns] using ran
 
 theorem FunctionMIR.view_result_reserved {fnMir : FunctionMIR} {bytes : List UInt8}
     {mode : AccessMode} {offset : Nat} {steps final} (returns : fnMir.result = .view mode offset)
@@ -1736,7 +1818,7 @@ theorem FunctionMIR.view_result_reserved {fnMir : FunctionMIR} {bytes : List UIn
       Step released (.destroy 0) final
   change P final
   have ranView : Structured.Executes Env.empty {} (programCode bytes fnMir.body (.view mode offset)) steps final := by
-    simpa only [FunctionMIR.code, returns] using ran
+    simpa only [FunctionMIR.code, FunctionMIR.checkedBody, returns] using ran
   apply programCode_post P ?_ ranView
   intro ctx env state steps final leaves
   cases leaves with

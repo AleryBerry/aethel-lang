@@ -1,0 +1,17 @@
+@layout(soa)
+type Reading { sample: u8, quality: u8, }
+
+fn main() -> u8 {
+  let mut rows: Collection(Reading) = [
+    Reading { sample: 10, quality: 23, },
+    Reading { sample: 20, quality: 24, },
+    Reading { sample: 30, quality: 25, },
+    Reading { sample: 40, quality: 26, },
+  ];
+  view exclusive early = rows[0..2] {
+    view exclusive late = rows[1..4] {
+      early[0].quality = late[1].sample;
+    };
+  };
+  rows[0].quality
+}

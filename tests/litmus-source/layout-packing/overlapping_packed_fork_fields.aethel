@@ -1,0 +1,9 @@
+type Snapshot { wide: u35, flag: u5, }
+fn main() -> u5 {
+  let mut snapshot = Snapshot { wide: 9, flag: 23, };
+  fork {
+    { snapshot.wide = 1234567; }
+    { let _ = snapshot.wide; }
+  } join;
+  snapshot.flag
+}

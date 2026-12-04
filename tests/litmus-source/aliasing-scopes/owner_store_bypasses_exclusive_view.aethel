@@ -1,0 +1,13 @@
+type CounterPair {
+  held: u8,
+  sibling: u8,
+}
+
+fn main() -> u8 {
+  let mut counters = CounterPair { held: 13, sibling: 18, };
+  view exclusive loan = counters.held {
+    counters.held = 61;
+    let _ = loan;
+  };
+  counters.sibling
+}

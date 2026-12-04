@@ -1,0 +1,10 @@
+type Countdown { remaining: u8, observed: u8, }
+
+fn main() -> u8 {
+  let mut count = Countdown { remaining: 4, observed: 4, };
+  while count.remaining > 3 decreases count.remaining {
+    count.remaining = count.remaining -| 1;
+    count.observed = count.remaining;
+  };
+  count.observed
+}

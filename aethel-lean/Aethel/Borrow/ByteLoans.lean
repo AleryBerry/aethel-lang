@@ -2,15 +2,22 @@ import Aethel.Borrow.ResourceCheck
 
 namespace Aethel.Core
 
-/-- Allocate initialized bytes and expose one distinct handle per offset. -/
-def byteRegionEntry (owner : OwnerId) (bytes : List UInt8) : Program :=
-  .alloc owner bytes :: (List.range bytes.length).map (fun offset => .alias offset owner offset .exclusive)
+/-- Allocate initialized bytes and expose one handle per offset, starting at
+a caller-selected handle identifier. -/
+def byteRegionEntryFrom (first : HandleId) (owner : OwnerId) (bytes : List UInt8) : Program :=
+  .alloc owner bytes ::
+    (List.range bytes.length).map (fun offset => .alias (first + offset) owner offset .exclusive)
 
-private theorem aliasRegion_exact (owner : OwnerId) (offsets : List Nat) {initial final : State}
-    (ran : Core.run initial (offsets.map (fun i => .alias i owner i .exclusive)) = some final) :
+def byteRegionEntry (owner : OwnerId) (bytes : List UInt8) : Program :=
+  byteRegionEntryFrom 0 owner bytes
+
+private theorem aliasRegion_exact (first : HandleId) (owner : OwnerId) (offsets : List Nat)
+    {initial final : State}
+    (ran : Core.run initial
+      (offsets.map (fun i => .alias (first + i) owner i .exclusive)) = some final) :
     final.allocations = initial.allocations ∧ final.views = initial.views ∧
-      ∀ offset, final.handle offset = if offset ∈ offsets then some ⟨⟨owner, offset⟩, .exclusive⟩
-        else initial.handle offset := by
+      ∀ id, final.handle id = if first ≤ id ∧ id - first ∈ offsets then
+        some ⟨⟨owner, id - first⟩, .exclusive⟩ else initial.handle id := by
   induction offsets generalizing initial with
   | nil =>
     cases ran
@@ -20,27 +27,43 @@ private theorem aliasRegion_exact (owner : OwnerId) (offsets : List Nat) {initia
     obtain ⟨middle, added, continued⟩ := ran
     obtain ⟨allocations, views, handles⟩ := ih continued
     cases execute_sound added
-    refine ⟨allocations, views, fun field => ?_⟩
+    refine ⟨allocations, views, fun id => ?_⟩
     rw [handles]
-    by_cases later : field ∈ rest
+    by_cases later : first ≤ id ∧ id - first ∈ rest
     · simp [later]
-    · by_cases same : offset = field
-      · subst field
-        simp [later, State.handle, State.addHandle]
-      · simp [later, State.handle, State.addHandle, beq_false_of_ne same, Ne.symm same]
+    · by_cases same : first + offset = id
+      · subst id
+        simp [State.handle, State.addHandle] at later ⊢
+      · have different : ¬ (first ≤ id ∧ id - first = offset) := by
+          intro ⟨le, sub⟩
+          apply same
+          simpa [sub] using Nat.add_sub_of_le le
+        have outside : ¬ (first ≤ id ∧ id - first ∈ offset :: rest) := by
+          simpa only [List.mem_cons, and_or_left] using not_or.mpr ⟨different, later⟩
+        rw [ite_eq_right later, ite_eq_right outside]
+        simp [State.handle, State.addHandle, beq_false_of_ne same]
+
+theorem byteRegionEntryFrom_exact (first : HandleId) (owner : OwnerId) (bytes : List UInt8)
+    {initial entered : State}
+    (ran : Core.run initial (byteRegionEntryFrom first owner bytes) = some entered) :
+    entered.allocations = (initial.addAllocation owner bytes).allocations ∧
+      entered.views = initial.views ∧
+      ∀ id, entered.handle id = if first ≤ id ∧ id - first < bytes.length then
+        some ⟨⟨owner, id - first⟩, .exclusive⟩ else initial.handle id := by
+  change (Core.execute initial (.alloc owner bytes)).bind
+    (fun middle => Core.run middle
+      ((List.range bytes.length).map (fun i => .alias (first + i) owner i .exclusive))) =
+      some entered at ran
+  obtain ⟨middle, allocated, rest⟩ := Option.bind_eq_some_iff.mp ran
+  obtain ⟨allocation, views, handles⟩ := aliasRegion_exact first owner _ rest
+  cases execute_sound allocated
+  exact ⟨allocation, views, fun id => by simpa [State.handle, State.addAllocation] using handles id⟩
 
 theorem byteRegionEntry_exact (owner : OwnerId) (bytes : List UInt8) {entered : State}
     (ran : Core.run {} (byteRegionEntry owner bytes) = some entered) :
     entered.allocations = [⟨owner, bytes⟩] ∧ entered.views = [] ∧
       ∀ offset, entered.handle offset = if offset < bytes.length then some ⟨⟨owner, offset⟩, .exclusive⟩ else none := by
-  change (Core.execute {} (.alloc owner bytes)).bind
-    (fun middle => Core.run middle ((List.range bytes.length).map (fun i => .alias i owner i .exclusive))) =
-      some entered at ran
-  obtain ⟨middle, allocated, rest⟩ := Option.bind_eq_some_iff.mp ran
-  obtain ⟨allocation, views, handles⟩ := aliasRegion_exact owner _ rest
-  cases execute_sound allocated
-  exact ⟨allocation, views, fun offset => by
-    simpa [State.handle, State.addAllocation] using handles offset⟩
+  simpa [State.addAllocation, State.handle] using byteRegionEntryFrom_exact 0 owner bytes ran
 
 def View.acquire (view : View) (temporary : HandleId) : Program :=
   [.alias temporary view.location.allocation view.location.offset view.mode,

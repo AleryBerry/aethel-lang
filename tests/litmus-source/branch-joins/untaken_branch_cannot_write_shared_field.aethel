@@ -1,0 +1,14 @@
+type Switch { selector: u8, protected: u8, sibling: u8, }
+
+fn main() -> u8 {
+  let mut state = Switch { selector: 1, protected: 12, sibling: 37, };
+  view shared held = state.protected {
+    if state.selector == 0 {
+      state.protected = 84;
+    } else {
+      let _ = held;
+    };
+  };
+  state.protected = state.sibling;
+  state.protected
+}

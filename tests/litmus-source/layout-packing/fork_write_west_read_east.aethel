@@ -1,0 +1,9 @@
+type Grid { north: u5, east: u5, south: u5, west: u5, }
+fn main() -> u5 {
+  let mut grid = Grid { north: 1, east: 2, south: 3, west: 4, };
+  fork {
+    { grid.west = 27; }
+    { let _ = grid.east; }
+  } join;
+  grid.west
+}

@@ -1,0 +1,10 @@
+type Compass { north: u8, east: u8, south: u8, west: u8, }
+
+fn main() -> u8 {
+  let mut compass = Compass { north: 8, east: 16, south: 32, west: 64, };
+  view exclusive held = compass.south {
+    compass.east = 74;
+    let _ = held;
+  };
+  compass.east
+}

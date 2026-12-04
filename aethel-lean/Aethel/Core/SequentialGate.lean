@@ -1,3 +1,4 @@
+import Aethel.Core.EffectfulHigherOrder
 import Aethel.Source.SourceOwnership
 import Aethel.Source.SourceCollection
 import Aethel.Source.SourceVerification
@@ -311,3 +312,237 @@ theorem packed_mir_boundary {mir : PackedMIR.Module} (accepted : PackedMIR.Accep
   accepted.checkKernelProgram_prefix_safe checked reached
 
 end Aethel.SequentialGate
+
+namespace Aethel.SequentialGate
+
+open Core
+
+/-- An admitted return is rooted in a caller parameter and addresses a live byte
+at the caller's fragment boundary. -/
+theorem BoundaryInvariant.returnedView_live {boundary : FragmentBoundary}
+    {origins : OriginSet} {args : List HandleId} {result : View}
+    (valid : BoundaryInvariant boundary)
+    (accepted : origins.check args boundary.state result = true) :
+    origins.CallerRooted args boundary.state result ∧
+      boundary.state.resources.live result.location = true := by
+  have rooted := (OriginSet.check_correct origins args boundary.state result).mp accepted
+  refine ⟨rooted, ?_⟩
+  obtain ⟨_, id, root, _, _, found, location, _⟩ := rooted
+  unfold State.handle at found
+  cases hEntry : boundary.state.handles.find? (fun entry => entry.1 == id) with
+  | none => simp [hEntry] at found
+  | some entry =>
+    have member := List.mem_of_find?_eq_some hEntry
+    have rootEq : entry.2 = root := by simpa [hEntry] using found
+    have live := valid.machine_invariant.2.1.1 entry member
+    simpa [rootEq, location] using live
+
+theorem BoundaryInvariant.selectedReturn_live {boundary : FragmentBoundary}
+    {origins : OriginSet} {returned : ViewReturn} {origin : Origin} {args : List HandleId}
+    {id : HandleId} {root : Handle} {result : View}
+    (valid : BoundaryInvariant boundary)
+    (selected : returned.Selects origin) (accepted : returned.admitted origins = true)
+    (resolved : origin.resolve args = some id) (found : boundary.state.handle id = some root)
+    (location : root.location = result.location)
+    (mode : root.mode = .exclusive ∨ result.mode = .shared) :
+    boundary.state.resources.live result.location = true := by
+  have rooted := ViewReturn.selected_callerRooted selected accepted resolved found location mode
+  exact (valid.returnedView_live ((OriginSet.check_correct _ _ _ _).mpr rooted)).2
+
+theorem BoundaryInvariant.checkedReturn_live {boundary : FragmentBoundary}
+    {origins : OriginSet} {returned : ViewReturn} {origin : Origin} {args : List HandleId}
+    {mode : AccessMode} (valid : BoundaryInvariant boundary)
+    (selected : returned.Selects origin)
+    (checked : returned.checkCaller origins args boundary.state mode = true) :
+    ∃ id root, origin.resolve args = some id ∧ boundary.state.handle id = some root ∧
+      boundary.state.resources.live root.location = true := by
+  obtain ⟨id, root, resolved, found, rooted⟩ := ViewReturn.checkCaller_selected selected checked
+  have live := valid.returnedView_live ((OriginSet.check_correct _ _ _ _).mpr (rooted 0))
+  exact ⟨id, root, resolved, found, live.2⟩
+
+theorem BoundaryInvariant.resolveReturn_live {boundary : FragmentBoundary}
+    {returned : ViewReturn} {origins : OriginSet} {args : List HandleId}
+    {mode : AccessMode} {viewId : ViewId} (valid : BoundaryInvariant boundary)
+    (checked : returned.checkCaller origins args boundary.state mode = true) :
+    ∃ origin view,
+      returned.resolveChecked origins args boundary.state mode viewId = some (origin, view) ∧
+      returned.Selects origin ∧ origins.CallerRooted args boundary.state view ∧
+      boundary.state.resources.live view.location = true := by
+  obtain ⟨view, resolved, selected, rooted⟩ :=
+    returned.resolveChecked_sound origins args boundary.state mode viewId checked
+  have accepted := (OriginSet.check_correct origins args boundary.state view).mpr rooted
+  exact ⟨returned.selectedOrigin, view, resolved, selected, rooted,
+    (valid.returnedView_live accepted).2⟩
+
+/-- An application starting at a valid fragment boundary releases its scoped
+argument and preserves the machine part of the boundary. -/
+theorem BoundaryInvariant.scopedCallback_safe {boundary : FragmentBoundary}
+    {callback handle loan mode final result}
+    (valid : BoundaryInvariant boundary)
+    (call : ScopedCallback.Applies callback handle loan mode boundary.state final result) :
+    final.OwnersValid ∧ final.ReferencesLive ∧ final.ViewsCompatible ∧
+      final.view loan = none := by
+  obtain ⟨owners, live, compatible⟩ := valid.machine_invariant
+  obtain ⟨finalOwners, finalLive, finalCompatible⟩ := call.sound owners live compatible
+  exact ⟨finalOwners, finalLive, finalCompatible, call.released⟩
+
+theorem BoundaryInvariant.scopedCallback_preserves {boundary : FragmentBoundary}
+    {callback handle loan mode final result}
+    (valid : BoundaryInvariant boundary)
+    (call : ScopedCallback.Applies callback handle loan mode boundary.state final result) :
+    BoundaryInvariant { boundary with state := final } := by
+  obtain ⟨owners, live, compatible, _⟩ := valid.scopedCallback_safe call
+  obtain ⟨bindings, ancestry, facts, generations, _, _⟩ := valid
+  refine ⟨⟨bindings.names, bindings.unique, ?_, owners⟩, ?_, facts, generations, live, compatible⟩
+  · intro key
+    exact (call.allocation_isSome_eq key).symm ▸ bindings.covers key
+  · simpa only [ViewAncestry.Valid, State.view, call.views_eq] using ancestry
+
+end Aethel.SequentialGate
+
+namespace Aethel.SourceVerification
+
+open Core SequentialGate
+
+private theorem ReturnsAt.view_field {source : Source} {root : String} {paths : List String}
+    {result : HelperResult} {mode : AccessMode} {offset : Nat}
+    (returned : ReturnsAt source root paths result (.view mode offset)) :
+    ∃ path, result = .view mode path ∧ FieldAt source root paths path offset := by
+  cases returned with
+  | view field => exact ⟨_, rfl, field⟩
+
+theorem Declares.returnedView_field {source : Source} {callees : Callees}
+    {helpers : List Helper} {functions : List FunctionMIR}
+    (declares : Declares source callees helpers functions)
+    {fn : FunctionMIR} (member : fn ∈ functions)
+    {mode : AccessMode} {offset : Nat} (returns : fn.result = .view mode offset) :
+    ∃ helper path, helper ∈ helpers ∧ helper.name = fn.name ∧
+      helper.result = .view mode path ∧ FieldAt source helper.parameter fn.paths path offset := by
+  induction declares with
+  | done => simp at member
+  | next _ _ _ returned _ ih =>
+    rcases List.mem_cons.mp member with rfl | tail
+    · simp only at returns
+      subst returns
+      obtain ⟨path, result, field⟩ := returned.view_field
+      exact ⟨_, path, List.mem_cons_self, rfl, result, field⟩
+    · obtain ⟨helper, path, declared, name, result, field⟩ := ih tail
+      exact ⟨helper, path, List.mem_cons_of_mem _ declared, name, result, field⟩
+
+/-- Resolve an admitted helper's declared field through its caller's record handles. -/
+theorem Verified.resolveReturnedView {input : String} (verified : Verified input)
+    {fn : FunctionMIR} (member : fn ∈ verified.mir.functions)
+    {mode : AccessMode} {offset : Nat} (returns : fn.result = .view mode offset)
+    {boundary : FragmentBoundary} (valid : BoundaryInvariant boundary)
+    (roots : RecordAddresses boundary.state) {handle : Handle}
+    (found : boundary.state.handle offset = some handle)
+    (modeAllowed : handle.mode = .exclusive ∨ mode = .shared) (id : ViewId) :
+    (∃ helper path, helper ∈ verified.source.functions ∧ helper.name = fn.name ∧
+      helper.result = .view mode path ∧ FieldAt verified.source helper.parameter fn.paths path offset) ∧
+    (ViewReturn.argument (.param 0)).resolveChecked [.param 0] [offset] boundary.state mode id =
+      some (.param 0, ⟨id, ⟨0, offset⟩, mode⟩) ∧
+    boundary.state.resources.live ⟨0, offset⟩ = true := by
+  let returned := ViewReturn.argument (.param 0)
+  have contract : returned.CallerContract [.param 0] [offset] boundary.state mode :=
+    .argument (by simp) (by rfl) found modeAllowed
+  have checked := (ViewReturn.checkCaller_correct _ _ _ _ _).mpr contract
+  have resolves : returned.resolveChecked [.param 0] [offset] boundary.state mode id =
+      some (.param 0, ⟨id, ⟨0, offset⟩, mode⟩) :=
+    (ViewReturn.resolveChecked_exact _ _ _ _ _ _ _ _).mpr
+      ⟨contract, .argument, offset, handle, rfl, found, by simp [roots offset handle found]⟩
+  obtain ⟨origin, view, outcome, _, _, live⟩ := valid.resolveReturn_live (viewId := id) checked
+  rw [resolves] at outcome
+  cases outcome
+  exact ⟨verified.lowers.declarations.returnedView_field member returns, resolves, live⟩
+
+theorem Verified.returnedView_boundary {input : String} (verified : Verified input)
+    {fn : FunctionMIR} (member : fn ∈ verified.mir.functions)
+    {mode : AccessMode} {offset : Nat} (returns : fn.result = .view mode offset)
+    {boundary : FragmentBoundary} (valid : BoundaryInvariant boundary)
+    (roots : RecordAddresses boundary.state) {handle : Handle}
+    (found : boundary.state.handle offset = some handle)
+    (modeAllowed : handle.mode = .exclusive ∨ mode = .shared) (id : ViewId) :
+    (∃ helper path, helper ∈ verified.source.functions ∧ helper.name = fn.name ∧
+      helper.result = .view mode path ∧ FieldAt verified.source helper.parameter fn.paths path offset) ∧
+    boundary.state.resources.live ⟨0, offset⟩ = true := by
+  obtain ⟨field, _, live⟩ := verified.resolveReturnedView member returns valid roots found modeAllowed id
+  exact ⟨field, live⟩
+
+private theorem ReturnsAt.conditional_fields {source : Source} {root : String} {paths : List String}
+    {result : HelperResult}
+    (returned : ReturnsAt source root paths result
+      (.viewIf mode (.field condition) comparison right yesOffset noOffset)) :
+    ∃ guard operand yes no, result = .viewIf mode guard comparison operand yes no ∧
+      FieldAt source root paths guard condition ∧ FieldAt source root paths yes yesOffset ∧
+      FieldAt source root paths no noOffset := by
+  cases returned with
+  | viewIf guard _ yes no => exact ⟨_, _, _, _, rfl, guard, yes, no⟩
+
+theorem Declares.conditionalReturn_fields {source : Source} {callees : Callees}
+    {helpers : List Helper} {functions : List FunctionMIR}
+    (declares : Declares source callees helpers functions)
+    {fn : FunctionMIR} (member : fn ∈ functions)
+    (returns : fn.result = .viewIf mode (.field condition) comparison right yesOffset noOffset) :
+    ∃ helper guard operand yes no, helper ∈ helpers ∧ helper.name = fn.name ∧
+      helper.result = .viewIf mode guard comparison operand yes no ∧
+      FieldAt source helper.parameter fn.paths guard condition ∧
+      FieldAt source helper.parameter fn.paths yes yesOffset ∧
+      FieldAt source helper.parameter fn.paths no noOffset := by
+  induction declares with
+  | done => simp at member
+  | next _ _ _ returned _ ih =>
+    rcases List.mem_cons.mp member with rfl | tail
+    · simp only at returns
+      subst returns
+      obtain ⟨guard, operand, yes, no, result, condition, left, right⟩ :=
+        returned.conditional_fields
+      exact ⟨_, guard, operand, yes, no, List.mem_cons_self, rfl, result, condition, left, right⟩
+    · obtain ⟨helper, guard, operand, yes, no, declared, name, result, condition, left, right⟩ :=
+        ih tail
+      exact ⟨helper, guard, operand, yes, no, List.mem_cons_of_mem _ declared, name, result,
+        condition, left, right⟩
+
+/-- After evaluating the guard, resolve the chosen caller field while requiring
+authority for both alternatives at the same fragment boundary. -/
+theorem Verified.resolveConditionalReturn {input : String} (verified : Verified input)
+    {fn : FunctionMIR} (member : fn ∈ verified.mir.functions)
+    (returns : fn.result = .viewIf mode (.field condition) comparison right yesOffset noOffset)
+    (taken : Bool) {boundary : FragmentBoundary} (valid : BoundaryInvariant boundary)
+    (addresses : RecordAddresses boundary.state) {yesHandle noHandle : Handle}
+    (foundYes : boundary.state.handle yesOffset = some yesHandle)
+    (foundNo : boundary.state.handle noOffset = some noHandle)
+    (allowsYes : yesHandle.mode = .exclusive ∨ mode = .shared)
+    (allowsNo : noHandle.mode = .exclusive ∨ mode = .shared) (id : ViewId) :
+    ∃ helper guard operand yes no, helper ∈ verified.source.functions ∧ helper.name = fn.name ∧
+      helper.result = .viewIf mode guard comparison operand yes no ∧
+      FieldAt verified.source helper.parameter fn.paths (if taken then yes else no)
+        (if taken then yesOffset else noOffset) ∧
+      (ViewReturn.branch taken (.argument (.param 0)) (.argument (.param 1))).resolveChecked
+        [.param 0, .param 1] [yesOffset, noOffset] boundary.state mode id =
+        some (if taken then .param 0 else .param 1,
+          ⟨id, ⟨0, if taken then yesOffset else noOffset⟩, mode⟩) ∧
+      boundary.state.resources.live ⟨0, if taken then yesOffset else noOffset⟩ = true := by
+  obtain ⟨helper, guard, operand, yes, no, declared, name, result, _, yesField, noField⟩ :=
+    verified.lowers.declarations.conditionalReturn_fields member returns
+  let returned := ViewReturn.branch taken (.argument (.param 0)) (.argument (.param 1))
+  have contract : returned.CallerContract [.param 0, .param 1] [yesOffset, noOffset]
+      boundary.state mode :=
+    .branch (.argument (by simp) rfl foundYes allowsYes) (.argument (by simp) rfl foundNo allowsNo)
+  have checked := (ViewReturn.checkCaller_correct _ _ _ _ _).mpr contract
+  have resolves : returned.resolveChecked [.param 0, .param 1] [yesOffset, noOffset]
+      boundary.state mode id = some (if taken then .param 0 else .param 1,
+        ⟨id, ⟨0, if taken then yesOffset else noOffset⟩, mode⟩) := by
+    apply (ViewReturn.resolveChecked_exact _ _ _ _ _ _ _ _).mpr
+    refine ⟨contract, ?_⟩
+    cases taken
+    · exact ⟨.branch_no .argument, noOffset, noHandle, rfl, foundNo,
+        by simp [addresses _ _ foundNo]⟩
+    · exact ⟨.branch_yes .argument, yesOffset, yesHandle, rfl, foundYes,
+        by simp [addresses _ _ foundYes]⟩
+  obtain ⟨origin, view, outcome, _, _, live⟩ := valid.resolveReturn_live (viewId := id) checked
+  rw [resolves] at outcome
+  cases outcome
+  exact ⟨helper, guard, operand, yes, no, declared, name, result,
+    by cases taken <;> assumption, resolves, live⟩
+
+end Aethel.SourceVerification

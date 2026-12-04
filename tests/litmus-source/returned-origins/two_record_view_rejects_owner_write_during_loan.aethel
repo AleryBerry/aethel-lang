@@ -1,0 +1,11 @@
+type Pair { left: u8, right: u8, }
+fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+  return if x.left == 0 { y.right } else { x.left }
+}
+fn main() -> u8 {
+  let mut first = Pair { left: 0, right: 7, };
+  let mut second = Pair { left: 0, right: 9, };
+  let loan = choose(second, first);
+  first.right = loan;
+  first.right
+}

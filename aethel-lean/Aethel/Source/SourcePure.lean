@@ -1,3 +1,4 @@
+import Aethel.Core.GeneralRecursion
 import Aethel.Source.SourceVerification
 import Aethel.Core.CoreNormalization
 
@@ -8,6 +9,8 @@ open CoreAST CoreSemantics Lean
 inductive PureExpr where
   | unit (written : Bool)
   | byte (value : UInt8)
+  | byteEq (left right : PureExpr)
+  | byteSubSat (left right : PureExpr)
   | boolean (value : Bool)
   | name (binding : String)
   | letBind (binding : String) (value body : PureExpr)
@@ -36,6 +39,8 @@ def PureExpr.tokens : PureExpr → Tokens
   | .unit true => ["(", ")"]
   | .unit false => []
   | .byte value => [byteToken value]
+  | .byteEq left right => left.tokens ++ ["=="] ++ right.tokens
+  | .byteSubSat left right => left.tokens ++ ["-|"] ++ right.tokens
   | .boolean true => ["true"]
   | .boolean false => ["false"]
   | .name binding => [binding]
@@ -91,8 +96,26 @@ mutual
   private def parsePureExpr : Nat → Tokens → Except Error (PureExpr × Tokens)
     | 0, _ => .error (.syntax "expression")
     | fuel + 1, input => do
+      let (left, rest) ← parsePureSub fuel input
+      match rest with
+      | "==" :: tail =>
+        let (right, rest) ← parsePureSub fuel tail
+        return (.byteEq left right, rest)
+      | _ => return (left, rest)
+
+  private def parsePureSub : Nat → Tokens → Except Error (PureExpr × Tokens)
+    | 0, _ => .error (.syntax "byte expression")
+    | fuel + 1, input => do
       let (head, rest) ← parsePureAtom fuel input
-      parsePureApply fuel head rest
+      let (left, rest) ← parsePureApply fuel head rest
+      parsePureSubTail fuel left rest
+
+  private def parsePureSubTail : Nat → PureExpr → Tokens → Except Error (PureExpr × Tokens)
+    | fuel + 1, left, "-|" :: rest => do
+      let (right, rest) ← parsePureAtom fuel rest
+      let (right, rest) ← parsePureApply fuel right rest
+      parsePureSubTail fuel (.byteSubSat left right) rest
+    | _, left, rest => .ok (left, rest)
 
   private def parsePureAtom : Nat → Tokens → Except Error (PureExpr × Tokens)
     | 0, _ => .error (.syntax "expression")
@@ -192,6 +215,7 @@ structure PureFunction where
   parameters : List PureParameter
   output : CoreType
   body : PureExpr
+  decreases : Option String := none
 
 private def argumentBinding : String := "$arguments"
 
@@ -213,8 +237,11 @@ def PureFunction.signature (function : PureFunction) : CoreType :=
   .arrow (argumentType function.parameters) function.output .empty
 
 def PureFunction.tokens (function : PureFunction) : Tokens :=
+  let measure := match function.decreases with
+    | none => []
+    | some parameter => ["decreases", parameter]
   ["fn", function.name, "("] ++ (List.intersperse [","] (function.parameters.map PureParameter.tokens)).flatten ++
-    [")", "->"] ++ typeTokens function.output ++ ["{"] ++ function.body.tokens ++ ["}"]
+    [")", "->"] ++ typeTokens function.output ++ measure ++ ["{"] ++ function.body.tokens ++ ["}"]
 
 structure PureModule where
   functions : List PureFunction
@@ -246,9 +273,17 @@ private def parsePureFunctions (budget : Nat) : Nat → Tokens → Except Error 
     let (name, rest) ← readName false (← expect ["fn"] input)
     let (parameters, rest) ← parsePureParameters budget budget (← expect ["("] rest)
     let (output, rest) ← parsePureType budget (← expect ["->"] rest)
+    let annotation : Option String × Tokens ← match rest with
+      | "decreases" :: rest => do
+        let (measure, tail) ← (readName false rest).mapError (fun _ => .invalidDecreases)
+        unless parameters.any (fun parameter => parameter.name == measure) do
+          throw .invalidDecreases
+        pure (some measure, tail)
+      | rest => pure (none, rest)
+    let (decreases, rest) := annotation
     let (body, rest) ← parsePureBlock budget (← expect ["{"] rest)
     let (remaining, rest) ← parsePureFunctions budget fuel (← expect ["}"] rest)
-    return (⟨name, parameters, output, body⟩ :: remaining, rest)
+    return (⟨name, parameters, output, body, decreases⟩ :: remaining, rest)
 
 structure ParsedPure (input : String) where
   source : PureModule
@@ -296,6 +331,7 @@ inductive PureLowers : PureScope → PureExpr → CoreExpr → Prop where
 
 private def lowerPure (scope : PureScope) :
     (expression : PureExpr) → Except Error { core : CoreExpr // PureLowers scope expression core }
+  | .byteEq .. | .byteSubSat .. => throw .coreType
   | .unit _ => .ok ⟨.unit, .unit⟩
   | .byte value => .ok ⟨.int false 8 value.toNat, .byte⟩
   | .boolean value => .ok ⟨.bool value, .boolean⟩
@@ -560,6 +596,7 @@ private def lowerPureModule (main : PureExpr) (result : CoreType) :
     let checked ← checkPureExpression scope ctx main result
     return ⟨checked.val, .main checked.property.1 checked.property.2⟩
   | scope, ctx, definition :: rest => do
+    if definition.decreases.isSome then throw .invalidDecreases
     if fresh : definition.name ∉ scope.map Prod.fst then
       if distinct : (definition.parameters.map PureParameter.name).Nodup then
         let function ← checkPureExpression scope ctx definition.value definition.signature
@@ -569,6 +606,306 @@ private def lowerPureModule (main : PureExpr) (result : CoreType) :
           .named fresh distinct function.property.1 function.property.2 body.property⟩
       else throw (.duplicateParameter definition.name)
     else throw (.duplicateFunction definition.name)
+
+namespace RecursiveByte
+
+abbrev Byte := Fin 256
+abbrev Arg (functions : Nat) := MeasuredRecursion.GroupArg functions 256
+abbrev Body (functions : Nat) := MeasuredRecursion.Body (Arg functions) Byte
+
+inductive Ty where
+  | byte
+  | bool
+  deriving DecidableEq
+
+def Ty.Value : Ty → Type
+  | .byte => Byte
+  | .bool => Bool
+
+inductive At : List Ty → Ty → Type where
+  | here : At (ty :: ctx) ty
+  | there : At ctx ty → At (other :: ctx) ty
+
+inductive Expr (functions : Nat) : List Ty → Ty → Type where
+  | byte : Byte → Expr functions ctx .byte
+  | bool : Bool → Expr functions ctx .bool
+  | var : At ctx ty → Expr functions ctx ty
+  | eq : Expr functions ctx .byte → Expr functions ctx .byte → Expr functions ctx .bool
+  | subSat : Expr functions ctx .byte → Expr functions ctx .byte → Expr functions ctx .byte
+  | branch : Expr functions ctx .bool → Expr functions ctx ty → Expr functions ctx ty → Expr functions ctx ty
+  | letBind : Expr functions ctx input → Expr functions (input :: ctx) output → Expr functions ctx output
+  | call : Fin functions → Expr functions ctx .byte → Expr functions ctx .byte
+
+structure Env (ctx : List Ty) where
+  get : ∀ {ty}, At ctx ty → ty.Value
+
+def Env.extend (env : Env ctx) (value : ty.Value) : Env (ty :: ctx) :=
+  ⟨fun slot => match slot with
+    | .here => value
+    | .there outer => env.get outer⟩
+
+/-- Continuations preserve left-to-right expression evaluation, even when
+an argument or condition itself invokes the recursive function. -/
+def Expr.compile {ctx : List Ty} {ty : Ty} :
+    Expr functions ctx ty → Env ctx → (ty.Value → Body functions) → Body functions
+  | .byte value, _, resume => resume value
+  | .bool value, _, resume => resume value
+  | .var slot, env, resume => resume (env.get slot)
+  | .eq left right, env, resume =>
+    left.compile env fun a => right.compile env fun b => resume ((show Byte from a) == b)
+  | .subSat left right, env, resume =>
+    left.compile env fun a => right.compile env fun b =>
+      resume (Fin.ofNat 256 (a.val - b.val))
+  | .branch condition yes no, env, resume =>
+    condition.compile env fun choice =>
+      if (show Bool from choice) then yes.compile env resume else no.compile env resume
+  | .letBind initial body, env, resume =>
+    initial.compile env fun value => body.compile (env.extend value) resume
+  | .call target arg, env, resume => arg.compile env fun next => .call (target, next) resume
+
+/-- Expression evaluation is independent of continuation compilation.
+The call relation specifies the result of an invocation of the enclosing function. -/
+inductive Evaluates (calls : Arg functions → Byte → Prop) :
+    {ctx : List Ty} → {ty : Ty} → Env ctx → Expr functions ctx ty → ty.Value → Prop where
+  | byte : Evaluates calls env (.byte value) value
+  | bool : Evaluates calls env (.bool value) value
+  | var : Evaluates calls env (.var slot) (env.get slot)
+  | eq : Evaluates calls env left a → Evaluates calls env right b →
+      Evaluates calls env (.eq left right) ((show Byte from a) == b)
+  | subSat : Evaluates calls env left a → Evaluates calls env right b →
+      Evaluates calls env (.subSat left right) (Fin.ofNat 256 (a.val - b.val))
+  | branchTrue {condition : Expr functions ctx .bool} : Evaluates calls env condition true → Evaluates calls env yes value →
+      Evaluates calls env (.branch condition yes no) value
+  | branchFalse {condition : Expr functions ctx .bool} : Evaluates calls env condition false → Evaluates calls env no value →
+      Evaluates calls env (.branch condition yes no) value
+  | letBind {initial : Expr functions ctx input} {body : Expr functions (input :: ctx) output} :
+      Evaluates calls env initial value → Evaluates calls (env.extend value) body result →
+      Evaluates calls env (.letBind initial body) result
+  | call {arg : Expr functions ctx .byte} : Evaluates calls env arg next → calls (target, next) result →
+      Evaluates calls env (.call target arg) result
+
+theorem Expr.compile_sound {ctx : List Ty} {ty : Ty}
+    (expression : Expr functions ctx ty) (env : Env ctx) (function : Arg functions → Body functions)
+    (resume : ty.Value → Body functions) (result : Byte)
+    (ran : MeasuredRecursion.Evaluates function (expression.compile env resume) result) :
+    ∃ value, Evaluates (fun arg => MeasuredRecursion.Evaluates function (function arg))
+      env expression value ∧ MeasuredRecursion.Evaluates function (resume value) result := by
+  induction expression with
+  | byte value => exact ⟨value, .byte, ran⟩
+  | bool value => exact ⟨value, .bool, ran⟩
+  | var slot => exact ⟨env.get slot, .var, ran⟩
+  | eq left right ihLeft ihRight =>
+    obtain ⟨a, readA, continuation⟩ := ihLeft env _ ran
+    obtain ⟨b, readB, rest⟩ := ihRight env _ continuation
+    exact ⟨_, .eq readA readB, rest⟩
+  | subSat left right ihLeft ihRight =>
+    obtain ⟨a, readA, continuation⟩ := ihLeft env _ ran
+    obtain ⟨b, readB, rest⟩ := ihRight env _ continuation
+    exact ⟨_, .subSat readA readB, rest⟩
+  | branch guard yes no ihGuard ihYes ihNo =>
+    obtain ⟨choice, selected, rest⟩ := ihGuard env _ ran
+    cases choice with
+    | false =>
+      obtain ⟨value, evaluated, continued⟩ := ihNo env resume rest
+      exact ⟨value, .branchFalse selected evaluated, continued⟩
+    | true =>
+      obtain ⟨value, evaluated, continued⟩ := ihYes env resume rest
+      exact ⟨value, .branchTrue selected evaluated, continued⟩
+  | letBind initial body ihInitial ihBody =>
+    obtain ⟨value, bound, rest⟩ := ihInitial env _ ran
+    obtain ⟨output, evaluated, continued⟩ := ihBody (env.extend value) resume rest
+    exact ⟨output, .letBind bound evaluated, continued⟩
+  | call target arg ih =>
+    obtain ⟨argument, evaluated, rest⟩ := ih env _ ran
+    cases rest with
+    | call called continued => exact ⟨_, .call evaluated called, continued⟩
+
+inductive Scope : List Ty → Type where
+  | empty : Scope []
+  | bind (name : String) : Scope ctx → Scope (ty :: ctx)
+
+private def Scope.lookup (name : String) : Scope ctx → Option ((ty : Ty) × At ctx ty)
+  | .empty => none
+  | .bind (ty := ty) binding rest =>
+    if name = binding then some ⟨ty, .here⟩
+    else (rest.lookup name).map fun ⟨ty, slot⟩ => ⟨ty, .there slot⟩
+
+private def expectType (expected : Ty) : ((ty : Ty) × Expr functions ctx ty) →
+    Except Error (Expr functions ctx expected)
+  | ⟨actual, expr⟩ =>
+    if same : actual = expected then .ok (same ▸ expr) else .error .coreType
+
+private def infer (names : List String) (scope : Scope ctx) :
+    PureExpr → Except Error ((ty : Ty) × Expr names.length ctx ty)
+  | .byte value => .ok ⟨.byte, .byte value.toFin⟩
+  | .boolean value => .ok ⟨.bool, .bool value⟩
+  | .name name =>
+    match scope.lookup name with
+    | some ⟨ty, slot⟩ => .ok ⟨ty, .var slot⟩
+    | none => .error (.unknownBinding name)
+  | .byteEq left right => do
+    let a ← expectType .byte (← infer names scope left)
+    let b ← expectType .byte (← infer names scope right)
+    return ⟨.bool, .eq a b⟩
+  | .byteSubSat left right => do
+    let a ← expectType .byte (← infer names scope left)
+    let b ← expectType .byte (← infer names scope right)
+    return ⟨.byte, .subSat a b⟩
+  | .letBind name value body => do
+    let ⟨ty, initial⟩ ← infer names scope value
+    let ⟨result, body⟩ ← infer names (.bind (ty := ty) name scope) body
+    return ⟨result, .letBind initial body⟩
+  | .branch condition yes no => do
+    let guard ← expectType .bool (← infer names scope condition)
+    let ⟨ty, whenTrue⟩ ← infer names scope yes
+    let whenFalse ← expectType ty (← infer names scope no)
+    return ⟨ty, .branch guard whenTrue whenFalse⟩
+  | .app (.name name) arg => do
+    unless (scope.lookup name).isNone do throw .coreType
+    let some target := names.finIdxOf? name | throw (.unknownBinding name)
+    let argument ← expectType .byte (← infer names scope arg)
+    return ⟨.byte, .call target argument⟩
+  | .grouped expr => infer names scope expr
+  | _ => throw .coreType
+
+def lower (names : List String) (definition : PureFunction) :
+    Except Error (Expr names.length [.byte] .byte) := do
+  let [parameter] := definition.parameters | throw .coreType
+  unless definition.decreases == some parameter.name do throw .invalidDecreases
+  unless parameter.type == CoreType.byte && definition.output == CoreType.byte do throw .coreType
+  expectType .byte (← infer names (.bind parameter.name .empty) definition.body)
+
+def functionBody (code : Expr functions [.byte] .byte) (arg : Byte) : Body functions :=
+  code.compile ⟨fun slot => match slot with
+    | .here => arg
+    | .there impossible => nomatch impossible⟩ .ret
+
+def groupBody (bodies : Vector (Expr functions [.byte] .byte) functions)
+    (arg : Arg functions) : Body functions :=
+  functionBody (bodies.get arg.1) arg.2
+
+def byteSmaller (left right : Arg functions) : Prop := left.2.val < right.2.val
+
+instance : DecidableRel (@byteSmaller functions) := fun left right =>
+  inferInstanceAs (Decidable (left.2.val < right.2.val))
+
+private def emptyEnv : Env [] := ⟨fun slot => nomatch slot⟩
+
+private def runEntry (runCall : Arg functions → Byte) : Body functions → Byte
+  | .ret value => value
+  | .call next resume => runEntry runCall (resume (runCall next))
+
+private theorem runEntry_correct {body : Arg functions → Body functions}
+    (runCall : Arg functions → Byte)
+    (correct : ∀ arg, MeasuredRecursion.Evaluates body (body arg) (runCall arg))
+    (entry : Body functions) : MeasuredRecursion.Evaluates body entry (runEntry runCall entry) := by
+  induction entry with
+  | ret => exact .ret
+  | call next resume ih => exact .call (correct next) (ih (runCall next))
+
+private def functionNames (parsed : ParsedPure input) : List String :=
+  parsed.source.functions.map PureFunction.name
+
+structure Verified (input : String) where
+  parsed : ParsedPure input
+  bodies : Vector (Expr (functionNames parsed).length [.byte] .byte) (functionNames parsed).length
+  lowered : parsed.source.functions.mapM (lower (functionNames parsed)) = .ok bodies.toList
+  entry : Expr (functionNames parsed).length [] .byte
+  entryLowered : (infer (functionNames parsed) .empty parsed.source.main >>= expectType .byte) = .ok entry
+  decreases : ∀ arg, (groupBody bodies arg).Decreases byteSmaller arg
+
+private def argumentMeasure (arg : Arg functions) : Nat := arg.2.val
+
+def Verified.value {input : String} (verified : Verified input) : Byte :=
+  runEntry (MeasuredRecursion.run (measure argumentMeasure).wf
+    (groupBody verified.bodies) verified.decreases) (verified.entry.compile emptyEnv .ret)
+
+theorem Verified.evaluates {input : String} (verified : Verified input) :
+    Evaluates (fun arg => MeasuredRecursion.Evaluates (groupBody verified.bodies)
+      (groupBody verified.bodies arg)) emptyEnv verified.entry verified.value := by
+  have ran := runEntry_correct
+    (MeasuredRecursion.run (measure argumentMeasure).wf (groupBody verified.bodies) verified.decreases)
+    (MeasuredRecursion.run_correct (measure argumentMeasure).wf (groupBody verified.bodies) verified.decreases)
+    (verified.entry.compile emptyEnv .ret)
+  obtain ⟨value, evaluated, returned⟩ := verified.entry.compile_sound emptyEnv _ .ret _ ran
+  cases returned
+  exact evaluated
+
+def verify {input : String} (parsed : ParsedPure input) : Except Error (Verified input) := do
+  let names := functionNames parsed
+  unless names.Nodup do throw (.duplicateFunction "recursive group")
+  match lowered : parsed.source.functions.mapM (lower names) with
+  | .error error => throw error
+  | .ok code =>
+    if size : code.length = names.length then
+      let bodies : Vector (Expr names.length [.byte] .byte) names.length :=
+        ⟨code.toArray, by simpa using size⟩
+      let checked := MeasuredRecursion.checkGroup byteSmaller (groupBody bodies)
+      if admitted : checked = true then
+        match entryLowered : (infer names .empty parsed.source.main >>= expectType .byte) with
+        | .error error => throw error
+        | .ok entry =>
+          return ⟨parsed, bodies, by simpa [bodies] using lowered, entry, entryLowered,
+            (MeasuredRecursion.checkGroup_exact byteSmaller _).mp admitted⟩
+      else throw .invalidDecreases
+    else throw .coreType
+
+inductive MIRExpr where
+  | byte (value : Nat)
+  | bool (value : Bool)
+  | var (index : Nat)
+  | eq (left right : MIRExpr)
+  | subSat (left right : MIRExpr)
+  | branch (condition yes no : MIRExpr)
+  | letBind (initial body : MIRExpr)
+  | call (target : Nat) (argument : MIRExpr)
+  deriving Repr, DecidableEq, ToJson, FromJson
+
+private def At.index : At ctx ty → Nat
+  | .here => 0
+  | .there slot => slot.index + 1
+
+def Expr.erase : Expr functions ctx ty → MIRExpr
+  | .byte value => .byte value.val
+  | .bool value => .bool value
+  | .var slot => .var slot.index
+  | .eq left right => .eq left.erase right.erase
+  | .subSat left right => .subSat left.erase right.erase
+  | .branch condition yes no => .branch condition.erase yes.erase no.erase
+  | .letBind initial body => .letBind initial.erase body.erase
+  | .call target arg => .call target.val arg.erase
+
+structure MIR where
+  version : Nat
+  functions : List (String × Option String × MIRExpr)
+  entry : MIRExpr
+  deriving Repr, DecidableEq, ToJson, FromJson
+
+def currentMIRVersion : Nat := 2
+
+def Verified.mir {input : String} (verified : Verified input) : MIR :=
+  ⟨currentMIRVersion,
+    List.zipWith (fun definition code => (definition.name, definition.decreases, code.erase))
+      verified.parsed.source.functions verified.bodies.toList,
+    verified.entry.erase⟩
+
+structure MatchingMIR (input text : String) where
+  accepted : Verified input
+  decoded : decodeCanonicalMIR text = .ok accepted.mir
+
+def verifyMIR {input : String} (parsed : ParsedPure input) (text : String) :
+    Except Error (MatchingMIR input text) := do
+  let accepted ← verify parsed
+  let matched ← matchCanonicalMIR text accepted.mir
+  return ⟨accepted, matched.down⟩
+
+theorem MatchingMIR.corresponds {input text : String} (matched : MatchingMIR input text) :
+    decodeCanonicalMIR text = .ok matched.accepted.mir ∧
+    tokens input = matched.accepted.parsed.source.tokens ∧
+    ∀ arg, (groupBody matched.accepted.bodies arg).Decreases byteSmaller arg :=
+  ⟨matched.decoded, matched.accepted.parsed.spelled, matched.accepted.decreases⟩
+
+end RecursiveByte
 
 structure VerifiedPure (input : String) where
   parsed : ParsedPure input

@@ -1,0 +1,10 @@
+type Grid { north: u8, east: u8, south: u8, west: u8, result: u8, }
+fn select(grid: Grid ~>.{north}) -> View(u8, Shared) {
+  grid.east
+}
+fn main() -> u8 {
+  let mut grid = Grid { north: 11, east: 23, south: 37, west: 49, result: 0, };
+  let loan = select(grid);
+  grid.result = loan;
+  grid.result
+}

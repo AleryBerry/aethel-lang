@@ -25,6 +25,12 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.Core.acquireViews_of_available
 #print axioms Aethel.Core.acquireIndexedViews
 #print axioms Aethel.Core.byteRegionEntry_exact
+#print axioms Aethel.Core.byteRegionEntryFrom_exact
+#print axioms Aethel.SourceVerification.twoRecordEntry_handles
+#print axioms Aethel.SourceVerification.recordEntries_handle
+#print axioms Aethel.SourceVerification.recordEntries_preserves_earlier
+#print axioms Aethel.SourceVerification.CallerFieldAt.entry_handle
+#print axioms Aethel.SourceVerification.TwoRecordReturn.Verified.executes
 #print axioms Aethel.Core.acquireViews_release
 #print axioms Aethel.RustFFI.checkRustSliceAbi_correct
 #print axioms Aethel.RustFFI.runRustBorrowedCall_correct
@@ -1163,3 +1169,110 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.RustInteropPerf.chunked_stream_fold_equiv
 #print axioms Aethel.RustInteropPerf.chunk_sync_ops_strictly_less
 #print axioms Aethel.RustInteropPerf.packed_batch_bytes_strictly_less
+
+#print axioms Aethel.MeasuredLoop.executeBlock_preserves
+#print axioms Aethel.MeasuredLoop.terminates
+
+#print axioms Aethel.MeasuredRecursion.total
+#print axioms Aethel.LinearIndexSolver.noWrapLinear_exact
+#print axioms Aethel.LinearIndexSolver.wordSlices_disjoint
+#print axioms Aethel.LinearIndexSolver.rowIndex_lt_of_row_lt
+#print axioms Aethel.TargetMachineAccess.targetWordAccess_refines_natAccess
+#print axioms Aethel.TargetMachineAccess.aosoa_wordTile_aligned
+#print axioms Aethel.OriginSet.check_correct
+#print axioms Aethel.OriginSet.dangling_local_rejected
+#print axioms Aethel.StatefulCore.stateful_writeView_heap_simulation
+#print axioms Aethel.StatefulCore.StatefulSteps.preserves_boundary_machine
+#print axioms Aethel.SequentialGate.BoundaryInvariant.returnedView_live
+#print axioms Aethel.ScopedCallback.Runs.frame
+#print axioms Aethel.ScopedCallback.Runs.preserves_machine
+#print axioms Aethel.ScopedCallback.Applies.sound
+#print axioms Aethel.ScopedCallback.Applies.frame
+#print axioms Aethel.ScopedCallback.Applies.released
+#print axioms Aethel.MeasuredLoop.progress
+#print axioms Aethel.MeasuredLoop.Step.preserves
+#print axioms Aethel.SequentialGate.BoundaryInvariant.scopedCallback_safe
+
+#print axioms Aethel.ScopedCallback.Runs.frame_sibling
+#print axioms Aethel.ScopedCallback.Applies.frame_sibling
+#print axioms Aethel.SequentialGate.BoundaryInvariant.scopedCallback_preserves
+#print axioms Aethel.ScopedCallback.executeBody_sound
+#print axioms Aethel.ScopedCallback.Runs.executeBody_complete
+#print axioms Aethel.ScopedCallback.Packed.execute_refines
+#print axioms Aethel.ScopedCallback.Packed.Runs.frame
+
+#print axioms Aethel.ScopedCallback.Packed.apply_refines
+
+#print axioms Aethel.LinearIndexSolver.certifiedWordSlices_disjoint
+#print axioms Aethel.LinearIndexSolver.rowMajorWord_lt
+#print axioms Aethel.TargetMachineAccess.targetWordByte_exact
+#print axioms Aethel.StatefulCore.ByteWrites.simulates_boundary
+#print axioms Aethel.StatefulCore.ByteWrites.frames_other
+
+#print axioms Aethel.StatefulCore.packedWrite_simulates_boundary
+#print axioms Aethel.PackedControl.Step.simulates
+#print axioms Aethel.PackedControl.Steps.simulates
+#print axioms Aethel.PackedControl.measuredLoop_terminates
+#print axioms Aethel.PackedControl.measuredLoop_simulates
+#print axioms Aethel.StatefulCore.StatefulSteps.kernel
+#print axioms Aethel.PackedControl.Steps.kernel
+#print axioms Aethel.PackedControl.wholeProgram_byteHeap_simulation
+
+#print axioms Aethel.PackedControl.advance_sound
+
+#print axioms Aethel.SourcePacked.Verified.prefix_byteHeap_safe
+
+#print axioms Aethel.SourceVerification.CheckedWhile.exit_byteHeap
+
+#print axioms Aethel.SourceVerification.Operations.countdown_exit_byteHeap
+#print axioms Aethel.TargetMachineAccess.wordSlot_eq
+#print axioms Aethel.TargetMachineAccess.wordLayoutAccess_exact
+
+#print axioms Aethel.TargetMachineAccess.wordLayoutByte_exact
+
+#print axioms Aethel.SourceVerification.Verified.returnedView_boundary
+#print axioms Aethel.SourceVerification.Verified.resolveReturnedView
+#print axioms Aethel.SourceVerification.Declares.conditionalReturn_fields
+#print axioms Aethel.SourceVerification.Verified.resolveConditionalReturn
+#print axioms Aethel.ViewReturn.admitted_origin
+#print axioms Aethel.SequentialGate.BoundaryInvariant.selectedReturn_live
+
+#print axioms Aethel.ViewReturn.checkCaller_selected
+
+#print axioms Aethel.SequentialGate.BoundaryInvariant.checkedReturn_live
+
+#print axioms Aethel.ViewReturn.checkCaller_correct
+#print axioms Aethel.ViewReturn.resolveChecked_sound
+#print axioms Aethel.ViewReturn.resolveChecked_exact
+#print axioms Aethel.SequentialGate.BoundaryInvariant.resolveReturn_live
+
+#print axioms Aethel.PackedControl.ImageSteps.preserves_typing
+
+#print axioms Aethel.PackedControl.allocatedScope_typed
+
+#print axioms Aethel.SourcePacked.StoresLower.toControl
+
+#print axioms Aethel.SourcePacked.lowerStores_simulates
+#print axioms Aethel.MeasuredRecursion.progress
+#print axioms Aethel.MeasuredRecursion.Step.deterministic
+#print axioms Aethel.MeasuredRecursion.terminates_smallSteps
+
+#print axioms Aethel.MeasuredRecursion.run_correct
+#print axioms Aethel.MeasuredRecursion.Body.checkDecrease_exact
+#print axioms Aethel.MeasuredRecursion.checkFunction_exact
+#print axioms Aethel.LinearIndexSolver.resolveEndpoint_exact
+#print axioms Aethel.LinearIndexSolver.certifyDisjoint_sound
+#print axioms Aethel.LinearIndexSolver.resolveEndpoint_of_fits
+
+#print axioms Aethel.Structured.BranchFacts.natUpper_sound
+
+#print axioms Aethel.SourceVerification.SliceEndpoint.dispatch_executes
+#print axioms Aethel.Functional.Term.eval_natToByte_exact
+
+#print axioms Aethel.MeasuredRecursion.Evaluates.then
+#print axioms Aethel.SourceVerification.RecursiveByte.Expr.compile_sound
+#print axioms Aethel.SourceVerification.RecursiveByte.Verified.evaluates
+
+#print axioms Aethel.SourceVerification.RecursiveByte.MatchingMIR.corresponds
+
+#print axioms Aethel.MeasuredRecursion.checkGroup_exact

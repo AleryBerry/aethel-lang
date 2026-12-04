@@ -1,0 +1,10 @@
+type Cell { output: u8, scratch: u8, }
+fn borrow_output(cell: Cell ~>.{output}) -> View(u8, Shared) {
+  cell.scratch
+}
+fn main() -> u8 {
+  let mut cell = Cell { output: 89, scratch: 20, };
+  let borrowed = borrow_output(cell);
+  cell.scratch = borrowed;
+  cell.scratch
+}

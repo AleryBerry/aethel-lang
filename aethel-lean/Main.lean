@@ -43,7 +43,11 @@ private def usage :=
 
 private inductive ReferenceSource (input : String) where
   | record (verified : SourceVerification.Verified input)
+  | twoRecords (source : SourceVerification.Source)
+      (parsed : SourceVerification.parseSource (SourceVerification.tokens input) = .ok source)
+      (verified : SourceVerification.TwoRecordReturn.Verified source)
   | pure (verified : SourceVerification.VerifiedPure input)
+  | recursive (verified : SourceVerification.RecursiveByte.Verified input)
   | collection (verified : SourceVerification.VerifiedCollection input)
   | ownership (verified : SourceOwnership.Verified input)
   | rust (verified : SourceVerification.VerifiedRustSource input)
@@ -64,17 +68,30 @@ private def checkReferenceSource (input : String) (candidate : Option String) :
     | none => return .collection (← SourceVerification.verifyCollection input)
     | some text => return .collection (← SourceVerification.verifyCollectionMIR input text).accepted
   | some "fn" =>
+    if (SourceVerification.tokens input).contains "decreases" then
+      let parsed ← SourceVerification.parsePure input
+      if parsed.source.functions.any (fun definition => definition.decreases.isSome) then
+        match candidate with
+        | none => return .recursive (← SourceVerification.RecursiveByte.verify parsed)
+        | some text => return .recursive (← SourceVerification.RecursiveByte.verifyMIR parsed text).accepted
     match candidate with
     | none => return .pure (← SourceVerification.verifyPure input)
     | some text => return .pure (← SourceVerification.verifyPureMIR input text).accepted
   | _ =>
+    match parsed : SourceVerification.parseSource (SourceVerification.tokens input) with
+    | .ok source =>
+      if SourceVerification.TwoRecordReturn.targets source then
+        return .twoRecords source parsed (← SourceVerification.TwoRecordReturn.verify source candidate)
+    | .error _ => pure ()
     match candidate with
     | none => return .record (← SourceVerification.verify input)
     | some text => return .record (← SourceVerification.verifyMIR input text).accepted
 
 private def ReferenceSource.emitMIR {input : String} : ReferenceSource input → String
   | .record verified => SourceVerification.encodeMIR verified.mir
+  | .twoRecords _ _ verified => SourceVerification.encodeCanonicalMIR verified.mir
   | .pure verified => SourceVerification.encodeCanonicalMIR verified.mir
+  | .recursive verified => SourceVerification.encodeCanonicalMIR verified.mir
   | .collection verified => SourceVerification.encodeCanonicalMIR verified.parsed.mir
   | .ownership verified => verified.mir.compress
   | .rust verified => SourceVerification.encodeCanonicalMIR verified.mir
@@ -87,7 +104,9 @@ private def observedByte (value : Option UInt8) : Except SourceVerification.Erro
 private def ReferenceSource.observe {input : String} (modelText : Option String) :
     ReferenceSource input → Except SourceVerification.Error String
   | .record verified => observedByte (SourceVerification.execute verified)
+  | .twoRecords _ _ verified => observedByte verified.value
   | .pure verified => return toString (← verified.run).value
+  | .recursive verified => .ok (toString verified.value.val)
   | .collection verified => observedByte verified.run
   | .ownership verified => .ok (toString verified.value)
   | .rust verified => do
@@ -192,7 +211,7 @@ private def checkSourceLawFile (path lawPath : String) : IO UInt32 := do
       return 1
     | .ok (.record accepted) => checkRecordLaws accepted laws
     | .ok (.pure accepted) => checkPureLaws accepted laws
-    | .ok (.collection _) | .ok (.ownership _) | .ok (.rust _) =>
+    | .ok (.twoRecords ..) | .ok (.recursive _) | .ok (.collection _) | .ok (.ownership _) | .ok (.rust _) =>
       IO.eprintln "Source law verification requires a pure module or a byte-record program"
       return 1
   catch err =>
@@ -305,6 +324,7 @@ def main (args : List String) : IO UInt32 := do
     Tests.TraitBridge.run
     Tests.DynamicAndInterop.run
     IntInference.Tests.run
+    PackedControl.Tests.run
     runLitmusCorpus
     IO.println "Lean component checks passed. Full program checker and safety gate remain open."
     return 0

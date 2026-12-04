@@ -36,12 +36,6 @@ structure CallAt (callees : Callees) (root : String) (paths : List String)
   found : callees.lookup name = some callee
   covered : ∀ field ∈ callee.paths, field ∈ paths
 
-private def FunctionMIR.discardResult (callee : FunctionMIR) (rest : Operations) : Operations :=
-  match callee.result with
-  | .unit => rest
-  | .byte offset => .discard (.field offset) rest
-  | .view mode offset => .withView mode offset .done rest
-
 structure ViewBinding where
   name : String
   mode : AccessMode
@@ -158,6 +152,17 @@ inductive Lowers (source : Source) (callees : Callees) (root : String) (paths : 
       Lowers source callees root paths scopes (inside.loanWindow binding).after tail →
       Lowers source callees root paths scopes (.bindView binding name argument inside)
         (.call name callee.body (.withView mode offset body tail))
+  | bindViewIf {inside : Body} : CallAt callees root paths name argument callee →
+      callee.result = .viewIf mode condition comparison right yesOffset noOffset →
+      binding ≠ root → binding ∉ ViewScopes.names scopes →
+      Lowers source callees root paths (⟨binding, mode, yesOffset⟩ :: scopes)
+        (inside.loanWindow binding).before yesBody →
+      Lowers source callees root paths (⟨binding, mode, noOffset⟩ :: scopes)
+        (inside.loanWindow binding).before noBody →
+      Lowers source callees root paths scopes (inside.loanWindow binding).after tail →
+      Lowers source callees root paths scopes (.bindView binding name argument inside)
+        (.call name callee.body (.branch condition comparison right
+          (.withView mode yesOffset yesBody .done) (.withView mode noOffset noBody .done) tail))
   | fork : TasksAt source root paths tasks resolved →
       Lowers source callees root paths scopes next rest →
       Lowers source callees root paths scopes (.fork tasks next) (.fork resolved rest)
@@ -369,6 +374,19 @@ theorem Lowers.unique {source : Source} {callees : Callees} {root : String}
       cases callee.unique invoked
       obtain ⟨rfl, rfl⟩ := FunctionResult.view.inj (result.symm.trans returned)
       rw [inner body (List.nodup_cons.mpr ⟨fresh, views⟩), suffix rest views]
+    | bindViewIf invoked returned =>
+      cases callee.unique invoked
+      cases result.symm.trans returned
+  | bindViewIf callee result _ fresh _ _ _ yes no suffix =>
+    cases second with
+    | bindView invoked returned =>
+      cases callee.unique invoked
+      cases result.symm.trans returned
+    | bindViewIf invoked returned _ _ otherYes otherNo rest =>
+      cases callee.unique invoked
+      cases result.symm.trans returned
+      have scopeNames := List.nodup_cons.mpr ⟨fresh, views⟩
+      rw [yes otherYes scopeNames, no otherNo scopeNames, suffix rest views]
   | fork tasks _ after =>
     cases second with
     | fork same rest => rw [tasks.unique same names, after rest views]
@@ -385,12 +403,22 @@ instance (source : Source) (paths : List String) : Decidable (Contract source pa
 instance (calleePaths callerPaths : List String) : Decidable (allowsCall calleePaths callerPaths) :=
   inferInstanceAs (Decidable (∀ field ∈ calleePaths, field ∈ callerPaths))
 
+private def returnOperand : ByteOperand FieldPath → ByteOperand SourcePlace
+  | .literal value => .literal value
+  | .place field => .place (.field field)
+
 inductive ReturnsAt (source : Source) (root : String) (paths : List String) :
     HelperResult → FunctionResult → Prop where
   | unit : ReturnsAt source root paths .unit .unit
   | byte : FieldAt source root paths path offset → ReturnsAt source root paths (.byte path) (.byte offset)
   | view : FieldAt source root paths path offset →
       ReturnsAt source root paths (.view mode path) (.view mode offset)
+
+  | viewIf : FieldAt source root paths condition offset →
+      OperandAt source root paths [] (returnOperand right) bound →
+      FieldAt source root paths yes yesOffset → FieldAt source root paths no noOffset →
+      ReturnsAt source root paths (.viewIf mode condition comparison right yes no)
+        (.viewIf mode (.field offset) comparison bound yesOffset noOffset)
 
 private theorem ReturnsAt.unique {source : Source} {root : String} {paths : List String}
     {result : HelperResult} {left right : FunctionResult}
@@ -404,6 +432,12 @@ private theorem ReturnsAt.unique {source : Source} {root : String} {paths : List
   | view first =>
     cases second with
     | view second => exact congrArg (FunctionResult.view _) (first.unique second names)
+
+  | viewIf guard operand yes no =>
+    cases second with
+    | viewIf otherGuard otherOperand otherYes otherNo =>
+      rw [guard.unique otherGuard names, operand.unique otherOperand names List.nodup_nil,
+        yes.unique otherYes names, no.unique otherNo names]
 
 /-- Only earlier declarations are visible within a helper. This gives an
 acyclic call graph and prevents an unverified helper body from being used. -/
@@ -490,7 +524,7 @@ private theorem ReturnsAt.view_origin {source : Source} {root : String} {paths :
     {mode : AccessMode} {offset : Nat} (view : result = .view mode offset) :
     ∃ field, syntaxResult = .view mode field ∧ FieldAt source root paths field offset := by
   cases returned with
-  | unit | byte => cases view
+  | unit | byte | viewIf => cases view
   | view located =>
     cases view
     exact ⟨_, rfl, located⟩
@@ -617,13 +651,24 @@ theorem Lowers.writesWithin {source : Source} {callees : Callees} {root : String
     · exact ((known _ _ resolved.found).weaken resolved.covered) offset called
     · apply ih
       unfold FunctionMIR.discardResult at rest
-      split at rest <;> simpa [Operations.writes] using rest
+      split at rest
+      all_goals try simpa [Operations.writes] using rest
+      simp only [Operations.writes] at rest
+      split at rest <;> simpa using rest
   | scopedCall _ _ _ inside after =>
     exact (List.mem_append.mp written).elim (fun invoked => inside (ScopedHelper.expand_writes _ invoked)) after
   | bindView callee _ _ _ _ _ inside after =>
     rcases List.mem_append.mp written with called | remaining
     · exact ((known _ _ callee.found).weaken callee.covered) offset called
     · exact (List.mem_append.mp remaining).elim inside after
+  | bindViewIf callee _ _ _ _ _ _ yes no after =>
+    rcases List.mem_append.mp written with called | remaining
+    · exact ((known _ _ callee.found).weaken callee.covered) offset called
+    simp only [Operations.writes, List.append_nil] at remaining
+    split at remaining
+    · exact (List.mem_append.mp remaining).elim yes after
+    · exact (List.mem_append.mp remaining).elim no after
+    · exact (List.mem_append.mp remaining).elim (fun either => (List.mem_append.mp either).elim yes no) after
   | fork tasks _ after =>
     exact (List.mem_append.mp written).elim tasks.writeWithin after
 
@@ -670,6 +715,62 @@ private structure ResolvedView (scopes : ViewScopes) (name : String) where
   mode : AccessMode
   offset : Nat
   found : scopes[index]? = some ⟨name, mode, offset⟩
+
+/-- Resolve a field through the ordered actual arguments of a two-record call. -/
+inductive CallerRecord where
+  | first
+  | second
+  deriving DecidableEq, Repr
+
+def CallerRecord.owner : CallerRecord → OwnerId
+  | .first => 0
+  | .second => 1
+
+def CallerRecord.handle (side : CallerRecord) (firstWidth offset : Nat) : HandleId :=
+  match side with
+  | .first => offset
+  | .second => firstWidth + offset
+
+inductive CallerFieldAt (source : Source) (second : SourceRecordInitializer)
+    (firstParameter secondParameter : RecordParameter) (path : FieldPath) :
+    CallerRecord → Nat → Prop where
+  | first : FieldAt source firstParameter.name firstParameter.paths path offset →
+      CallerFieldAt source second firstParameter secondParameter path .first offset
+  | second : FieldAt { source with fields := second.fields }
+      secondParameter.name secondParameter.paths path offset →
+      CallerFieldAt source second firstParameter secondParameter path .second offset
+
+def resolveCallerField (source : Source) (second : SourceRecordInitializer)
+    (firstParameter secondParameter : RecordParameter) (path : FieldPath) :
+    Except Error { resolved : CallerRecord × Nat //
+      CallerFieldAt source second firstParameter secondParameter path resolved.1 resolved.2 } := do
+  if firstParameter.name = secondParameter.name then
+    throw (.duplicateParameter firstParameter.name)
+  else if path.root = firstParameter.name then
+    let field ← resolveField source firstParameter.name firstParameter.paths path
+    return ⟨(.first, field.val), .first field.property⟩
+  else
+    let field ← resolveField { source with fields := second.fields }
+      secondParameter.name secondParameter.paths path
+    return ⟨(.second, field.val), .second field.property⟩
+
+theorem CallerFieldAt.entry_handle {source : Source} {second : SourceRecordInitializer}
+    {firstParameter secondParameter : RecordParameter} {path : FieldPath}
+    {side : CallerRecord} {offset : Nat} {entered : State}
+    (field : CallerFieldAt source second firstParameter secondParameter path side offset)
+    (ran : Core.run {} (twoRecordEntry (source.fields.map Prod.snd) (second.fields.map Prod.snd)) =
+      some entered) :
+    entered.handle (side.handle source.fields.length offset) =
+      some ⟨⟨side.owner, offset⟩, .exclusive⟩ := by
+  obtain ⟨left, right⟩ := twoRecordEntry_handles ran
+  cases field with
+  | first located =>
+    obtain ⟨_, _, _, found⟩ := located
+    exact left offset (by simpa using (List.getElem?_eq_some_iff.mp found).choose)
+  | second located =>
+    obtain ⟨_, _, _, found⟩ := located
+    simpa [CallerRecord.handle, CallerRecord.owner] using
+      right offset (by simpa using (List.getElem?_eq_some_iff.mp found).choose)
 
 private def resolveView (scopes : ViewScopes) (name : String) : Except Error (ResolvedView scopes name) :=
   match found : scopes.findIdx? (fun entry => entry.name == name) with
@@ -743,6 +844,15 @@ private def lowerReturn (source : Source) (root : String) (paths : List String) 
   | .view mode field => do
     let offset ← resolveField source root paths field
     return ⟨.view mode offset.val, .view offset.property⟩
+  | .viewIf mode guard comparison right yes no => do
+    let access ← resolveField source root paths guard
+    let bound ← lowerOperand source root paths [] (returnOperand right)
+    let yesField ← resolveField source root paths yes
+    let noField ← resolveField source root paths no
+    return ⟨.viewIf mode (.field access.val) comparison bound.val yesField.val noField.val,
+      .viewIf access.property bound.property yesField.property noField.property⟩
+
+  | .viewTree .. => throw (.syntax "nested view return requires record call lowering")
 
 private def lowerTask (source : Source) (root : String) (paths : List String) :
     (task : SourceTask) → Except Error (Subtype (TaskAccessesAt source root paths task))
@@ -864,7 +974,18 @@ private def lowerBody (source : Source) (callees : Callees) (root : String) (pat
         fun localScopes part _ => lowerBody source callees root paths localScopes part
       return ⟨.call name callee.val.body (.withView mode offset loan.val.1 loan.val.2),
         .bindView callee.property returns fresh.down.1 fresh.down.2 loan.property.1 loan.property.2⟩
+    | .viewIf mode condition comparison right yesOffset noOffset =>
+      let window := inside.loanWindow binding
+      have _beforeSize := (inside.loanWindow binding).beforeSize
+      have _afterSize := (inside.loanWindow binding).afterSize
+      let yes ← lowerBody source callees root paths (⟨binding, mode, yesOffset⟩ :: scopes) window.before
+      let no ← lowerBody source callees root paths (⟨binding, mode, noOffset⟩ :: scopes) window.before
+      let rest ← lowerBody source callees root paths scopes window.after
+      return ⟨.call name callee.val.body (.branch condition comparison right
+          (.withView mode yesOffset yes.val .done) (.withView mode noOffset no.val .done) rest.val),
+        .bindViewIf callee.property returns fresh.down.1 fresh.down.2 yes.property no.property rest.property⟩
     | _ => throw (.invalidCallResult name)
+  | .bindViewMany .. => throw (.syntax "multiple record call lowering")
   | .fork tasks next => do
     let lowered ← lowerTasks source root paths tasks
     let rest ← lowerBody source callees root paths scopes next
@@ -877,6 +998,8 @@ private def lowerHelpers (source : Source) (callees : Callees) :
     (helpers : List Helper) → Except Error (Subtype (Declares source callees helpers))
   | [] => .ok ⟨[], .done⟩
   | helper :: rest => do
+    unless helper.additionalParameters.isEmpty do
+      throw (.syntax "multiple record parameter lowering")
     if valid : callees.lookup helper.name = none ∧ Contract source helper.paths then
       let body ← lowerBody source callees helper.parameter helper.paths [] helper.body
       let result ← lowerReturn source helper.parameter helper.paths helper.result
@@ -927,6 +1050,8 @@ structure CheckedRecord where
   checked : mir.check = true
 
 def checkRecord (source : Source) : Except Error { record : CheckedRecord // record.source = source } := do
+  unless source.additionalRecords.isEmpty do
+    throw (.syntax "multiple record entry lowering")
   let lowered ← lower source
   if safe : lowered.val.check = true then
     return ⟨⟨source, lowered.val, lowered.property, safe⟩, rfl⟩
@@ -1025,3 +1150,420 @@ theorem MatchingMIR.corresponds {input text : String} (matchMIR : MatchingMIR in
     matchMIR.accepted.spelled, matchMIR.accepted.lowers, matchMIR.accepted.executes⟩
 
 end Aethel.SourceVerification
+
+namespace Aethel.SourceVerification.TwoRecordReturn
+
+open Core Functional Structured Lean
+
+structure ReturnedField where
+  handle : HandleId
+  owner : OwnerId
+  offset : Nat
+  deriving ToJson
+
+inductive ReturnChoice where
+  | field (mode : AccessMode) (field : ReturnedField)
+  | branch (mode : AccessMode) (guard : HandleId) (comparison : Comparison)
+      (right : ByteOperand HandleId) (yes no : ReturnedField)
+  | nested (guard : HandleId) (comparison : Comparison)
+      (right : ByteOperand HandleId) (yes no : ReturnChoice)
+  deriving ToJson
+
+deriving instance ToJson for AccessTarget
+
+inductive FieldBlock where
+  | done
+  | discard (target : AccessTarget) (next : FieldBlock)
+  | assign (target : AccessTarget) (value : UInt8) (next : FieldBlock)
+  | copy (target source : AccessTarget) (next : FieldBlock)
+  | subtract (target source : AccessTarget) (amount : UInt8) (next : FieldBlock)
+  | branch (guard : AccessTarget) (comparison : Comparison) (right : ByteOperand AccessTarget)
+      (yes no next : FieldBlock)
+  | range (first stop : ByteOperand AccessTarget) (body next : FieldBlock)
+  | countdown (counter : AccessTarget) (threshold amount : UInt8) (body next : FieldBlock)
+  | scope (mode : AccessMode) (view : ViewId) (handle : HandleId) (body after next : FieldBlock)
+  | reborrow (view : ViewId) (mode : AccessMode) (body next : FieldBlock)
+  | call (name : String) (firstView : ViewId) (body next : FieldBlock)
+  deriving ToJson
+
+private def bindOperand (operand : ByteOperand AccessTarget)
+    (body : Code (.byte :: ctx)) : Code ctx :=
+  match operand with
+  | .literal value => .letValue (.byte value) body
+  | .place target => .read target body
+
+private def rebaseTarget (base : Nat) : AccessTarget → AccessTarget
+  | .handle id => .handle id
+  | .view id => .view (base + id)
+
+private def rebaseOperand (base : Nat) : ByteOperand AccessTarget → ByteOperand AccessTarget
+  | .literal value => .literal value
+  | .place target => .place (rebaseTarget base target)
+
+private def FieldBlock.code : FieldBlock → Nat → Continuation → Continuation
+  | .done, _, rest => rest
+  | .discard target next, base, rest => fun ctx =>
+    .read (rebaseTarget base target) (next.code base rest (.byte :: ctx))
+  | .assign target value next, base, rest => fun ctx =>
+    .write (rebaseTarget base target) (.byte value) (next.code base rest ctx)
+  | .copy target source next, base, rest => fun ctx =>
+    .read (rebaseTarget base source) (.write (rebaseTarget base target) (.var .here) (next.code base rest (.byte :: ctx)))
+  | .subtract target source amount next, base, rest => fun ctx =>
+    .read (rebaseTarget base source) (.write (rebaseTarget base target) (.byteSubSat (.var .here) (.byte amount))
+      (next.code base rest (.byte :: ctx)))
+  | .branch guard comparison right yes no next, base, rest => fun ctx =>
+    let join := next.code base rest
+    let choose : Code (.byte :: .byte :: ctx) :=
+      .branch (comparison.term (.var (.there .here)) (.var .here))
+        (yes.code base join _) (no.code base join _)
+    .read (rebaseTarget base guard) (bindOperand (rebaseOperand base right) choose)
+  | .range first stop body next, base, rest => fun ctx =>
+    bindOperand (rebaseOperand base first) (bindOperand (rebaseOperand base stop) (selectRange first stop fun count =>
+      repeatCode (body.code base) count (next.code base rest) (.byte :: .byte :: ctx)))
+
+  | .countdown counter threshold amount body next, base, rest => fun ctx =>
+    let iteration : Continuation → Continuation := fun tail _ =>
+      .read (rebaseTarget base counter) (.write (rebaseTarget base counter) (.byteSubSat (.var .here) (.byte amount)) (body.code base tail _))
+    let repetitions := IterationCount.countdown threshold amount
+    .read (rebaseTarget base counter) (.selectByte (.var .here) fun initial =>
+      repeatCode iteration (repetitions.ofByte initial.val) (next.code base rest) (.byte :: ctx))
+
+  | .scope mode id handle body after next, base, rest => fun ctx =>
+    .instruction (.reserve (base + id) handle mode)
+      (body.code base (fun inner => .instruction (.release (base + id)) (after.code base (next.code base rest) inner)) ctx)
+
+  | .reborrow _ _ body next, base, rest => body.code base (next.code base rest)
+  | .call _ firstView body next, base, rest => body.code (base + firstView) (next.code base rest)
+
+private abbrev LoanOrigins := List (ViewId × List HandleId)
+
+private def writtenHandles (origins : LoanOrigins) : AccessTarget → List HandleId
+  | .handle handle => [handle]
+  | .view view => (origins.lookup view).getD []
+
+private def FieldBlock.writes (origins : LoanOrigins) : FieldBlock → List HandleId
+  | .done => []
+  | .discard _ next => next.writes origins
+  | .assign target _ next | .copy target _ next | .subtract target _ _ next =>
+    writtenHandles origins target ++ next.writes origins
+  | .branch _ _ _ yes no next => yes.writes origins ++ no.writes origins ++ next.writes origins
+  | .range _ _ body next | .reborrow _ _ body next => body.writes origins ++ next.writes origins
+  | .call _ _ body next => body.writes [] ++ next.writes origins
+  | .countdown target _ _ body next =>
+    writtenHandles origins target ++ body.writes origins ++ next.writes origins
+  | .scope _ id handle body after next =>
+    body.writes ((id, [handle]) :: origins) ++ after.writes origins ++ next.writes origins
+
+structure MIR where
+  version : Nat := 1
+  records : List (String × List (String × UInt8))
+  helper : String
+  formals : List (String × List String)
+  actuals : List String
+  helperBody : FieldBlock
+  choice : ReturnChoice
+  callerLoan : FieldBlock
+  callerTail : FieldBlock
+  result : HandleId
+  deriving ToJson
+
+private def useReturned (mode : AccessMode) (field : ReturnedField)
+    (loan : FieldBlock) (rest : Continuation) : Code ctx :=
+  .instruction (.reserve 0 field.handle mode)
+    (.requireLocation (.view 0) ⟨field.owner, field.offset⟩
+      (loan.code 0 (fun inner => .instruction (.release 0) (rest inner)) ctx))
+
+private def branchReturn (guard : HandleId) (comparison : Comparison) (right : ByteOperand HandleId)
+    (yes no : Continuation) : Continuation := fun ctx =>
+  let choose : Code (.byte :: .byte :: ctx) :=
+    .branch (comparison.term (.var (.there .here)) (.var .here)) (yes _) (no _)
+  .read (.handle guard) (match right with
+    | .literal value => .letValue (.byte value) choose
+    | .place handle => .read (.handle handle) choose)
+
+private def ReturnChoice.code (loan : FieldBlock) (exit : Continuation) : ReturnChoice → Continuation
+  | .field mode returned => fun _ => useReturned mode returned loan exit
+  | .branch mode guard comparison right yes no =>
+    branchReturn guard comparison right (fun _ => useReturned mode yes loan exit)
+      (fun _ => useReturned mode no loan exit)
+  | .nested guard comparison right yes no =>
+    branchReturn guard comparison right (yes.code loan exit) (no.code loan exit)
+
+def MIR.code (mir : MIR) : Code [] :=
+  let exit := mir.callerTail.code 0 (fun _ =>
+    Code.prepend (.read mir.result :: (List.range mir.records.length).reverse.map .destroy) .finish)
+  Code.prepend (recordEntries 0 0 (mir.records.map fun record => record.2.map Prod.snd))
+    (mir.helperBody.code 0 (mir.choice.code mir.callerLoan exit) [])
+
+def targets (source : Source) : Bool :=
+  !source.additionalRecords.isEmpty || source.functions.any (fun helper =>
+    !helper.additionalParameters.isEmpty || match helper.result with
+      | .viewTree .. => true
+      | _ => false)
+
+private def lowerBlockOperand (resolve : SourcePlace → Except Error AccessTarget) :
+    ByteOperand SourcePlace → Except Error (ByteOperand AccessTarget)
+  | .literal value => pure (.literal value)
+  | .place target => return .place (← resolve target)
+
+private structure LocalLoan where
+  name : String
+  mode : AccessMode
+  handles : List HandleId
+  downgraded : Bool
+
+private def findLoan (loans : List LocalLoan) (name : String) : Except Error (Nat × LocalLoan) := do
+  let some index := loans.findIdx? (fun loan => loan.name == name) | throw (.unknownView name)
+  let some loan := loans[index]? | throw (.unknownView name)
+  return (index, loan)
+
+private def resolveBlockPlace (field : FieldPath → Except Error HandleId) (loans : List LocalLoan)
+    (writing : Bool) : SourcePlace → Except Error AccessTarget
+  | .field path => return .handle (← field path)
+  | .view name => do
+    let (index, loan) ← findLoan loans name
+    if writing && loan.downgraded then throw (.immutableView name)
+    return .view (loans.length - (index + 1))
+
+private def ReturnChoice.authority : ReturnChoice → AccessMode × List HandleId
+  | .field mode returned => (mode, [returned.handle])
+  | .branch mode _ _ _ yes no => (mode, [yes.handle, no.handle])
+  | .nested _ _ _ yes no =>
+    let (mode, handles) := yes.authority
+    (mode, handles ++ no.authority.2)
+
+private def ReturnChoice.scope (id : ViewId) (active rest : FieldBlock) : ReturnChoice → FieldBlock
+  | .field mode returned => .scope mode id returned.handle active .done rest
+  | .branch mode guard comparison right yes no =>
+    let bound := match right with
+      | .literal value => ByteOperand.literal value
+      | .place handle => .place (.handle handle)
+    .branch (.handle guard) comparison bound (.scope mode id yes.handle active .done .done)
+      (.scope mode id no.handle active .done .done) rest
+
+  | .nested guard comparison right yes no =>
+    let bound := match right with
+      | .literal value => ByteOperand.literal value
+      | .place handle => .place (.handle handle)
+    .branch (.handle guard) comparison bound (yes.scope id active .done) (no.scope id active .done) rest
+
+private def lowerViewTree (field : FieldPath → Except Error ReturnedField) (mode : AccessMode) :
+    ViewResult → Except Error ReturnChoice
+  | .field path => return .field mode (← field path)
+  | .branch guard comparison right yes no => do
+    let condition ← field guard
+    let bound ← match right with
+      | .literal value => pure (.literal value)
+      | .place path => pure (.place (← field path).handle)
+    return .nested condition.handle comparison bound (← lowerViewTree field mode yes) (← lowerViewTree field mode no)
+
+private def lowerReturnChoice (field : FieldPath → Except Error ReturnedField) (name : String) :
+    HelperResult → Except Error ReturnChoice
+  | .view mode path => return .field mode (← field path)
+  | .viewIf mode guard comparison right yes no => do
+    let condition ← field guard
+    let bound ← match right with
+      | .literal value => pure (.literal value)
+      | .place path => pure (.place (← field path).handle)
+    return .branch mode condition.handle comparison bound (← field yes) (← field no)
+  | .viewTree mode result => lowerViewTree field mode result
+  | _ => throw (.invalidCallResult name)
+
+private structure RecordCall where
+  body : FieldBlock
+  returned : Option ReturnChoice
+
+private def lowerFieldBlock (call : String → List String → Except Error RecordCall) (field : FieldPath → Except Error HandleId) (roots : List String)
+    (loans : List LocalLoan) (block : Body) : Except Error FieldBlock := do
+  let resolve := resolveBlockPlace field loans false
+  let write := resolveBlockPlace field loans true
+  match block with
+  | .done => pure .done
+  | .discard place next => do
+    return .discard (← resolve place) (← lowerFieldBlock call field roots loans next)
+  | .assign destination value next => do
+    return .assign (← write destination) value (← lowerFieldBlock call field roots loans next)
+  | .copy destination source next => do
+    return .copy (← write destination) (← resolve source) (← lowerFieldBlock call field roots loans next)
+  | .subtractFrom destination source amount next => do
+    return .subtract (← write destination) (← resolve source) amount
+      (← lowerFieldBlock call field roots loans next)
+  | .branch guard form yes no next => do
+    let condition ← resolve guard
+    let bound ← lowerBlockOperand resolve form.operand
+    return .branch condition form.comparison bound (← lowerFieldBlock call field roots loans yes)
+      (← lowerFieldBlock call field roots loans no) (← lowerFieldBlock call field roots loans next)
+  | .range first stop body next => do
+    return .range (← lowerBlockOperand resolve first) (← lowerBlockOperand resolve stop)
+      (← lowerFieldBlock call field roots loans body) (← lowerFieldBlock call field roots loans next)
+  | .countdown counter threshold amount _ afterDecrease next => do
+    let handle ← field counter
+    let effects ← lowerFieldBlock call field roots loans afterDecrease
+    let origins := loans.reverse.zipIdx |>.map fun (loan, id) => (id, loan.handles)
+    if handle ∈ effects.writes origins then
+      throw .invalidDecreases
+    else
+      return .countdown (.handle handle) threshold amount effects (← lowerFieldBlock call field roots loans next)
+  | .view mode name (.field path) inside next => do
+    if roots.contains name || loans.any (fun loan => loan.name == name) then
+      throw (.invalidArgument name)
+    let handle ← field path
+    let window := inside.loanWindow name
+    have _beforeSize := (inside.loanWindow name).beforeSize
+    have _afterSize := (inside.loanWindow name).afterSize
+    let active ← lowerFieldBlock call field roots (⟨name, mode, [handle], false⟩ :: loans) window.before
+    let after ← lowerFieldBlock call field roots loans window.after
+    let rest ← lowerFieldBlock call field roots loans next
+    return .scope mode loans.length handle active after rest
+  | .view mode name (.view parent) inside next => do
+    if roots.contains name || loans.any (fun loan => loan.name == name) then
+      throw (.invalidArgument name)
+    let (index, loan) ← findLoan loans parent
+    unless loan.mode.Allows mode do throw (.invalidReborrow parent)
+    let child ← lowerFieldBlock call field roots (loans.set index ⟨name, mode, loan.handles, loan.downgraded || loan.mode != mode⟩) inside
+    let rest ← lowerFieldBlock call field roots loans next
+    return .reborrow (loans.length - (index + 1)) mode child rest
+  | .call name argument next => do
+    let callee ← call name [argument]
+    let rest ← lowerFieldBlock call field roots loans next
+    let after := match callee.returned with
+      | none => rest
+      | some choice => choice.scope loans.length .done rest
+    return .call name loans.length callee.body after
+  | .bindView binding name argument inside => do
+    if roots.contains binding || loans.any (fun loan => loan.name == binding) then
+      throw (.invalidArgument binding)
+    let callee ← call name [argument]
+    let some choice := callee.returned | throw (.invalidCallResult name)
+    let (mode, handles) := choice.authority
+    let window := inside.loanWindow binding
+    have _beforeSize := (inside.loanWindow binding).beforeSize
+    have _afterSize := (inside.loanWindow binding).afterSize
+    let active ← lowerFieldBlock call field roots (⟨binding, mode, handles, false⟩ :: loans) window.before
+    let rest ← lowerFieldBlock call field roots loans window.after
+    return .call name loans.length callee.body (choice.scope loans.length active rest)
+  | .bindViewMany binding name first additional inside => do
+    if roots.contains binding || loans.any (fun loan => loan.name == binding) then
+      throw (.invalidArgument binding)
+    let callee ← call name (first :: additional)
+    let some choice := callee.returned | throw (.invalidCallResult name)
+    let (mode, handles) := choice.authority
+    let window := inside.loanWindow binding
+    have _beforeSize := (inside.loanWindow binding).beforeSize
+    have _afterSize := (inside.loanWindow binding).afterSize
+    let active ← lowerFieldBlock call field roots (⟨binding, mode, handles, false⟩ :: loans) window.before
+    let rest ← lowerFieldBlock call field roots loans window.after
+    return .call name loans.length callee.body (choice.scope loans.length active rest)
+  | _ => throw (.syntax "two-record field statements")
+termination_by sizeOf block
+decreasing_by all_goals simp_wf <;> omega
+
+private structure RecordSlot where
+  owner : OwnerId
+  first : HandleId
+  fields : List (String × UInt8)
+
+private def recordSlots (owner : OwnerId) (first : HandleId) :
+    List (String × List (String × UInt8)) → List (String × RecordSlot)
+  | [] => []
+  | (name, fields) :: rest =>
+    (name, ⟨owner, first, fields⟩) :: recordSlots (owner + 1) (first + fields.length) rest
+
+private abbrev RecordBindings := List (String × (List String × RecordSlot))
+
+private structure RecordHelper where
+  parameters : List RecordParameter
+  instantiate : List RecordSlot → Except Error RecordCall
+
+private def resolveBoundField (source : Source) (bindings : RecordBindings)
+    (path : FieldPath) : Except Error ReturnedField := do
+  let some (paths, slot) := bindings.lookup path.root | throw (.unknownField path.root path.field)
+  let offset ← resolveField { source with fields := slot.fields } path.root paths path
+  return ⟨slot.first + offset.val, slot.owner, offset.val⟩
+
+private def resolveRecordCall (known : List (String × RecordHelper))
+    (bindings : RecordBindings) (name : String) (arguments : List String) : Except Error RecordCall := do
+  let some helper := known.lookup name | throw (.unknownFunction name)
+  unless arguments.length == helper.parameters.length && decide arguments.Nodup do
+    throw (.invalidArgument name)
+  let actuals ← (arguments.zip helper.parameters).mapM fun (argument, parameter) => do
+    let some (paths, slot) := bindings.lookup argument | throw (.invalidArgument name)
+    unless parameter.paths.all paths.contains do throw (.invalidContract name)
+    return slot
+  helper.instantiate actuals
+
+private def lowerRecordHelpers (source : Source) (slots : List RecordSlot)
+    (helpers : List Helper) : Except Error (List (String × RecordHelper)) :=
+  helpers.foldlM (fun known helper => do
+    unless (known.lookup helper.name).isNone do throw (.duplicateFunction helper.name)
+    let first : RecordParameter := ⟨helper.parameter, helper.paths⟩
+    let parameters := first :: helper.additionalParameters
+    unless (parameters.map RecordParameter.name).Nodup do throw (.duplicateParameter helper.name)
+    let instantiate := fun actuals => do
+      let bindings := (parameters.zip actuals).map fun (parameter, slot) =>
+        (parameter.name, parameter.paths, slot)
+      let field := resolveBoundField source bindings
+      let handle := fun path => return (← field path).handle
+      let body ← lowerFieldBlock (resolveRecordCall known bindings) handle (bindings.map Prod.fst) [] helper.body
+      let returned ← match helper.result with
+        | .unit => pure none
+        | result => pure (some (← lowerReturnChoice field helper.name result))
+      return (⟨body, returned⟩ : RecordCall)
+    let sample := slots.take parameters.length
+    unless sample.length == parameters.length do throw (.invalidArgument helper.name)
+    let _ ← instantiate sample
+    return (helper.name, ⟨parameters, instantiate⟩) :: known) []
+
+private def lower (source : Source) : Except Error MIR := do
+  let records := (source.root, source.fields) ::
+    source.additionalRecords.map (fun entry => (entry.name, entry.fields))
+  let slots := recordSlots 0 0 records
+  let bindings := slots.map fun (name, slot) => (name, slot.fields.map Prod.fst, slot)
+  let roots := slots.map Prod.fst
+  unless roots.Nodup do throw (.invalidArgument source.root)
+  let [] := source.moves | throw (.syntax "unmoved caller records")
+  let [] := source.scopedHelpers | throw (.syntax "record view helper")
+  let (binding, name, actuals, inside) ← match source.body with
+    | .bindViewMany binding name first additional inside => pure (binding, name, first :: additional, inside)
+    | .bindView binding name argument inside => pure (binding, name, [argument], inside)
+    | _ => throw (.syntax "bound record view call")
+  let known ← lowerRecordHelpers source (slots.map Prod.snd) source.functions
+  let some helper := known.lookup name | throw (.unknownFunction name)
+  let callerCall := resolveRecordCall known bindings
+  let called ← callerCall name actuals
+  let some choice := called.returned | throw (.invalidCallResult name)
+  unless binding ∉ roots do throw (.invalidArgument binding)
+  let window := inside.loanWindow binding
+  let (loanMode, loanHandles) := choice.authority
+  let field := fun path => return (← resolveBoundField source bindings path).handle
+  let callerLoan ← lowerFieldBlock callerCall field roots [⟨binding, loanMode, loanHandles, false⟩] window.before
+  let callerTail ← lowerFieldBlock callerCall field roots [] window.after
+  let result ← field source.result
+  return ⟨1, records, name, helper.parameters.map (fun parameter => (parameter.name, parameter.paths)),
+    actuals, called.body, choice, callerLoan, callerTail, result⟩
+
+structure Verified (source : Source) where
+  mir : MIR
+  lowered : lower source = .ok mir
+  checked : Structured.check {} mir.code = true
+
+def verify (source : Source) (candidate : Option String) : Except Error (Verified source) := do
+  match lowered : lower source with
+  | .error error => throw error
+  | .ok mir =>
+    if let some text := candidate then
+      let decoded ← (Json.parse text).mapError fun _ => Error.invalidSourceMIR
+      unless encodeCanonicalMIR decoded = encodeCanonicalMIR mir do throw .sourceMIRMismatch
+    if checked : Structured.check {} mir.code = true then
+      return ⟨mir, lowered, checked⟩
+    else throw .resourceConflict
+
+theorem Verified.executes {source : Source} (verified : Verified source) :
+    ∃ steps final, Structured.Executes Env.empty {} verified.mir.code steps final ∧ final.views = [] :=
+  check_executes _ _ _ verified.checked
+
+def Verified.value {source : Source} (verified : Verified source) : Option UInt8 := do
+  let (_, final) ← runCode Env.empty {} verified.mir.code
+  final.observations.head?
+
+end Aethel.SourceVerification.TwoRecordReturn

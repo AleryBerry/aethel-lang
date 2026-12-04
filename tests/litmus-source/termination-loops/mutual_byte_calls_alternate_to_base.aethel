@@ -1,0 +1,9 @@
+fn even_step(n: u8) -> u8 decreases n {
+  if n == 0 { 13 } else { odd_step(n -| 1) }
+}
+fn odd_step(n: u8) -> u8 decreases n {
+  if n == 0 { 21 } else { even_step(n -| 1) }
+}
+fn main() -> u8 {
+  even_step(5)
+}

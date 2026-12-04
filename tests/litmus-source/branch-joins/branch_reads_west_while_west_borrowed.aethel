@@ -1,0 +1,8 @@
+type Grid { north: u8, east: u8, south: u8, west: u8, }
+fn main() -> u8 {
+  let mut grid = Grid { north: 11, east: 23, south: 37, west: 49, };
+  view exclusive loan = grid.west {
+    if grid.west == 0 { let _ = loan; } else { let _ = loan; };
+  };
+  grid.west
+}

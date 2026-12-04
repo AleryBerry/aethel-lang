@@ -770,6 +770,19 @@ theorem PackedRecord.Memory.closeScope_allocations {record : PackedRecord abi sc
     cases equal
     exact closeView_allocations released
 
+theorem PackedRecord.Memory.closeScope_inactive {record : PackedRecord abi schema}
+    {memory next : record.Memory} {id : Nat} (closed : memory.closeScope id = some next) :
+    next.scopeActive id = false := by
+  obtain ⟨scope, _, restored⟩ := Option.bind_eq_some_iff.mp closed
+  have scopes : next.scopes = memory.scopes.filter (fun entry => entry.1 != id) := by
+    split at restored
+    · cases restored
+      rfl
+    · obtain ⟨_, _, equal⟩ := Option.bind_eq_some_iff.mp restored
+      cases equal
+      rfl
+  simp [scopeActive, scope?, activeScope?, scopes, List.find?_filter]
+
 def PackedRecord.Memory.openScopeProgram {record : PackedRecord abi schema} (memory next : record.Memory) :
     Option Program :=
   next.scopes.head?.map fun (_, scope) => scope.view.startTrace record.owner memory.heap.freshHandle

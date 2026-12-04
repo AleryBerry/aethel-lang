@@ -185,6 +185,7 @@ pub const Binding = struct {
     range: ?IntRange,
     mutable: bool,
     moved: bool,
+    explicitly_moved: bool = false,
     authorized_paths: ?[]const usize,
     decl_span: ast.Span,
     ssa_version: u32 = 0,
@@ -196,14 +197,23 @@ pub const Binding = struct {
     view_field_idx: ?usize = null,
     view_index_key: ?AccessIndex = null,
     view_is_caller_rooted: bool = false,
+    known_variant: ?[]const u8 = null,
+    known_collection_len: ?usize = null,
     known_vec_len: ?usize = null,
     known_vec_cap: ?usize = null,
+};
+
+pub const CaseCaptureCheck = struct {
+    first_arm_binding: usize,
+    capture: ?ast.Span = null,
+    parent: ?*CaseCaptureCheck,
 };
 
 pub const ActiveView = struct {
     id: usize,
     binding_name: ?[]const u8,
     root_name: []const u8,
+    root_decl_start: ?usize = null,
     record_idx: ?usize,
     field_idx: ?usize,
     index_key: ?AccessIndex,
@@ -217,6 +227,7 @@ pub const ActiveView = struct {
 
 pub const AccessRecord = struct {
     root_name: []const u8,
+    root_decl_start: ?usize = null,
     record_idx: ?usize,
     field_idx: ?usize,
     index_key: ?AccessIndex = null,
@@ -279,6 +290,7 @@ pub const Analyzer = struct {
     in_projection_base: bool = false,
     in_dead_branch: bool = false,
     in_scoped_callback_arg: bool = false,
+    case_capture_check: ?*CaseCaptureCheck = null,
     pending_write_val: u8 = 1,
     active_fork_start: ?usize = null,
 
@@ -651,7 +663,9 @@ pub const Analyzer = struct {
 
     pub fn resolveCalleeFnIndex(self: *Analyzer, callee: *const ast.Expr, report_visibility: bool) ?usize {
         if (callee.* == .ident) {
-            return self.resolveVisibleFnIndex(callee.ident.slice(self.source), if (report_visibility) callee.ident else null);
+            const name = callee.ident.slice(self.source);
+            if (self.lookupVar(name) != null) return null;
+            return self.resolveVisibleFnIndex(name, if (report_visibility) callee.ident else null);
         }
         if (callee.* == .field and callee.field.target.* == .ident) {
             const qual = callee.field.target.ident.slice(self.source);
@@ -1386,12 +1400,19 @@ pub const Analyzer = struct {
                                 const rdef_ptr = &self.record_defs.items[ridx];
                                 const allows_rust_attrs = rdef_ptr.is_flat_c or (rdef_ptr.collection_layout == null and !rdef_ptr.is_packed_attr);
                                 for (fields, 0..) |rf, fi| {
+                                    const field_name = rf.name.slice(self.source);
+                                    for (rdef_ptr.fields[0..fi]) |previous| {
+                                        if (std.mem.eql(u8, previous.name, field_name)) {
+                                            self.addError(.duplicate_decl, rf.name, "duplicate record field");
+                                            break;
+                                        }
+                                    }
                                     const fty = try self.resolveType(rf.ty);
                                     const info = self.typeBitInfo(fty);
                                     const fattrs = try self.parseRustHelperAttrs(rf.attrs, allows_rust_attrs);
                                     if (fattrs.len > 0) rdef_ptr.participates_in_rust = true;
                                     self.record_defs.items[ridx].fields[fi] = .{
-                                        .name = rf.name.slice(self.source),
+                                        .name = field_name,
                                         .ty = fty,
                                         .bits = info.bits,
                                         .signed = info.signed,
@@ -2610,8 +2631,11 @@ pub const Analyzer = struct {
     ) std.mem.Allocator.Error!void {
         if (self.expr_types.get(dec)) |ty| {
             if (ty.* == .int and !ty.int.signed and ty.int.bits == 8) {
-                if (law_verifier.byteFieldCountdown(self.alloc, self.source, cond, dec, body)) |cert| {
-                    if (self.current_decreases_certs) |list| try list.append(self.alloc, cert);
+                if (law_verifier.byteFieldCountdown(self.alloc, self.source, cond, dec, body)) |result| {
+                    switch (result) {
+                        .proved => |cert| if (self.current_decreases_certs) |list| try list.append(self.alloc, cert),
+                        .failed => |reason| self.addError(.termination_error, span, reason),
+                    }
                     return;
                 }
             }
@@ -2921,12 +2945,17 @@ pub const Analyzer = struct {
     pub const validateRustFFICallbackParam = ffi_mod.validateRustFFICallbackParam;
     pub const validateRustFFIType = ffi_mod.validateRustFFIType;
     pub const checkRustFFICallbackArgs = ffi_mod.checkRustFFICallbackArgs;
+    pub const rustByteFieldArgument = ffi_mod.rustByteFieldArgument;
+    pub const checkRustByteFieldArgument = ffi_mod.checkRustByteFieldArgument;
     pub const checkRustFFISliceAliasing = ffi_mod.checkRustFFISliceAliasing;
     pub const containsAccess = borrow_mod.containsAccess;
     pub const releaseActiveViewById = borrow_mod.releaseActiveViewById;
     pub const peekWriteTargetType = borrow_mod.peekWriteTargetType;
     pub const resolveAccessRoot = borrow_mod.resolveAccessRoot;
     pub const checkAuthorizedPathAccess = borrow_mod.checkAuthorizedPathAccess;
+    pub const knownBoundValue = borrow_mod.knownBoundValue;
+    pub const knownCollectionLength = borrow_mod.knownCollectionLength;
+    pub const checkFixedCollectionBound = borrow_mod.checkFixedCollectionBound;
     pub const checkWriteTarget = borrow_mod.checkWriteTarget;
     pub const findRecordField = borrow_mod.findRecordField;
     pub const extractRootIdent = borrow_mod.extractRootIdent;

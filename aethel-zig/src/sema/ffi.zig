@@ -617,6 +617,50 @@ pub fn checkRustFFICallbackArgs(
 }
 
 
+pub fn rustByteFieldArgument(
+    self: *Analyzer,
+    actual: *const ast.Expr,
+    param: *const Ty,
+    actual_ty: *const Ty,
+) ?struct { root: []const u8, record: usize, field: usize, binding: *const Binding } {
+    if (param.* != .slice or actual.* != .field or actual.field.target.* != .ident) return null;
+    const byte = Ty{ .int = .{ .bits = 8, .signed = false } };
+    if (!param.slice.elem.eql(byte) or !actual_ty.eql(byte)) return null;
+
+    const root = actual.field.target.ident.slice(self.source);
+    const binding = self.lookupVar(root) orelse return null;
+    if (binding.ty.* != .record) return null;
+    const record = binding.ty.record;
+    const field = self.findRecordField(record, actual.field.name.slice(self.source)) orelse return null;
+    return .{ .root = root, .record = record, .field = field, .binding = binding };
+}
+
+pub fn checkRustByteFieldArgument(
+    self: *Analyzer,
+    actual: *const ast.Expr,
+    param: *const Ty,
+    actual_ty: *const Ty,
+) std.mem.Allocator.Error!bool {
+    const loan = rustByteFieldArgument(self, actual, param, actual_ty) orelse return false;
+    const span = actual.getSpan();
+    if (param.slice.mutable) {
+        if (!loan.binding.mutable) {
+            self.addError(.mutability_error, span, "cannot lend a mutable byte slice from an immutable record");
+        }
+        if (self.record_defs.items[loan.record].invariants.items.len != 0) {
+            self.addError(.invalid_ffi_type, span, "cannot lend a mutable byte slice from a record with invariants");
+        }
+    }
+
+    self.record_defs.items[loan.record].address_taken_fields[loan.field] = true;
+    if (param.slice.mutable) {
+        self.checkAuthorizedPathAccess(loan.root, loan.field, true, true, span);
+        try self.recordAccess(loan.root, loan.record, loan.field, true, span, null, null);
+        self.invalidateRootFieldRanges(loan.root);
+    }
+    return true;
+}
+
 pub fn checkRustFFISliceAliasing(
     self: *Analyzer,
     span: ast.Span,
@@ -630,7 +674,8 @@ pub fn checkRustFFISliceAliasing(
         field_idx: ?usize,
         idx_key: ?AccessIndex,
     };
-    var items_buf: [16]SliceArg = undefined;
+    const items_buf = try self.alloc.alloc(SliceArg, param_types.len);
+    defer self.alloc.free(items_buf);
     var items_len: usize = 0;
     const recv_offset: usize = if (piped_recv_expr != null) 1 else 0;
 
@@ -683,15 +728,13 @@ pub fn checkRustFFISliceAliasing(
             idx_key = resolved.view_index_key;
         }
 
-        if (items_len < items_buf.len) {
-            items_buf[items_len] = .{
-                .is_mut = is_mut,
-                .root = resolved.root_name,
-                .field_idx = field_idx,
-                .idx_key = idx_key,
-            };
-            items_len += 1;
-        }
+        items_buf[items_len] = .{
+            .is_mut = is_mut,
+            .root = resolved.root_name,
+            .field_idx = field_idx,
+            .idx_key = idx_key,
+        };
+        items_len += 1;
     }
 
     const slice_args = items_buf[0..items_len];

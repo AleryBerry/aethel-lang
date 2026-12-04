@@ -136,6 +136,7 @@ test "1. embedded stdlib parity with std/*.aethel & multi-import law checking" {
         .{ .key = "std/map", .file = "map.aethel" },
         .{ .key = "std/set", .file = "set.aethel" },
         .{ .key = "std/deque", .file = "deque.aethel" },
+        .{ .key = "std/complex", .file = "complex.aethel" },
     };
     for (expected_modules) |m| {
         const embedded = stdlib.lookup(m.key) orelse return error.MissingEmbeddedStdlib;
@@ -211,7 +212,7 @@ test "2. layout-polymorphic Vec SoA/AoSoA synthesis, dyn_vec MIR, SIMD & zero-co
         \\fn heal_entities(es: Collection(Entity) ~>.{ hp }) -> u32 {
         \\  let mut total: u32 = 0
         \\  for e in es {
-        \\    total = total + e.hp
+        \\    total = total +| e.hp
         \\  }
         \\  total
         \\}

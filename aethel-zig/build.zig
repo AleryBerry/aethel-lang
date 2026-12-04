@@ -16,6 +16,13 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     mod.addImport("build_options", build_options_mod);
+    const std_modules = [_][]const u8{ "cmp", "traits", "option", "result", "math", "str", "io", "vec", "map", "set", "deque", "complex" };
+    for (std_modules) |name| {
+        const filename = b.fmt("{s}.aethel", .{name});
+        mod.addAnonymousImport(filename, .{
+            .root_source_file = b.path(b.fmt("../std/{s}", .{filename})),
+        });
+    }
 
     const exe = b.addExecutable(.{
         .name = "aethel",

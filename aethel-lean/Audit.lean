@@ -1,4 +1,4 @@
-import Aethel.Native.LinuxX86
+import Aethel.Native.Correspondence
 import Aethel.Source.SequentialVerification
 import Aethel.Layout.RecordInvariant
 import Aethel
@@ -1323,3 +1323,11 @@ import Aethel.Tests.LitmusCorpus
 
 #print axioms Aethel.NativeLinuxX86.checkImage_sound
 #print axioms Aethel.NativeLinuxX86.Accepted.correspondence
+
+#print axioms Aethel.NativeLinuxX86.Trace.execute_sound
+#print axioms Aethel.NativeLinuxX86.Trace.run_sound
+#print axioms Aethel.NativeReference.recordInitialWrites_initialized
+#print axioms Aethel.NativeReference.recordTrace_sound
+#print axioms Aethel.NativeReference.rustTrace_sound
+#print axioms Aethel.NativeLinuxX86.RetainedRecord.correspondence
+#print axioms Aethel.NativeLinuxX86.RetainedForeign.correspondence

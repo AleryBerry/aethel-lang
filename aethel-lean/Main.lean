@@ -29,7 +29,7 @@ import Aethel.Source.SourcePureLaws
 import Aethel.Source.SourceCollection
 import Aethel.Source.SourceOwnership
 import Aethel.Source.SequentialVerification
-import Aethel.Native.LinuxX86
+import Aethel.Native.Correspondence
 
 open Aethel
 open Aethel.LitmusCorpus
@@ -40,7 +40,7 @@ private def usage :=
   "  | --emit-source-mir <file.aethel> | --source-mir <file.aethel> <file.mir> [--model <file.json>]\n" ++
   "  | --law-package <entry.aethel> | --source-law <file.aethel> <laws.aethel> | --packed-mir <file.json>\n" ++
   "  | --packed-source <file.aethel> | --emit-packed-mir <file.aethel>\n" ++
-  "  | --check-native <file.aethel> <file.mir> <executable>\n" ++
+  "  | --check-native <file.aethel> <file.mir> <executable> [--model <file.json>]\n" ++
   "  | --packed-source-mir <file.aethel> <file.json>\n" ++
   "  | --source-chain <producer.aethel> <template.aethel> | --mixed-source <file.aethel> | --mixed-source-mir <file.aethel> <file.json>]"
 
@@ -261,12 +261,24 @@ private def admitNativeSourceMIR (path mirPath : String) (format : NativeAdmissi
     IO.eprintln s!"Native source MIR admission failed: {error}"
     return 1
 
-private def checkNativeFiles (sourcePath mirPath binaryPath : String) : IO UInt32 := do
+private def checkNativeFiles (sourcePath mirPath binaryPath : String)
+    (modelPath : Option String := none) : IO UInt32 := do
   try
     let source ← IO.FS.readFile sourcePath
     let candidate ← IO.FS.readFile mirPath
     let binary ← IO.FS.readBinFile binaryPath
-    match NativeLinuxX86.checkNative source candidate binary with
+    let verdict ← match modelPath with
+      | some path =>
+        let model ← IO.FS.readFile path
+        pure ((NativeLinuxX86.checkRetainedForeign source candidate binary model).map fun _ => ())
+      | none =>
+        match NativeLinuxX86.checkNative source candidate binary with
+        | .ok checked =>
+          if NativeLinuxX86.exitOnly checked.record.mir then pure (.ok ())
+          else pure ((NativeLinuxX86.checkRetainedRecord source candidate binary).map fun _ => ())
+        | .error _ =>
+          pure ((NativeLinuxX86.checkRetainedRecord source candidate binary).map fun _ => ())
+    match verdict with
     | .error error =>
       IO.eprintln s!"Native correspondence failed: {error}"
       return 1
@@ -351,6 +363,8 @@ def main (args : List String) : IO UInt32 := do
   | ["--source", path, "--model", model] => checkSourceFile path false none (some model)
   | ["--emit-source-mir", path] => checkSourceFile path true
   | ["--check-native", source, mir, binary] => checkNativeFiles source mir binary
+  | ["--check-native", source, mir, binary, "--model", model] =>
+    checkNativeFiles source mir binary (some model)
   | "--check-native" :: _ =>
     IO.eprintln usage
     return 2

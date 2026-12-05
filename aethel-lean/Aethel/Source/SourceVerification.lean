@@ -1256,7 +1256,10 @@ private theorem repeat_cleanup (body : Continuation → Continuation) (count : N
     CleanupPost cleanup (repeatCode body count rest) := by
   induction count with
   | zero => exact post
-  | succ count ih => exact frame _ ih
+  | succ count ih =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | selectByte _ chosen => exact frame _ ih chosen
 
 private theorem read_keepsExtents (target : AccessTarget) :
     target.readInstruction.keepsExtents = true := by cases target <;> rfl

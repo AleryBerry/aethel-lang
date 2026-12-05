@@ -108,11 +108,107 @@ def test(compiler, checker, work):
     assert binary.read_bytes() == accepted, "failed admission replaced the existing executable"
 
 
+def test_retained(compiler, checker, work):
+    fixture_dir = Path(__file__).resolve().parents[1] / "tests/source-verification"
+    examples = (
+        ("branch_dynamic_comparison_uses_current_fields.aethel", 84),
+        ("while_threshold_crosses_bound_with_nonzero_counter.aethel", 34),
+        ("while_countdown_runs_from_maximum_byte.aethel", 0),
+        ("range_dynamic_endpoints_snapshot_before_both_stores.aethel", 17),
+        ("loop_checks_join_and_runs_255_iterations.aethel", 0),
+    )
+    for name, status in examples:
+        run([compiler, "run", "--backend", "llvm-ir", fixture_dir / name], status)
+
+    source, mir, binary, corrupted = (work / name for name in
+                                      ("branch.aethel", "branch.mir", "branch", "wrong-branch"))
+    source.write_text("""type Pair { result: u8, sibling: u8, }
+fn main() -> u8 {
+  let mut pair = Pair { result: 17, sibling: 19, };
+  if pair.result > 4 { pair.sibling = 84; } else { pair.sibling = 85; };
+  pair.result
+}
+""")
+    mir.write_bytes(run([compiler, "emit-mir", "--source-record", source]))
+    run([compiler, "build", "--backend", "llvm-ir", "--validated-mir", mir, "-o", binary, source])
+    run([checker, "--check-native", source, mir, binary])
+    run([binary], 17)
+    code = binary.read_bytes()
+    store = bytes.fromhex("c6 44 24 fe 54")
+    assert code.count(store) == 1, "expected exactly one retained write of 84 to the sibling"
+    corrupted.write_bytes(code.replace(store, store[:-1] + bytes([86])))
+    corrupted.chmod(0o755)
+    run([corrupted], 17)
+    run([checker, "--check-native", source, mir, corrupted], 1, stderr_contains=b"trace")
+
+    # Reverse the actual conditional jump. The return value is identical in
+    # both arms, but the executed store then violates the admitted trace.
+    branch = bytes.fromhex("3c 04 76")
+    assert code.count(branch) == 1, "expected short jbe following cmp al, 4"
+    corrupted.write_bytes(code.replace(branch, branch[:-1] + bytes([0x77])))
+    run([corrupted], 17)
+    run([checker, "--check-native", source, mir, corrupted], 1, stderr_contains=b"trace")
+
+
+def test_foreign(compiler, checker, work):
+    source, mir, binary, rust, model = (work / name for name in
+                                        ("foreign.aethel", "foreign.mir", "foreign", "leaf.rs", "model.json"))
+    source.write_text("""@external(rust, "batch", "update")
+pub fn update(output: [mut u8]) -> ()
+
+type Pair { result: u8, sibling: u8, }
+fn main() -> u8 {
+  let mut pair = Pair { result: 17, sibling: 19, };
+  update(pair.sibling);
+  pair.result
+}
+""")
+    rust.write_text("""#![no_std]
+#[no_mangle]
+pub unsafe extern "C" fn update(output: *mut u8, _: usize) {
+    *output = 84;
+}
+""")
+    valid_model = """[{"target":{"package":"batch","symbol":"update"},
+        "accesses":[{"address":{"argument":0,"byte":0},"write":84}]}]"""
+    model.write_text(valid_model)
+    mir.write_bytes(run([compiler, "emit-mir", "--source", source]))
+    flags = ["--backend", "llvm-ir", "--rust", rust, "--rust-model", model]
+    run([compiler, "build", *flags, "--validated-mir", mir, "-o", binary, source])
+    run([checker, "--check-native", source, mir, binary, "--model", model])
+    run([binary], 17)
+    run([compiler, "run", *flags, source], 17)
+    accepted = binary.read_bytes()
+
+    model.write_text(valid_model.replace("84", "85"))
+    run([checker, "--check-native", source, mir, binary, "--model", model], 1)
+    run([compiler, "build", *flags, "-o", binary, source], 1, stderr_contains=b"aethel-check failed")
+    assert binary.read_bytes() == accepted, "foreign mismatch replaced the existing executable"
+
+    wrong_slot = valid_model.replace('"argument":0', '"argument":1')
+    model.write_text(wrong_slot)
+    run([checker, "--check-native", source, mir, binary, "--model", model], 1)
+
+    model.write_text(valid_model)
+    rust.write_text(rust.read_text().replace("84", "85"))
+    run([compiler, "run", *flags, source], 1, stderr_contains=b"aethel-check failed")
+
+    # Two calls to the same linked function must retain their order and slots.
+    rust.write_text(rust.read_text().replace("85", "84"))
+    source.write_text(source.read_text().replace(
+        "  update(pair.sibling);", "  update(pair.sibling);\n  update(pair.result);"
+    ))
+    run([compiler, "run", *flags, source], 84)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("checker", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aethel-llvm-test-") as directory:
-        test(args.compiler.resolve(), args.checker.resolve(), Path(directory))
+        compiler, checker, work = args.compiler.resolve(), args.checker.resolve(), Path(directory)
+        test(compiler, checker, work)
+        test_retained(compiler, checker, work)
+        test_foreign(compiler, checker, work)
     print("Direct LLVM native validation passed")

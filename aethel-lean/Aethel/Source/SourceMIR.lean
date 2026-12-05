@@ -350,7 +350,10 @@ abbrev Continuation := (ctx : List Ty) → Code ctx
 def repeatCode (body : Continuation → Continuation) :
     Nat → Continuation → Continuation
   | 0, rest => rest
-  | count + 1, rest => body (repeatCode body count rest)
+  | count + 1, rest => fun ctx =>
+    -- Defer constructing the continuation until this iteration is selected.
+    -- Otherwise a branching body eagerly duplicates every later iteration.
+    .selectByte (.byte 0) fun _ => body (repeatCode body count rest) ctx
 
 private def rangeExtent : Term (.byte :: .byte :: ctx) .byte :=
   .byteSubSat (.var .here) (.var (.there .here))
@@ -505,7 +508,11 @@ private theorem repeatCode_checked (body : Continuation → Continuation) (count
     Checks state (repeatCode body count rest) := by
   induction count with
   | zero => exact post
-  | succ count ih => exact preserves (repeatCode body count rest) ih
+  | succ count ih =>
+    intro ctx facts
+    apply check_selectByte.mpr
+    intro _ _ chosen _
+    exact preserves (repeatCode body count rest) ih chosen
 
 private theorem Place.guardCode_checked (target : Place) (depth : Nat) {state : ResourceState}
     {ctx : List Ty} {facts : BranchFacts ctx} {code : Code ctx}
@@ -895,7 +902,7 @@ private theorem repeatCode_agrees (body : Continuation → Continuation) (run : 
   | zero => exact post
   | succ count ih =>
     intro ctx env state
-    simpa only [repeatCode, runRepeat, bind, Option.bind_assoc] using
+    simpa only [repeatCode, runCode, runRepeat, bind, Option.bind_assoc] using
       step _ _ ih env state
 
 private theorem runInstruction_snd (env : Env ctx) (state : State) (op : Instruction) (next : Code ctx) :
@@ -1697,7 +1704,10 @@ theorem repeatCode_post (body : Continuation → Continuation) (count : Nat)
     HasPost P (repeatCode body count rest) := by
   induction count with
   | zero => exact post
-  | succ count ih => exact preserves (repeatCode body count rest) ih
+  | succ count ih =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | selectByte _ chosen => exact preserves (repeatCode body count rest) ih chosen
 
 private theorem prepend_post {ctx} {env : Env ctx} (entry : Program) {rest : Code ctx}
     (P : State → Prop) (post : ∀ {state steps final}, Structured.Executes env state rest steps final → P final)

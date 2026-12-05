@@ -71,7 +71,7 @@ The checker verifies each borrowed range's live provenance, initialized represen
 
 ### Direct LLVM backend
 
-The opt-in `--backend llvm-ir` profile emits LLVM IR from Lean-admitted record MIR and links a static x86-64 Linux ELF with Clang 17 and LLD 17. Lean checks the linked bytes before the compiler publishes or runs the executable. The first milestone covers initialized byte records with straight-line stores, field copies, and a final field read. Its observable result is the process exit byte.
+The opt-in `--backend llvm-ir` profile emits LLVM IR from Lean-admitted record MIR and links a static x86-64 Linux ELF with Clang 17 and LLD 17. Lean checks the linked bytes before the compiler publishes or runs the executable. The exit-only profile covers initialized byte records with straight-line stores, field copies, and a final field read. The retained profile also checks ordered byte accesses for record branches and bounded loops, and checks linked Rust leaf calls against explicit one-byte slice contracts.
 
 Extend machine-code correspondence by choosing one packed program that retains a memory access after optimization. Relate the checked byte allocation and offset to the native memory interval, then prove the intended byte update and sibling preservation. For each later extension, add the instructions and observations needed by one fixture before expanding language coverage.
 

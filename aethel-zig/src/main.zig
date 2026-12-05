@@ -361,6 +361,7 @@ fn handleBuildOrRun(
     var input_path: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var rust_path_opt: ?[]const u8 = null;
+    var rust_model_opt: ?[]const u8 = null;
     var opt_level: OptLevel = .debug;
     var backend_opt: ?BackendKind = null;
     var keep_zig = false;
@@ -397,6 +398,14 @@ fn handleBuildOrRun(
             }
             validation = .checked;
             candidate_path = rest[i];
+        } else if (std.mem.eql(u8, arg, "--rust-model")) {
+            i += 1;
+            if (i >= rest.len or rust_model_opt != null) {
+                try stderr.writeAll("usage: --rust-model <file.json>\n");
+                try stderr.flush();
+                return 2;
+            }
+            rust_model_opt = rest[i];
         } else if (std.mem.eql(u8, arg, "--rust")) {
             i += 1;
             if (i >= rest.len) {
@@ -466,6 +475,14 @@ fn handleBuildOrRun(
 
     const validated = validation != .unchecked;
     const direct_llvm = backend_opt == .llvm_ir;
+    if ((rust_model_opt != null and !direct_llvm) or
+        (direct_llvm and ((rust_path_opt != null) != (rust_model_opt != null))) or
+        (direct_llvm and rust_path_opt != null and !std.mem.endsWith(u8, rust_path_opt.?, ".rs")))
+    {
+        try stderr.writeAll("error: llvm-ir foreign calls require --rust <file.rs> and --rust-model <file.json> together\n");
+        try stderr.flush();
+        return 2;
+    }
     if (direct_llvm and (!validated or keep_zig)) {
         try stderr.writeAll("error: --backend llvm-ir requires validation and does not emit Zig source\n");
         try stderr.flush();
@@ -575,8 +592,8 @@ fn handleBuildOrRun(
         const has_rust = rust_path_opt != null or resolved.user_rust_bridge != null or
             loaded.imported_rust_sources.len != 0 or
             (resolved.manifest != null and resolved.manifest.?.rust_deps.len != 0);
-        if (direct_llvm and has_rust) {
-            try stderr.writeAll("error: the llvm-ir backend supports closed byte-record programs only\n");
+        if (direct_llvm and has_rust and rust_path_opt == null) {
+            try stderr.writeAll("error: llvm-ir foreign calls require an explicit Rust source and model\n");
             try stderr.flush();
             return 1;
         }
@@ -591,7 +608,7 @@ fn handleBuildOrRun(
     const out_path = out_path_opt orelse try std.fmt.allocPrint(arena, "{s}/{s}", .{ output_directory, raw_stem });
 
     if (direct_llvm) {
-        return buildLlvmIR(io, arena, private_dir.?, zig_src, out_path, is_run, stdout, stderr);
+        return buildLlvmIR(io, arena, private_dir.?, zig_src, out_path, is_run, rust_path_opt, rust_model_opt, stdout, stderr);
     }
 
     if (std.fs.path.dirname(out_path)) |parent| {
@@ -771,6 +788,8 @@ fn buildLlvmIR(
     ir: []const u8,
     output: []const u8,
     is_run: bool,
+    rust_path: ?[]const u8,
+    rust_model: ?[]const u8,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
@@ -808,12 +827,24 @@ fn buildLlvmIR(
         }
     }
     try dir.writeFile(io, .{ .sub_path = ir_path, .data = ir });
-    const commands = [_][]const []const u8{
-        &.{ "clang", "-target", "x86_64-unknown-linux-gnu", "-O2", "-x", "ir", "-c", ir_path, "-o", object },
-        &.{ "ld.lld", "-static", "-e", "_start", "-o", binary, object },
-        &.{ checker, "--check-native", source, mir, binary },
-    };
-    for (commands) |argv| {
+    var commands: std.ArrayList([]const []const u8) = .empty;
+    try commands.append(arena, &.{ "clang", "-target", "x86_64-unknown-linux-gnu", "-O2", "-x", "ir", "-c", ir_path, "-o", object });
+    if (rust_path) |path| {
+        const rust_source = try std.fmt.allocPrint(arena, "{s}/foreign.rs", .{directory});
+        const rust_object = try std.fmt.allocPrint(arena, "{s}/foreign.o", .{directory});
+        const model_snapshot = try std.fmt.allocPrint(arena, "{s}/foreign.json", .{directory});
+        const source_bytes = readSourceFile(io, arena, path, stderr) orelse return 1;
+        const model_bytes = readSourceFile(io, arena, rust_model.?, stderr) orelse return 1;
+        try dir.writeFile(io, .{ .sub_path = rust_source, .data = source_bytes });
+        try dir.writeFile(io, .{ .sub_path = model_snapshot, .data = model_bytes });
+        try commands.append(arena, &.{ "rustc", "--target", "x86_64-unknown-linux-gnu", "--crate-type=lib", "--emit=obj", "-C", "opt-level=3", "-C", "panic=abort", "-C", "relocation-model=static", "-o", rust_object, rust_source });
+        try commands.append(arena, &.{ "ld.lld", "-static", "-e", "_start", "-o", binary, object, rust_object });
+        try commands.append(arena, &.{ checker, "--check-native", source, mir, binary, "--model", model_snapshot });
+    } else {
+        try commands.append(arena, &.{ "ld.lld", "-static", "-e", "_start", "-o", binary, object });
+        try commands.append(arena, &.{ checker, "--check-native", source, mir, binary });
+    }
+    for (commands.items) |argv| {
         const result = std.process.run(arena, io, .{ .argv = argv }) catch |err| {
             try stderr.print("error: could not invoke {s}: {s}\n", .{ argv[0], @errorName(err) });
             try stderr.flush();
@@ -933,7 +964,7 @@ fn lowerValidatedSource(
     // Mixed validation returns a physical plan derived from the admitted
     // envelope at the handoff. Other formats lower the input artifact itself.
     const admitted = if (format == .mixed or format == .@"packed") result.stdout else artifact;
-    if (direct_llvm and format != .record) {
+    if (direct_llvm and format != .record and format != .rust) {
         try stderr.writeAll("error: the llvm-ir backend requires straight-line byte-record MIR\n");
         try stderr.flush();
         return false;
@@ -1289,8 +1320,8 @@ fn printUsage(writer: *Io.Writer) Io.Writer.Error!void {
         \\  aethel emit-mir --source <file.aethel>
         \\  aethel emit-zig [<file.aethel|dir>]
         \\  aethel emit-rust-adapter [<file.aethel|dir>]
-        \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm|llvm-ir] [--release] [--offline] [--keep-zig]
-        \\  aethel run [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [-O debug|safe|fast|small] [--backend zig|llvm|llvm-ir] [--release] [--offline] [--keep-zig]
+        \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm|llvm-ir] [--release] [--offline] [--keep-zig]
+        \\  aethel run [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-O debug|safe|fast|small] [--backend zig|llvm|llvm-ir] [--release] [--offline] [--keep-zig]
         \\
     , .{});
 }

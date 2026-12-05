@@ -47,7 +47,6 @@ const StdIntrinsicCall = types.StdIntrinsicCall;
 const LawVerdict = types.LawVerdict;
 const ParamFieldEffect = analyzer_mod.ParamFieldEffect;
 const CallLink = analyzer_mod.CallLink;
-const ReturnField = analyzer_mod.ReturnField;
 const FnSig = analyzer_mod.FnSig;
 const TraitMethodDef = analyzer_mod.TraitMethodDef;
 const TraitLawDef = analyzer_mod.TraitLawDef;

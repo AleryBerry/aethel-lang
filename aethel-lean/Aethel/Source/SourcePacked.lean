@@ -18,18 +18,18 @@ inductive FieldType where
 structure Place where
   root : String
   fields : List String
-  deriving Repr
+  deriving Repr, Lean.ToJson
 
 structure PayloadProjection where
   constructorName : String
   index : Nat
   fields : List String
-  deriving Repr
+  deriving Repr, Lean.ToJson
 
 structure ResultPlace where
   place : Place
   payload : Option PayloadProjection := none
-  deriving Repr
+  deriving Repr, Lean.ToJson
 
 abbrev Task := Place × Option Tokens
 
@@ -38,7 +38,7 @@ inductive Body where
   | assign (target : Place) (literal : Tokens) (rest : Body)
   | borrow (name : String) (target : Place) (mode : Core.AccessMode) (inside rest : Body)
   | fork (tasks : List Task) (rest : Body)
-  deriving Repr
+  deriving Repr, Lean.ToJson
 
 structure Source where
   record : FieldType

@@ -1108,3 +1108,140 @@ test "field-path guard narrowing covers all 6 comparison ops, else inversion, an
     );
     checked.deinit();
 }
+
+test "conditional returned view cannot escape its tracked lifetime through an alias" {
+    try expectSemaError(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn main() -> u8 {
+        \\  let mut first = Pair { left: 0, right: 7, };
+        \\  let mut second = Pair { left: 3, right: 9, };
+        \\  let loan = choose(first, second);
+        \\  let alias = loan;
+        \\  second.right = 21;
+        \\  first.right = alias;
+        \\  first.right
+        \\}
+    , .borrow_conflict);
+}
+
+test "conditional returned view moves through direct aliases and releases after their last use" {
+    var checked = try analyzeOk(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn main() -> u8 {
+        \\  let mut first = Pair { left: 0, right: 7, };
+        \\  let mut second = Pair { left: 3, right: 9, };
+        \\  let loan = choose(first, second);
+        \\  let alias = loan;
+        \\  let final_alias = move alias;
+        \\  first.right = final_alias;
+        \\  second.right = 21;
+        \\  first.left = 22;
+        \\  first.right
+        \\}
+    );
+    checked.deinit();
+}
+
+test "conditional returned view invalidates the source of a direct affine move" {
+    try expectSemaError(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn main() -> u8 {
+        \\  let mut first = Pair { left: 0, right: 7, };
+        \\  let second = Pair { left: 3, right: 9, };
+        \\  let loan = choose(first, second);
+        \\  let alias = loan;
+        \\  first.right = loan;
+        \\  first.right
+        \\}
+    , .use_after_move);
+}
+
+test "scoped reborrow freezes a moved conditional view until its child is released" {
+    try expectSemaError(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Exclusive) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn main() -> u8 {
+        \\  let mut first = Pair { left: 0, right: 7, };
+        \\  let mut second = Pair { left: 3, right: 9, };
+        \\  let loan = choose(first, second);
+        \\  let alias = loan;
+        \\  view shared child = alias {
+        \\    first.right = alias;
+        \\    first.right = child;
+        \\  };
+        \\  first.right
+        \\}
+    , .borrow_conflict);
+}
+
+test "unused destination of a conditional view move releases the loan" {
+    var checked = try analyzeOk(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn main() -> u8 {
+        \\  let first = Pair { left: 0, right: 7, };
+        \\  let mut second = Pair { left: 3, right: 9, };
+        \\  let loan = choose(first, second);
+        \\  let unused = move loan;
+        \\  second.right = 21;
+        \\  second.right
+        \\}
+    );
+    checked.deinit();
+}
+
+test "conditional view moved inside a branch releases after its last use" {
+    var checked = try analyzeOk(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn run(flag: bool) -> u8 {
+        \\  let mut first = Pair { left: 0, right: 7, };
+        \\  let mut second = Pair { left: 3, right: 9, };
+        \\  if flag {
+        \\    let loan = choose(first, second);
+        \\    let alias = loan;
+        \\    first.right = alias;
+        \\    second.right = 21;
+        \\    second.right
+        \\  } else { 0 }
+        \\}
+        \\fn main() -> u8 { run(true) }
+    );
+    checked.deinit();
+}
+
+test "conditional view moved inside a range loop releases after its last use" {
+    var checked = try analyzeOk(
+        \\type Pair { left: u8, right: u8, }
+        \\fn choose(x: Pair ~>.{left}, y: Pair ~>.{right}) -> View(u8, Shared) {
+        \\  return if x.left == 0 { y.right } else { x.left }
+        \\}
+        \\fn main() -> u8 {
+        \\  let mut first = Pair { left: 0, right: 7, };
+        \\  let mut second = Pair { left: 3, right: 9, };
+        \\  for _ in 0..1 {
+        \\    let loan = choose(first, second);
+        \\    let alias = move loan;
+        \\    first.right = alias;
+        \\    second.right = 21;
+        \\  };
+        \\  second.right
+        \\}
+    );
+    checked.deinit();
+}

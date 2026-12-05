@@ -1425,6 +1425,58 @@ def recordEntries (owner : OwnerId) (first : HandleId) : List (List UInt8) → P
     Core.byteRegionEntryFrom first owner bytes ++
       recordEntries (owner + 1) (first + bytes.length) rest
 
+theorem recordEntries_allocations {records : List (List UInt8)} {owner first : Nat}
+    {initial final : State} (ran : Core.run initial (recordEntries owner first records) = some final) :
+    final.allocations =
+      ((records.zipIdx owner).map fun (bytes, key) => (⟨key, bytes⟩ : Allocation)).reverse ++
+        initial.allocations ∧ final.views = initial.views := by
+  induction records generalizing owner first initial with
+  | nil =>
+    cases ran
+    simp
+  | cons bytes rest ih =>
+    rw [recordEntries, Core.run_append] at ran
+    obtain ⟨middle, entry, tail⟩ := Option.bind_eq_some_iff.mp ran
+    obtain ⟨allocated, views, _⟩ := Core.byteRegionEntryFrom_exact _ _ _ entry
+    obtain ⟨remaining, finalViews⟩ := ih tail
+    constructor
+    · simp [remaining, allocated, State.addAllocation, List.zipIdx_cons, List.append_assoc]
+    · exact finalViews.trans views
+
+theorem recordEntries_preserves_earlier_allocation {records : List (List UInt8)}
+    {owner first : Nat} {initial final : State}
+    (ran : Core.run initial (recordEntries owner first records) = some final)
+    {key : OwnerId} (earlier : key < owner) : final.allocation key = initial.allocation key := by
+  induction records generalizing owner first initial with
+  | nil => cases ran; rfl
+  | cons bytes rest ih =>
+    rw [recordEntries, Core.run_append] at ran
+    obtain ⟨middle, entry, tail⟩ := Option.bind_eq_some_iff.mp ran
+    rw [ih tail (Nat.lt_trans earlier (Nat.lt_succ_self owner))]
+    have distinct : owner ≠ key := Nat.ne_of_gt earlier
+    simp [State.allocation, (Core.byteRegionEntryFrom_exact _ _ _ entry).1,
+      State.addAllocation, distinct]
+
+theorem recordEntries_allocation {records : List (List UInt8)} {owner first : Nat}
+    {initial final : State} (ran : Core.run initial (recordEntries owner first records) = some final)
+    {index : Nat} {bytes : List UInt8} (found : records[index]? = some bytes) :
+    final.allocation (owner + index) = some ⟨owner + index, bytes⟩ := by
+  induction records generalizing owner first initial index with
+  | nil => simp at found
+  | cons head rest ih =>
+    rw [recordEntries, Core.run_append] at ran
+    obtain ⟨middle, entry, tail⟩ := Option.bind_eq_some_iff.mp ran
+    cases index with
+    | zero =>
+      have same : head = bytes := by simpa using found
+      subst head
+      simp only [Nat.add_zero]
+      rw [recordEntries_preserves_earlier_allocation tail (Nat.lt_succ_self owner)]
+      simp [State.allocation, (Core.byteRegionEntryFrom_exact _ _ _ entry).1, State.addAllocation]
+    | succ index =>
+      have result := ih tail (by simpa using found)
+      simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using result
+
 theorem recordEntries_preserves_earlier {records : List (List UInt8)} {owner first : Nat}
     {initial final : State} (ran : Core.run initial (recordEntries owner first records) = some final)
     {id : HandleId} (earlier : id < first) : final.handle id = initial.handle id := by
@@ -1635,11 +1687,11 @@ theorem SourceMIR.helpers_execute {mir : SourceMIR} (ok : mir.check = true)
     (by simpa using size)] at checked
   exact checkProgram_sound checked
 
-private def HasPost (P : State → Prop) (body : Continuation) : Prop :=
+def HasPost (P : State → Prop) (body : Continuation) : Prop :=
   ∀ {ctx} {env : Env ctx} {state steps final},
     Structured.Executes env state (body ctx) steps final → P final
 
-private theorem repeatCode_post (body : Continuation → Continuation) (count : Nat)
+theorem repeatCode_post (body : Continuation → Continuation) (count : Nat)
     (P : State → Prop) (preserves : ∀ rest, HasPost P rest → HasPost P (body rest))
     (rest : Continuation) (post : HasPost P rest) :
     HasPost P (repeatCode body count rest) := by

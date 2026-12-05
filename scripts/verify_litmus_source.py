@@ -20,6 +20,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checker", type=Path,
                         default=ROOT / "aethel-lean/.lake/build/bin/aethel-check")
+    parser.add_argument("--compiler", type=Path, help="also check production Zig frontend verdicts")
     parser.add_argument("--domain", choices=DOMAINS, help="run one domain during development")
     args = parser.parse_args()
     expected = json.loads((CORPUS / "expected.json").read_text())
@@ -70,7 +71,19 @@ def main() -> None:
             if not matched:
                 raise SystemExit(f"{name}: expected {verdict!r}, exit {result.returncode}\n"
                                  f"{result.stdout}{result.stderr}")
+            if args.compiler:
+                frontend = subprocess.run(
+                    [str(args.compiler.resolve()), "check", str(source)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if frontend.returncode != (0 if type(verdict) is int else 1):
+                    raise SystemExit(
+                        f"{name}: production frontend disagreed with the reference verdict\n"
+                        f"{frontend.stdout}{frontend.stderr}"
+                    )
     print(f"Source litmus passed: {accepted} results and {rejected} rejections.")
+    if args.compiler:
+        print(f"Production Zig frontend matched all {accepted + rejected} source litmus verdicts.")
 
 
 if __name__ == "__main__":

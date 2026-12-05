@@ -47,7 +47,6 @@ const StdIntrinsicCall = types.StdIntrinsicCall;
 const LawVerdict = types.LawVerdict;
 const ParamFieldEffect = analyzer_mod.ParamFieldEffect;
 const CallLink = analyzer_mod.CallLink;
-const ReturnField = analyzer_mod.ReturnField;
 const FnSig = analyzer_mod.FnSig;
 const TraitMethodDef = analyzer_mod.TraitMethodDef;
 const TraitLawDef = analyzer_mod.TraitLawDef;
@@ -100,24 +99,16 @@ pub const EarlyReleaseTrigger = struct {
 
 
 pub fn releaseActiveViewById(self: *Analyzer, vid: usize) void {
-    var parent_to_unfreeze: ?usize = null;
-    for (self.active_views.items) |*av| {
-        if (av.id == vid and av.active) {
-            av.active = false;
-            parent_to_unfreeze = av.parent_view_id;
-            if (av.in_trace) {
-                if (self.current_perm_trace) |pt| {
-                    pt.append(self.alloc, .{ .release = .{ .view_id = av.id } }) catch {};
+    for (self.active_views.items) |*view| {
+        if ((view.id == vid or view.returned_group == vid) and view.active) {
+            view.active = false;
+            if (view.in_trace) {
+                if (self.current_perm_trace) |trace| {
+                    trace.append(self.alloc, .{ .release = .{ .view_id = view.id } }) catch {};
                 }
             }
         }
-    }
-    if (parent_to_unfreeze) |pvid| {
-        for (self.active_views.items) |*pav| {
-            if (pav.id == pvid and pav.frozen_by == vid) {
-                pav.frozen_by = null;
-            }
-        }
+        if (view.frozen_by == vid) view.frozen_by = null;
     }
 }
 
@@ -262,7 +253,8 @@ pub fn checkWriteTarget(self: *Analyzer, target: *const ast.Expr, stmt_span: ast
             }
             const is_excl_view_target = vb.ty.* == .view and vb.ty.view.mode == .exclusive and
                 vb.ty.view.target.* != .slice and vb.ty.view.target.* != .collection;
-            if (!vb.mutable and !is_excl_view_target) {
+            const unreachable_scalar_view = self.in_dead_branch and vb.ty.* == .view and vb.ty.view.target.isInteger() != null;
+            if (!vb.mutable and !is_excl_view_target and !unreachable_scalar_view) {
                 self.addError(.mutability_error, sp, "cannot assign to immutable binding; mark with 'mut'");
             }
             if (is_excl_view_target and (vb.view_id != null or vb.view_root != null)) {
@@ -285,6 +277,7 @@ pub fn checkWriteTarget(self: *Analyzer, target: *const ast.Expr, stmt_span: ast
             // Assigning to an integer/local variable advances its SSA identity for AffineIndex facts.
             vb.ssa_version +|= 1;
             vb.known_collection_len = null;
+            if (unreachable_scalar_view) return .{ .ty = vb.ty.view.target, .range = vb.ty.view.target.rangeOf() };
             return .{ .ty = vb.ty, .range = vb.range };
         },
         .field => |fld| {
@@ -459,7 +452,36 @@ pub fn canActivateView(self: *Analyzer, vid: usize) bool {
 }
 
 
+pub fn hasAlternativeViewFootprint(self: *const Analyzer, view_id: ?usize) bool {
+    const id = view_id orelse return false;
+    for (self.active_views.items) |view| {
+        if (view.returned_group == id and view.id != id) return true;
+    }
+    return false;
+}
+
 pub fn recordAccess(
+    self: *Analyzer,
+    root_name: []const u8,
+    record_idx: ?usize,
+    field_idx: ?usize,
+    is_write: bool,
+    span: ast.Span,
+    index_key: ?AccessIndex,
+    through_view_id: ?usize,
+) std.mem.Allocator.Error!void {
+    if (through_view_id) |id| {
+        for (0..self.active_views.items.len) |index| {
+            const view = self.active_views.items[index];
+            if (view.returned_group == id and view.id != id) {
+                try recordAccessOne(self, view.root_name, view.record_idx, view.field_idx, is_write, span, view.index_key, view.id);
+            }
+        }
+    }
+    try recordAccessOne(self, root_name, record_idx, field_idx, is_write, span, index_key, through_view_id);
+}
+
+fn recordAccessOne(
     self: *Analyzer,
     root_name: []const u8,
     record_idx: ?usize,
@@ -1233,13 +1255,11 @@ pub fn verifyReturnedViewOrigin(self: *Analyzer, span: ast.Span, expr: *const as
             self.inferred_return_origins_mask |= (@as(u64, 1) << @intCast(pidx));
         }
     }
-    const field = self.directReturnedByteField(expr, vb);
-    switch (self.inferred_return_field) {
-        .pending => self.inferred_return_field = if (field) |precise| .{ .precise = precise } else .whole,
-        .precise => |previous| {
-            if (field == null or !std.meta.eql(previous, field.?)) self.inferred_return_field = .whole;
-        },
-        .whole => {},
+    if (self.directReturnedByteField(expr, vb)) |field| {
+        if (!containsParamFieldEffect(self.inferred_return_fields.items, field))
+            try self.inferred_return_fields.append(self.alloc, field);
+    } else {
+        self.inferred_return_fields_complete = false;
     }
 }
 
@@ -1277,6 +1297,47 @@ pub fn attachReturnedViewBinding(
     vty: anytype,
     span: ast.Span,
 ) std.mem.Allocator.Error!void {
+    const prior_bindings = self.scopes.items[0 .. self.scopes.items.len - 1];
+    const moved_expr = if (val_expr.* == .unary and val_expr.unary.op == .move_op)
+        val_expr.unary.operand
+    else
+        val_expr;
+    if (moved_expr.* == .ident) {
+        const name = moved_expr.ident.slice(self.source);
+        const scope_start = self.scope_marks.getLast();
+        var index = prior_bindings.len;
+        while (index > scope_start) {
+            index -= 1;
+            const source = prior_bindings[index];
+            if (!std.mem.eql(u8, source.name, name)) continue;
+            if (source.ty.eql(vb.ty.*) and self.hasAlternativeViewFootprint(source.view_id)) {
+                // Views are affine. Keep the existing group and its reborrow
+                // relationships while the new binding takes over its last use.
+                vb.view_id = source.view_id;
+                vb.view_root = source.view_root;
+                vb.view_record_idx = source.view_record_idx;
+                vb.view_field_idx = source.view_field_idx;
+                vb.view_index_key = source.view_index_key;
+                for (self.active_views.items) |*view| {
+                    if (view.returned_group == source.view_id) view.binding_name = vb.name;
+                }
+                return;
+            }
+            break;
+        }
+    }
+
+    for (self.active_views.items) |view| {
+        if (!view.active or view.returned_group != view.id or !hasAlternativeViewFootprint(self, view.id))
+            continue;
+        if (view.binding_name) |name| {
+            if (self.exprMentionsIdent(val_expr, name)) {
+                self.addError(.borrow_conflict, span, "a conditional returned view requires a scoped reborrow");
+                return;
+            }
+        }
+    }
+
     const call_info: ?struct {
         callee: *const ast.Expr,
         piped: ?*const ast.Expr,
@@ -1291,6 +1352,21 @@ pub fn attachReturnedViewBinding(
     if (call_info) |ci| {
         if (self.resolveCalleeFnIndex(ci.callee, false)) |fidx| {
             const fsig = self.fn_sigs.items[fidx];
+            // Path-borrowed arguments to a multi-origin return represent
+            // distinct caller records.
+            if (fsig.returned_fields.len > 1 and ci.piped == null) {
+                for (ci.args, 0..) |arg, param| {
+                    if (param >= fsig.params.len or fsig.params[param].* != .path_borrow or arg.value.* != .ident) continue;
+                    for (ci.args[0..param], fsig.params[0..param]) |earlier, parameter| {
+                        if (parameter.* == .path_borrow and earlier.value.* == .ident and
+                            std.mem.eql(u8, earlier.value.ident.slice(self.source), arg.value.ident.slice(self.source)))
+                        {
+                            self.addError(.borrow_conflict, arg.span, "record arguments to a multi-origin view return must be distinct");
+                            return;
+                        }
+                    }
+                }
+            }
             const mask: u64 = if (fsig.returned_origins_mask != 0)
                 fsig.returned_origins_mask
             else if (fsig.returned_origin) |oi|
@@ -1314,68 +1390,138 @@ pub fn attachReturnedViewBinding(
                     self.extractAccessIndex(arg_expr.index.idx)
                 else
                     null;
-                const field = self.returnedFieldOnArgument(fsig.returned_field, arg_expr);
-                const ridx = if (field) |precise| precise.record_idx else vty.target_record;
-                const field_idx = if (field) |precise| precise.field_idx else null;
-                const init_perm: BorrowPerm = if (vty.mode == .shared)
-                    .shared
-                else if (field_idx != null and vty.target.isInteger() != null)
-                    .active_exclusive
-                else
-                    .reserved;
-
-                for (self.active_views.items) |av| {
-                    if (!av.active or (av.is_sentinel and av.perm != .shared)) continue;
-                    if (std.mem.eql(u8, av.root_name, root_name) and root_name.len > 0) {
-                        if (av.index_key != null and idx_key != null) {
-                            if (self.accessIndicesDisjoint(av.index_key.?, idx_key.?, true)) continue;
-                        }
-                        if (fieldsMayOverlap(av.field_idx, field_idx) and !BorrowPerm.compatible(init_perm, av.perm)) {
-                            self.addError(.borrow_conflict, span, "returned View conflicts with active borrow on the same argument");
-                        }
-                    }
+                var added_precise = false;
+                for (fsig.returned_fields) |candidate| {
+                    if (candidate.param_idx != orig_idx) continue;
+                    const field = self.returnedFieldOnArgument(candidate, arg_expr) orelse continue;
+                    try reserveReturnedFootprint(self, vb, root_name, idx_key, field.record_idx, field.field_idx, vty, span);
+                    added_precise = true;
                 }
-
-                if (orig_idx == (fsig.returned_origin orelse orig_idx)) {
-                    const vid = self.next_view_id;
-                    self.next_view_id += 1;
-                    const in_trace = (self.branch_depth == 0 and ridx != null and idx_key == null and self.current_perm_trace != null);
-                    if (in_trace) {
-                        try self.current_perm_trace.?.append(self.alloc, .{ .reserve = .{
-                            .view_id = vid,
-                            .root_name = root_name,
-                            .record_idx = ridx.?,
-                            .field_idx = field_idx,
-                            .perm = init_perm,
-                        } });
-                    }
-                    try self.active_views.append(self.alloc, .{
-                        .id = vid,
-                        .binding_name = vb.name,
-                        .root_name = root_name,
-                        .root_decl_start = if (self.lookupVar(root_name)) |owner| owner.decl_span.start else null,
-                        .record_idx = ridx,
-                        .field_idx = field_idx,
-                        .index_key = idx_key,
-                        .perm = init_perm,
-                        .active = true,
-                        .is_sentinel = false,
-                        .in_trace = in_trace,
-                    });
-                    vb.view_id = vid;
-                    vb.view_root = if (root_name.len > 0) root_name else null;
-                    vb.view_record_idx = ridx;
-                    vb.view_field_idx = field_idx;
-                    vb.view_index_key = idx_key;
-                    if (self.lookupVar(root_name)) |src_vb| {
-                        if (src_vb.view_is_caller_rooted or src_vb.is_param) {
-                            vb.view_is_caller_rooted = true;
-                            vb.param_index = src_vb.param_index;
-                        }
-                    }
+                if (!added_precise) {
+                    try reserveReturnedFootprint(self, vb, root_name, idx_key, vty.target_record, null, vty, span);
                 }
             }
         }
+    }
+}
+
+
+fn reserveReturnedFootprint(
+    self: *Analyzer,
+    binding: *Binding,
+    root_name: []const u8,
+    index_key: ?AccessIndex,
+    record_idx: ?usize,
+    field_idx: ?usize,
+    ty: anytype,
+    span: ast.Span,
+) std.mem.Allocator.Error!void {
+    if (field_idx != null) {
+        self.checkAuthorizedPathAccess(root_name, field_idx, false, ty.mode == .exclusive, span);
+    }
+    const perm: BorrowPerm = if (ty.mode == .shared)
+        .shared
+    else if (field_idx != null and ty.target.isInteger() != null)
+        .active_exclusive
+    else
+        .reserved;
+    for (self.active_views.items) |view| {
+        if (!view.active or (view.is_sentinel and view.perm != .shared)) continue;
+        if (root_name.len == 0 or !std.mem.eql(u8, view.root_name, root_name)) continue;
+        if (view.index_key != null and index_key != null and
+            self.accessIndicesDisjoint(view.index_key.?, index_key.?, true)) continue;
+        if (binding.view_id != null and view.returned_group == binding.view_id) {
+            if (view.field_idx == field_idx and std.meta.eql(view.index_key, index_key)) return;
+            continue;
+        }
+        if (fieldsMayOverlap(view.field_idx, field_idx)) {
+            if (!BorrowPerm.compatible(perm, view.perm))
+                self.addError(.borrow_conflict, span, "returned View conflicts with active borrow on the same argument");
+        } else if (record_idx != null and (perm != .shared or view.perm != .shared)) {
+            try self.addConflictEdge(record_idx.?, field_idx.?, view.field_idx.?);
+        }
+    }
+
+    const id = self.next_view_id;
+    self.next_view_id += 1;
+    const group = binding.view_id orelse id;
+    const in_trace = self.branch_depth == 0 and record_idx != null and index_key == null and self.current_perm_trace != null;
+    if (in_trace) {
+        try self.current_perm_trace.?.append(self.alloc, .{ .reserve = .{
+            .view_id = id,
+            .root_name = root_name,
+            .record_idx = record_idx.?,
+            .field_idx = field_idx,
+            .perm = perm,
+        } });
+    }
+    try self.active_views.append(self.alloc, .{
+        .id = id,
+        .binding_name = binding.name,
+        .root_name = root_name,
+        .root_decl_start = if (self.lookupVar(root_name)) |owner| owner.decl_span.start else null,
+        .record_idx = record_idx,
+        .field_idx = field_idx,
+        .index_key = index_key,
+        .perm = perm,
+        .returned_group = group,
+        .in_trace = in_trace,
+    });
+    if (binding.view_id == null) {
+        binding.view_id = id;
+        binding.view_root = if (root_name.len > 0) root_name else null;
+        binding.view_record_idx = record_idx;
+        binding.view_field_idx = field_idx;
+        binding.view_index_key = index_key;
+        if (self.lookupVar(root_name)) |owner| {
+            if (owner.view_is_caller_rooted or owner.is_param) {
+                binding.view_is_caller_rooted = true;
+                binding.param_index = owner.param_index;
+            }
+        }
+    } else {
+        // A view whose origin is conditional cannot be summarized as a single
+        // caller parameter when returned again.
+        binding.view_is_caller_rooted = false;
+        binding.param_index = null;
+    }
+}
+
+
+pub fn reborrowAlternativeFootprints(self: *Analyzer, parent: usize, child: usize, child_name: ?[]const u8, mode: ast.BorrowMode, span: ast.Span) std.mem.Allocator.Error!void {
+    const parent_count = self.active_views.items.len;
+    for (0..parent_count) |index| {
+        const footprint = self.active_views.items[index];
+        if (footprint.returned_group != parent or footprint.id == parent) continue;
+        if (!footprint.active or footprint.frozen_by != null or footprint.field_idx == null or
+            (mode == .exclusive and footprint.perm != .active_exclusive))
+        {
+            self.addError(.borrow_conflict, span, "cannot reborrow an unavailable alternative view footprint");
+            continue;
+        }
+        const id = self.next_view_id;
+        self.next_view_id += 1;
+        var additional = footprint;
+        additional.id = id;
+        additional.binding_name = child_name;
+        additional.returned_group = child;
+        additional.parent_view_id = footprint.id;
+        additional.perm = if (mode == .shared) .shared else .active_exclusive;
+        additional.in_trace = footprint.in_trace and self.branch_depth == 0;
+        self.active_views.items[index].frozen_by = child;
+        if (additional.in_trace) {
+            if (self.current_perm_trace) |trace| {
+                try trace.append(self.alloc, .{ .freeze = .{ .view_id = footprint.id } });
+                try trace.append(self.alloc, .{ .reserve = .{
+                    .view_id = id,
+                    .root_name = additional.root_name,
+                    .record_idx = additional.record_idx.?,
+                    .field_idx = additional.field_idx,
+                    .perm = additional.perm,
+                } });
+            }
+        }
+        try self.active_views.append(self.alloc, additional);
     }
 }
 
@@ -1585,6 +1731,13 @@ pub fn collectPreEffectsStmt(self: *Analyzer, fidx: usize, stmt: *const ast.Stmt
                     }
                 }
             } else {
+                if (self.resolvePreExprAlias(asg.target, aliases.items)) |alias| {
+                    if (alias.record_idx) |record| {
+                        if (alias.fixed_field) |field| {
+                            try self.addParamEffect(fidx, .{ .param_idx = alias.param_idx, .record_idx = record, .field_idx = field }, true);
+                        }
+                    }
+                }
                 try self.collectPreEffectsExpr(fidx, asg.target, aliases);
             }
             try self.collectPreEffectsExpr(fidx, asg.value, aliases);

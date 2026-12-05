@@ -28,7 +28,8 @@ import Aethel.Source.SourceLaws
 import Aethel.Source.SourcePureLaws
 import Aethel.Source.SourceCollection
 import Aethel.Source.SourceOwnership
-import Aethel.Source.SourceRustCall
+import Aethel.Source.SequentialVerification
+import Aethel.Native.LinuxX86
 
 open Aethel
 open Aethel.LitmusCorpus
@@ -39,81 +40,9 @@ private def usage :=
   "  | --emit-source-mir <file.aethel> | --source-mir <file.aethel> <file.mir> [--model <file.json>]\n" ++
   "  | --law-package <entry.aethel> | --source-law <file.aethel> <laws.aethel> | --packed-mir <file.json>\n" ++
   "  | --packed-source <file.aethel> | --emit-packed-mir <file.aethel>\n" ++
-  "  | --packed-source-mir <file.aethel> <file.json>]"
-
-private inductive ReferenceSource (input : String) where
-  | record (verified : SourceVerification.Verified input)
-  | twoRecords (source : SourceVerification.Source)
-      (parsed : SourceVerification.parseSource (SourceVerification.tokens input) = .ok source)
-      (verified : SourceVerification.TwoRecordReturn.Verified source)
-  | pure (verified : SourceVerification.VerifiedPure input)
-  | recursive (verified : SourceVerification.RecursiveByte.Verified input)
-  | collection (verified : SourceVerification.VerifiedCollection input)
-  | ownership (verified : SourceOwnership.Verified input)
-  | rust (verified : SourceVerification.VerifiedRustSource input)
-
-private def checkReferenceSource (input : String) (candidate : Option String) :
-    Except SourceVerification.Error (ReferenceSource input) := do
-  if SourceOwnership.targets input then
-    match candidate with
-    | none => return .ownership (← SourceOwnership.verify input)
-    | some text => return .ownership (← SourceOwnership.verifyMIR input text)
-  match (SourceVerification.tokens input).head? with
-  | some "@external" =>
-    match candidate with
-    | none => return .rust (← SourceVerification.verifyRustSource input)
-    | some text => return .rust (← SourceVerification.verifyRustMIR input text).accepted
-  | some "@layout" =>
-    match candidate with
-    | none => return .collection (← SourceVerification.verifyCollection input)
-    | some text => return .collection (← SourceVerification.verifyCollectionMIR input text).accepted
-  | some "fn" =>
-    if (SourceVerification.tokens input).contains "decreases" then
-      let parsed ← SourceVerification.parsePure input
-      if parsed.source.functions.any (fun definition => definition.decreases.isSome) then
-        match candidate with
-        | none => return .recursive (← SourceVerification.RecursiveByte.verify parsed)
-        | some text => return .recursive (← SourceVerification.RecursiveByte.verifyMIR parsed text).accepted
-    match candidate with
-    | none => return .pure (← SourceVerification.verifyPure input)
-    | some text => return .pure (← SourceVerification.verifyPureMIR input text).accepted
-  | _ =>
-    match parsed : SourceVerification.parseSource (SourceVerification.tokens input) with
-    | .ok source =>
-      if SourceVerification.TwoRecordReturn.targets source then
-        return .twoRecords source parsed (← SourceVerification.TwoRecordReturn.verify source candidate)
-    | .error _ => pure ()
-    match candidate with
-    | none => return .record (← SourceVerification.verify input)
-    | some text => return .record (← SourceVerification.verifyMIR input text).accepted
-
-private def ReferenceSource.emitMIR {input : String} : ReferenceSource input → String
-  | .record verified => SourceVerification.encodeMIR verified.mir
-  | .twoRecords _ _ verified => SourceVerification.encodeCanonicalMIR verified.mir
-  | .pure verified => SourceVerification.encodeCanonicalMIR verified.mir
-  | .recursive verified => SourceVerification.encodeCanonicalMIR verified.mir
-  | .collection verified => SourceVerification.encodeCanonicalMIR verified.parsed.mir
-  | .ownership verified => verified.mir.compress
-  | .rust verified => SourceVerification.encodeCanonicalMIR verified.mir
-
-private def observedByte (value : Option UInt8) : Except SourceVerification.Error String :=
-  match value with
-  | some byte => .ok (toString byte)
-  | none => .error .coreStuck
-
-private def ReferenceSource.observe {input : String} (modelText : Option String) :
-    ReferenceSource input → Except SourceVerification.Error String
-  | .record verified => observedByte (SourceVerification.execute verified)
-  | .twoRecords _ _ verified => observedByte verified.value
-  | .pure verified => return toString (← verified.run).value
-  | .recursive verified => .ok (toString verified.value.val)
-  | .collection verified => observedByte verified.run
-  | .ownership verified => .ok (toString verified.value)
-  | .rust verified => do
-    let some text := modelText | throw .rustModelRequired
-    let model ← (SourceVerification.decodeRustModels text).mapError .invalidRustModel
-    let some byte := verified.run model | throw .rustTraceRejected
-    return toString byte
+  "  | --check-native <file.aethel> <file.mir> <executable>\n" ++
+  "  | --packed-source-mir <file.aethel> <file.json>\n" ++
+  "  | --source-chain <producer.aethel> <template.aethel> | --mixed-source <file.aethel> | --mixed-source-mir <file.aethel> <file.json>]"
 
 private def checkSourceFile (path : String) (emit : Bool) (mirPath modelPath : Option String := none) : IO UInt32 := do
   let operation := if mirPath.isSome then "Source MIR verification" else "Source verification"
@@ -289,6 +218,81 @@ private def checkPackedSourceFile (path : String) (emit : Bool)
     IO.eprintln s!"Packed source verification failed: {err}"
     return 1
 
+private def checkMixedSourceFile (path : String) (mirPath : Option String := none) : IO UInt32 := do
+  try
+    let input ← IO.FS.readFile path
+    let result ← match mirPath with
+      | none => pure (MixedSource.verify input)
+      | some artifact => do
+        let text ← IO.FS.readFile artifact
+        pure ((MixedSource.verifyMIR input text).map MixedSource.Matched.accepted)
+    match result with
+    | .error err =>
+      IO.eprintln s!"Mixed source verification failed: {repr err}"
+      return 1
+    | .ok accepted =>
+      let some result := accepted.packed.result
+        | IO.eprintln "Mixed source returned no value"; return 1
+      IO.println s!"Mixed source verified ({accepted.packed.source.resultKind.spelling} result: {result})"
+      return 0
+  catch err =>
+    IO.eprintln s!"Mixed source verification failed: {err}"
+    return 1
+
+private inductive NativeAdmission where
+  | source | mixed | packed
+
+private def admitNativeSourceMIR (path mirPath : String) (format : NativeAdmission) : IO UInt32 := do
+  try
+    let input ← IO.FS.readFile path
+    let candidate ← IO.FS.readFile mirPath
+    let admitted := match format with
+      | .mixed => (MixedSource.verifyMIR input candidate).bind MixedSource.Matched.nativePlan
+      | .packed => (SourcePacked.verifyMIR input candidate).bind MixedSource.nativePackedPlan
+      | .source => (checkReferenceSource input (some candidate)).map fun _ => Lean.Json.null
+    match admitted with
+    | .error error =>
+      IO.eprintln s!"Native source MIR admission failed: {repr error}"
+      return 1
+    | .ok plan =>
+      if !plan.isNull then IO.println plan.compress
+      return 0
+  catch error =>
+    IO.eprintln s!"Native source MIR admission failed: {error}"
+    return 1
+
+private def checkNativeFiles (sourcePath mirPath binaryPath : String) : IO UInt32 := do
+  try
+    let source ← IO.FS.readFile sourcePath
+    let candidate ← IO.FS.readFile mirPath
+    let binary ← IO.FS.readBinFile binaryPath
+    match NativeLinuxX86.checkNative source candidate binary with
+    | .error error =>
+      IO.eprintln s!"Native correspondence failed: {error}"
+      return 1
+    | .ok _ => return 0
+  catch error =>
+    IO.eprintln s!"Native correspondence failed: {error}"
+    return 1
+
+private def checkSourceChainFiles (producer template : String) : IO UInt32 := do
+  try
+    let source ← IO.FS.readFile producer
+    let packed ← IO.FS.readFile template
+    match SourceVerification.TwoRecordReturn.verifySourceChain source packed with
+    | .error err =>
+      IO.eprintln s!"Source chain verification failed: {repr err}"
+      return 1
+    | .ok verified =>
+      let result := verified.continuation.packed
+      let some value := result.result
+        | IO.eprintln "Source chain returned no value"; return 1
+      IO.println s!"Source chain verified ({result.source.resultKind.spelling} result: {value})"
+      return 0
+  catch err =>
+    IO.eprintln s!"Source chain verification failed: {err}"
+    return 1
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | [] | ["--self-test"] =>
@@ -339,17 +343,28 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["--source"] | ["--emit-source-mir"] | ["--source-mir"] | ["--source-mir", _] |
     ["--source-law"] | ["--source-law", _] | ["--packed-mir"] | ["--packed-source"] |
-    ["--emit-packed-mir"] | ["--packed-source-mir"] | ["--packed-source-mir", _] =>
+    ["--emit-packed-mir"] | ["--packed-source-mir"] | ["--packed-source-mir", _] |
+    ["--source-chain"] | ["--source-chain", _] | ["--mixed-source"] =>
     IO.eprintln usage
     return 2
   | ["--source", path] => checkSourceFile path false
   | ["--source", path, "--model", model] => checkSourceFile path false none (some model)
   | ["--emit-source-mir", path] => checkSourceFile path true
+  | ["--check-native", source, mir, binary] => checkNativeFiles source mir binary
+  | "--check-native" :: _ =>
+    IO.eprintln usage
+    return 2
+  | ["--admit-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .source
+  | ["--lower-mixed-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .mixed
+  | ["--lower-packed-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .packed
   | ["--source-mir", path, mirPath] => checkSourceFile path false (some mirPath)
   | ["--source-mir", path, mirPath, "--model", model] => checkSourceFile path false (some mirPath) (some model)
   | ["--law-package", path] => checkLawPackage path
   | ["--source-law", path, lawPath] => checkSourceLawFile path lawPath
   | ["--packed-mir", path] => checkPackedMIRFile path
+  | ["--source-chain", producer, template] => checkSourceChainFiles producer template
+  | ["--mixed-source", path] => checkMixedSourceFile path
+  | ["--mixed-source-mir", path, candidate] => checkMixedSourceFile path (some candidate)
   | ["--packed-source", path] => checkPackedSourceFile path false
   | ["--emit-packed-mir", path] => checkPackedSourceFile path true
   | ["--packed-source-mir", path, certificate] => checkPackedSourceFile path false (some certificate)

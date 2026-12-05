@@ -291,6 +291,32 @@ inductive Steps (record : PackedRecord abi schema) (scope : Nat) :
       Steps record scope pending middle remaining final →
       Steps record scope commands memory remaining final
 
+/-- Execute packed control with an explicit step budget. Success means
+that every command has been consumed. -/
+def run {record : PackedRecord abi schema} (scope : Nat) :
+    Nat → List Command → record.Memory → Option record.Memory
+  | _, [], memory => some memory
+  | 0, _ :: _, _ => none
+  | fuel + 1, command :: rest, memory => do
+    let (pending, next) ← advance scope (command :: rest) memory
+    run scope fuel pending next
+
+theorem run_sound {record : PackedRecord abi schema} {scope fuel : Nat}
+    {commands : List Command} {memory final : record.Memory}
+    (ran : run scope fuel commands memory = some final) :
+    Steps record scope commands memory [] final := by
+  induction fuel generalizing commands memory with
+  | zero =>
+    cases commands with
+    | nil => cases ran; exact .refl
+    | cons => simp [run] at ran
+  | succ fuel ih =>
+    cases commands with
+    | nil => cases ran; exact .refl
+    | cons command rest =>
+      obtain ⟨⟨pending, next⟩, step, continued⟩ := Option.bind_eq_some_iff.mp ran
+      exact .next (advance_sound step) (ih continued)
+
 inductive ImageSteps (record : PackedRecord abi schema) :
     List Command → Image record.layout.size → List Command → Image record.layout.size → Prop where
   | refl : ImageSteps record commands image commands image
@@ -371,6 +397,18 @@ theorem Step.kernel {record : PackedRecord abi schema} {scope : Nat}
   | branch read | loop read =>
     obtain ⟨program, _, ran⟩ := memory.readInScope_kernel read
     exact ⟨program, ran⟩
+
+theorem Steps.resources_eq {record : PackedRecord abi schema} {scope : Nat}
+    {commands remaining memory final} (steps : Steps record scope commands memory remaining final) :
+    final.heap.resources = memory.heap.resources := by
+  induction steps with
+  | refl => rfl
+  | next step _ ih =>
+    rw [ih]
+    cases step with
+    | write wrote => exact congrArg Prod.snd (congrArg Prod.snd
+        (PackedRecord.Memory.writeInScope_preserves_authority wrote))
+    | branch | loop => rfl
 
 theorem Steps.kernel {record : PackedRecord abi schema} {scope : Nat}
     {commands remaining memory final} (steps : Steps record scope commands memory remaining final) :
@@ -646,3 +684,643 @@ theorem Operations.countdown_exit_byteHeap {offset depth : Nat} {threshold amoun
     exact (valid.prefix_safe trace reached).2
 
 end Aethel.SourceVerification
+
+namespace Aethel.SourceVerification.TwoRecordReturn
+
+open Core CoreAST Functional Representation Structured
+
+theorem MIR.entry_represents (mir : MIR) {entered : State}
+    (entry : Core.Runs {} mir.entry entered) {index offset : Nat}
+    {recordName fieldName : String} {fields : List (String × UInt8)} {value : UInt8}
+    (record : mir.records[index]? = some (recordName, fields))
+    (field : fields[offset]? = some (fieldName, value)) :
+    entered.handle (((mir.records.take index).map fun record => record.2.length).sum + offset) =
+      some ⟨⟨index, offset⟩, .exclusive⟩ ∧
+    HeapRepresents entered index offset (.int false 8 (Int.ofNat value.toNat)) CoreType.byte := by
+  let bytes := mir.records.map (fun record => record.2.map Prod.snd)
+  have recordBytes : bytes[index]? = some (fields.map Prod.snd) := by
+    simp [bytes, record]
+  have valueAt : (fields.map Prod.snd)[offset]? = some value := by simp [field]
+  have size := (List.getElem?_eq_some_iff.mp valueAt).choose
+  have ran : Core.run {} (recordEntries 0 0 bytes) = some entered := Core.run_complete entry
+  have allocation : entered.allocation index = some ⟨index, fields.map Prod.snd⟩ := by
+    simpa using recordEntries_allocation ran recordBytes
+  have byte : entered.byte ⟨index, offset⟩ = some value := by
+    simpa [State.byte, bind, allocation] using valueAt
+  refine ⟨?_, [value], .byte _, ?_⟩
+  · simpa [bytes, List.map_take, List.map_map, Function.comp_def] using recordEntries_handle ran recordBytes size
+  · intro i bound
+    have zero : i = 0 := by simpa using bound
+    subst i
+    simpa using byte
+
+private theorem represents_at_fixed_extent {initial current : State} {owner offset : Nat}
+    {value : UInt8} (fixed : current.resources.allocations = initial.resources.allocations)
+    (initially : HeapRepresents initial owner offset (.int false 8 (Int.ofNat value.toNat)) CoreType.byte) :
+    ∃ currentValue : UInt8,
+      HeapRepresents current owner offset (.int false 8 (Int.ofNat currentValue.toNat)) CoreType.byte := by
+  obtain ⟨_, _, present⟩ := rep_read_byte_simulation initial owner offset _ initially
+  have live : current.resources.live ⟨owner, offset⟩ = true := by
+    rw [ResourceState.live, ResourceState.extent, fixed]
+    change initial.resources.live ⟨owner, offset⟩ = true
+    simp [State.resources_live, present]
+  rw [State.resources_live] at live
+  obtain ⟨actual, observed⟩ := Option.isSome_iff_exists.mp live
+  refine ⟨actual, [actual], .byte _, ?_⟩
+  intro index bound
+  have zero : index = 0 := by simpa using bound
+  subst index
+  simpa using observed
+
+theorem MIR.cleanup_boundary {mir : MIR} {entered before final : State} {body : Program}
+    (entry : Core.Runs {} mir.entry entered) (ran : Core.Runs entered body before)
+    (fixed : before.resources.allocations = entered.resources.allocations)
+    (cleanup : Core.Runs before mir.cleanup final) :
+    SequentialGate.BoundaryInvariant { SequentialGate.FragmentBoundary.empty with state := final } := by
+  have empty := MIR.cleanup_allocations entry fixed cleanup
+  have trace := (entry.append ran).append cleanup
+  have owners := trace.owners_valid State.empty_owners_valid
+  have live := trace.references_live State.empty_owners_valid State.empty_references_live
+  have compatible := trace.views_compatible State.empty_views_compatible
+  refine ⟨⟨BindingOwnership.empty_valid.names, BindingOwnership.empty_valid.unique, ?_, owners⟩,
+    ?_, ?_, ?_, live, compatible⟩
+  · intro key
+    simp [BindingOwnership.Bindings.keys, SequentialGate.FragmentBoundary.empty, State.allocation, empty]
+  · simp [SequentialGate.FragmentBoundary.empty, SequentialGate.ViewAncestry.Valid]
+  · exact SequentialGate.BoundaryInvariant.empty.2.2.1
+  · exact SequentialGate.BoundaryInvariant.empty.2.2.2.1
+
+/-- Executing admitted record-return source yields a byte-machine trace. Its
+entry is the allocated caller records, and every reachable cut can finish
+with the same final storage and authority. -/
+theorem Verified.byteHeap_execution {source : Source} (verified : Verified source) :
+    ∃ entered suffix final,
+      Runs {} verified.mir.entry entered ∧
+      SequentialGate.BoundaryInvariant
+        { SequentialGate.FragmentBoundary.empty with bindings := verified.mir.entryBindings, state := entered } ∧
+      (∀ {index offset recordName fieldName fields value},
+        verified.mir.records[index]? = some (recordName, fields) →
+        fields[offset]? = some (fieldName, value) →
+        HeapRepresents entered index offset (.int false 8 (Int.ofNat value.toNat)) CoreType.byte) ∧
+      Runs entered suffix final ∧
+      Structured.Executes Env.empty {} verified.mir.code (verified.mir.entry ++ suffix) final ∧
+      final.views = [] ∧ verified.value = final.observations.head? ∧
+      (∃ body before handle value,
+        suffix = body ++ verified.mir.cleanup ∧ Runs entered body before ∧
+        before.resources.allocations = entered.resources.allocations ∧
+        Runs before verified.mir.cleanup final ∧
+        SequentialGate.BoundaryInvariant { SequentialGate.FragmentBoundary.empty with state := final } ∧
+        before.handle verified.mir.result = some handle ∧
+        before.byte handle.location = some value ∧ verified.value = some value ∧
+        (∀ {first rest middle}, body = first ++ rest → Runs entered first middle →
+          ∀ {index offset recordName fieldName fields initialValue},
+            verified.mir.records[index]? = some (recordName, fields) →
+            fields[offset]? = some (fieldName, initialValue) →
+            ∃ currentValue : UInt8,
+              HeapRepresents middle index offset (.int false 8 (Int.ofNat currentValue.toNat)) CoreType.byte)) ∧
+      (∀ {first rest middle}, verified.mir.entry ++ suffix = first ++ rest →
+        Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest final) := by
+  obtain ⟨steps, final, execution, closed⟩ := verified.executes
+  obtain ⟨entered, suffix, rfl, entry, body⟩ := execution.prepend_split verified.mir.entry
+  refine ⟨entered, suffix, final, entry, verified.mir.entry_boundary verified.distinctRecords entry, ?_, body.trace, execution, closed, ?_, ?_, ?_⟩
+  · intro _ _ _ _ _ _ record field
+    exact (verified.mir.entry_represents entry record field).2
+  · simp [Verified.value, execution.agrees]
+  · obtain ⟨otherEntry, otherSuffix, sameTrace, otherRun, post⟩ := MIR.executes_cleanup execution
+    have sameSuffix := List.append_cancel_left sameTrace
+    have sameEntry := Option.some.inj ((Core.run_complete otherRun).symm.trans (Core.run_complete entry))
+    subst otherEntry
+    subst otherSuffix
+    obtain ⟨bodyTrace, before, splitTrace, ran, fixed, cleanup⟩ := post
+    obtain ⟨handle, value, found, loaded, observation⟩ := MIR.cleanup_observes cleanup
+    have extents := ran.preserves_extents fixed
+    refine ⟨bodyTrace, before, handle, value, splitTrace, ran, extents, cleanup, MIR.cleanup_boundary entry ran extents cleanup, found, loaded,
+      by simp [Verified.value, execution.agrees, observation], ?_⟩
+    intro first rest middle cut reached _ _ _ _ _ _ record field
+    have prefixFixed : first.all Instruction.keepsExtents = true := by
+      rw [cut, List.all_append, Bool.and_eq_true] at fixed
+      exact fixed.1
+    exact represents_at_fixed_extent (reached.preserves_extents prefixFixed)
+      (verified.mir.entry_represents entry record field).2
+  · intro first rest middle cut reached
+    have trace := execution.trace.onStorage
+    rw [cut] at trace
+    obtain ⟨continued, owners, live, compatible⟩ := trace.continue_prefix reached
+      State.empty_owners_valid State.empty_references_live State.empty_views_compatible
+    exact ⟨⟨owners, live, compatible⟩, continued⟩
+
+/-- The selected byte is available before destruction, with the caller's
+record fields still represented in that same machine state. -/
+theorem Verified.liveHandoff {source : Source} (verified : Verified source) :
+    ∃ executed before final handle value,
+      Runs {} executed before ∧ Runs before verified.mir.cleanup final ∧
+      StatefulCore.StateWellFormed before ∧
+      before.handle verified.mir.result = some handle ∧
+      before.byte handle.location = some value ∧ verified.value = some value ∧
+      (∀ {index offset recordName fieldName fields initialValue},
+        verified.mir.records[index]? = some (recordName, fields) →
+        fields[offset]? = some (fieldName, initialValue) →
+        ∃ currentValue : UInt8,
+          HeapRepresents before index offset (.int false 8 (Int.ofNat currentValue.toNat)) CoreType.byte) := by
+  obtain ⟨_, _, final, entry, _, _, _, _, _, _, body, _⟩ := verified.byteHeap_execution
+  obtain ⟨steps, before, handle, value, _, ran, _, cleanup, _, found, loaded, observed, represented⟩ := body
+  have executed := entry.append ran
+  refine ⟨verified.mir.entry ++ steps, before, final, handle, value, executed, cleanup,
+    executed.onStorage.safe, found, loaded, observed, ?_⟩
+  intro _ _ _ _ _ _ record field
+  exact represented (first := steps) (rest := []) (by simp) ran record field
+
+/-- Introducing packed storage can preserve a represented caller field
+before the caller's cleanup. The machine allocation checks owner freshness. -/
+theorem livePackedHandoff {record : AutomaticLayout.PackedRecord abi schema}
+    {before : State} {memory : record.Memory} {values : List Nat → Option Nat}
+    {owner offset : Nat} {expr : CoreExpr} {ty : CoreType}
+    (different : owner ≠ record.owner) (represented : HeapRepresents before owner offset expr ty)
+    (allocated : record.allocate before values = some memory) :
+    HeapRepresents memory.heap owner offset expr ty ∧
+      ∃ image, image.InAllocation record.owner memory.heap ∧
+        ∀ path fieldType, schema.typeAt path = some fieldType →
+          ∃ value, values path = some value ∧ record.readImage image path = some value := by
+  refine ⟨?_, AutomaticLayout.PackedRecord.allocate_on_image allocated⟩
+  obtain ⟨image, step⟩ := AutomaticLayout.PackedRecord.allocate_kernel allocated
+  have allocatedHeap {state : State} (created : Step before (.alloc record.owner image.toBytes) state) :
+      state = before.addAllocation record.owner image.toBytes := by
+    cases created
+    rfl
+  rw [allocatedHeap step]
+  obtain ⟨bytes, representation, reads⟩ := represented
+  refine ⟨bytes, representation, ?_⟩
+  intro i within
+  simpa [State.byte, State.addAllocation, State.allocation, beq_false_of_ne different.symm]
+    using reads i within
+
+/-- A byte-returning source fragment hands its result and actual machine state
+to a structured continuation. The continuation is checked with the issued
+owners and other resources at the handoff. -/
+structure CheckedContinuation {source : Source} (verified : Verified source) (raw : RawCode) where
+  initialProgram : Program
+  handoff : State
+  value : UInt8
+  code : Code [.byte]
+  executed : runCode Env.empty {} verified.mir.code = some (initialProgram, handoff)
+  observed : handoff.observations.head? = some value
+  elaborated : Structured.elaborate [.byte] raw = .ok code
+  checked : Structured.check handoff.resources code = true
+
+def checkContinuation {source : Source} (verified : Verified source) (raw : RawCode) :
+    Except Error (CheckedContinuation verified raw) := do
+  match executed : runCode Env.empty {} verified.mir.code with
+  | none => throw .coreStuck
+  | some (initialProgram, handoff) =>
+    match observed : handoff.observations.head? with
+    | none => throw .coreStuck
+    | some value =>
+      match elaborated : Structured.elaborate [.byte] raw with
+      | .error _ => throw .coreType
+      | .ok code =>
+        if checked : Structured.check handoff.resources code = true then
+          return ⟨initialProgram, handoff, value, code, executed, observed, elaborated, checked⟩
+        else throw .resourceConflict
+
+theorem CheckedContinuation.byteHeap_composes {source : Source} {verified : Verified source}
+    {raw : RawCode} (accepted : CheckedContinuation verified raw) :
+    SequentialGate.BoundaryInvariant
+      { SequentialGate.FragmentBoundary.empty with state := accepted.handoff } ∧
+    verified.value = some accepted.value ∧
+    ∃ tail final,
+      Structured.Executes Env.empty {} verified.mir.code accepted.initialProgram accepted.handoff ∧
+      Structured.Executes (Env.empty.extend (ty := .byte) accepted.value)
+        accepted.handoff accepted.code tail final ∧
+      Runs {} (accepted.initialProgram ++ tail) final ∧
+      final.views = [] ∧
+      (∀ {first rest middle}, accepted.initialProgram ++ tail = first ++ rest →
+        Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest final) := by
+  obtain ⟨_, suffix, final, _, _, _, _, initialProgram, _, observed, cleanup, _⟩ := verified.byteHeap_execution
+  have same := Option.some.inj (initialProgram.agrees.symm.trans accepted.executed)
+  obtain ⟨sameSteps, sameState⟩ := Prod.mk.inj same
+  obtain ⟨_, _, _, _, _, _, _, _, boundary, _, _, _, _⟩ := cleanup
+  have boundaryAtHandoff := sameState ▸ boundary
+  obtain ⟨tail, reached, following, closed⟩ := check_executes accepted.code
+    (Env.empty.extend (ty := .byte) accepted.value) accepted.handoff accepted.checked
+  have prefixAtHandoff : Structured.Executes Env.empty {} verified.mir.code
+      accepted.initialProgram accepted.handoff := by
+    simpa only [sameSteps, sameState] using initialProgram
+  have traced := prefixAtHandoff.trace.append following.trace
+  refine ⟨boundaryAtHandoff, observed.trans (sameState.symm ▸ accepted.observed),
+    tail, reached, prefixAtHandoff, following, traced, closed, ?_⟩
+  intro first rest middle cut reachedBy
+  have trace := traced.onStorage
+  rw [cut] at trace
+  obtain ⟨remaining, safety⟩ := SequentialGate.BoundaryInvariant.empty.prefix_safe trace reachedBy
+  exact ⟨safety, remaining⟩
+
+/-- Use the source result to initialize a packed record in the actual
+handoff state. Allocation checks owner freshness against that state. -/
+def CheckedContinuation.allocatePacked {source : Source} {verified : Verified source}
+    (accepted : CheckedContinuation verified .finish)
+    (record : Aethel.AutomaticLayout.PackedRecord abi schema)
+    (values : UInt8 → List Nat → Option Nat) : Option record.Memory :=
+  record.allocate accepted.handoff (values accepted.value)
+
+theorem CheckedContinuation.allocatePacked_composes {source : Source} {verified : Verified source}
+    (accepted : CheckedContinuation verified .finish)
+    {record : Aethel.AutomaticLayout.PackedRecord abi schema}
+    {values : UInt8 → List Nat → Option Nat} {memory : record.Memory}
+    (allocated : accepted.allocatePacked record values = some memory) (name : String) :
+    ∃ init image : Aethel.AutomaticLayout.Image record.layout.size,
+      Runs {} (accepted.initialProgram ++ [.alloc record.owner init.toBytes]) memory.heap ∧
+      SequentialGate.BoundaryInvariant
+        { SequentialGate.FragmentBoundary.empty with
+          bindings := [(name, .allocation record.owner)], state := memory.heap } ∧
+      image.InAllocation record.owner memory.heap ∧ PackedControl.ImageTyped record image ∧
+      (∀ path ty, schema.typeAt path = some ty →
+        record.readImage image path = values accepted.value path) ∧
+      (∀ {first rest middle},
+        accepted.initialProgram ++ [.alloc record.owner init.toBytes] = first ++ rest →
+        Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest memory.heap) := by
+  obtain ⟨entry, _, _, _, sourceRan, _, _, _, _⟩ := accepted.byteHeap_composes
+  obtain ⟨init, step⟩ := Aethel.AutomaticLayout.PackedRecord.allocate_kernel allocated
+  obtain ⟨image, represented, contents⟩ := Aethel.AutomaticLayout.PackedRecord.allocate_on_image allocated
+  have trace := sourceRan.trace.append (.cons step .nil)
+  refine ⟨init, image, trace, entry.allocate (by simp [SequentialGate.FragmentBoundary.empty,
+    BindingOwnership.Bindings.names]) step, represented, ?_, ?_, ?_⟩
+  · intro path ty declared
+    obtain ⟨code, _, read⟩ := contents path ty declared
+    exact ⟨code, read, (record.readImage_typed declared read).2⟩
+  · intro path ty declared
+    obtain ⟨_, value, read⟩ := contents path ty declared
+    exact read.trans value.symm
+  · intro first rest middle cut reached
+    have traced := trace.onStorage
+    rw [cut] at traced
+    obtain ⟨continued, safe⟩ := SequentialGate.BoundaryInvariant.empty.prefix_safe traced reached
+    exact ⟨safe, continued⟩
+
+theorem CheckedContinuation.runPacked_composes {source : Source} {verified : Verified source}
+    (accepted : CheckedContinuation verified .finish)
+    {record : Aethel.AutomaticLayout.PackedRecord abi schema}
+    {values : UInt8 → List Nat → Option Nat} {initial opened final : record.Memory}
+    (allocated : accepted.allocatePacked record values = some initial)
+    {path : List Nat} {mode : AccessMode} {scope fuel : Nat} {commands : List PackedControl.Command}
+    (acquired : initial.openScope path mode = some (scope, opened))
+    (ran : PackedControl.run scope fuel commands opened = some final) (name : String) :
+    ∃ init startImage endImage : Aethel.AutomaticLayout.Image record.layout.size,
+      ∃ acquireProgram bodyProgram exitBoundary,
+        RunsOnStorage {} (accepted.initialProgram ++ [.alloc record.owner init.toBytes] ++
+          acquireProgram ++ bodyProgram) final.heap ∧
+        (∀ key ty, schema.typeAt key = some ty →
+          record.readImage startImage key = values accepted.value key) ∧
+        PackedControl.ImageSteps record commands startImage [] endImage ∧
+        endImage.InAllocation record.owner final.heap ∧ PackedControl.ImageTyped record endImage ∧
+        final.heap = exitBoundary.state ∧ SequentialGate.BoundaryInvariant exitBoundary ∧
+        (∀ {first rest middle},
+          accepted.initialProgram ++ [.alloc record.owner init.toBytes] ++
+            acquireProgram ++ bodyProgram = first ++ rest →
+          Runs {} first middle →
+          StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest final.heap) := by
+  obtain ⟨init, before, trace, valid, represented, typed, valuesAt, _⟩ :=
+    accepted.allocatePacked_composes allocated name
+  obtain ⟨acquireProgram, _, acquiredTrace⟩ := initial.openScope_kernel acquired
+  let openedBoundary : SequentialGate.FragmentBoundary :=
+    { SequentialGate.FragmentBoundary.empty with
+      bindings := [(name, .allocation record.owner)], state := opened.heap }
+  have sameAllocations := initial.openScope_allocations acquired
+  have openedTrace := trace.append acquiredTrace
+  have openedValid : SequentialGate.BoundaryInvariant openedBoundary := by
+    refine ⟨⟨valid.1.names, valid.1.unique, ?_, openedTrace.owners_valid State.empty_owners_valid⟩,
+      ?_, valid.2.2.1, valid.2.2.2.1,
+      openedTrace.references_live State.empty_owners_valid State.empty_references_live,
+      openedTrace.views_compatible State.empty_views_compatible⟩
+    · intro key
+      simpa only [openedBoundary, State.allocation, sameAllocations] using valid.1.covers key
+    · simp [openedBoundary, SequentialGate.FragmentBoundary.empty, SequentialGate.ViewAncestry.Valid]
+  have steps := PackedControl.run_sound ran
+  obtain ⟨after, exitBoundary, simulated, finalRep, linked, safe⟩ :=
+    steps.simulates (boundary := openedBoundary) rfl openedValid (represented.of_allocations sameAllocations)
+  obtain ⟨bodyProgram, machine⟩ := steps.kernel
+  have composed := openedTrace.onStorage.append machine
+  refine ⟨init, before, after, acquireProgram, bodyProgram, exitBoundary, composed, valuesAt,
+    simulated, finalRep, simulated.preserves_typing typed, linked, safe, ?_⟩
+  intro first rest middle cut reached
+  rw [cut] at composed
+  obtain ⟨continued, invariant⟩ := SequentialGate.BoundaryInvariant.empty.prefix_safe composed reached
+  exact ⟨invariant, continued⟩
+
+private theorem allocations_empty_of_closed_bindings {state : State}
+    (valid : BindingOwnership.Valid [] state) : state.allocations = [] := by
+  cases listed : state.allocations with
+  | nil => rfl
+  | cons allocation rest =>
+    have found : (state.allocation allocation.owner).isSome := by
+      simp [State.allocation, listed]
+    have member := (valid.covers allocation.owner).mpr found
+    simp [BindingOwnership.Bindings.keys] at member
+
+/-- Release a packed scope and retire its owner in the byte machine. -/
+def closePackedContinuation {record : Aethel.AutomaticLayout.PackedRecord abi schema}
+    (scope : Nat) (memory : record.Memory) : Option State := do
+  let closed ← memory.closeScope scope
+  Core.execute closed.heap (.destroy record.owner)
+
+theorem CheckedContinuation.closePacked_composes {source : Source} {verified : Verified source}
+    (accepted : CheckedContinuation verified .finish)
+    {record : Aethel.AutomaticLayout.PackedRecord abi schema}
+    {values : UInt8 → List Nat → Option Nat} {initial opened final : record.Memory}
+    (allocated : accepted.allocatePacked record values = some initial)
+    {path : List Nat} {mode : AccessMode} {scope fuel : Nat} {commands : List PackedControl.Command}
+    (acquired : initial.openScope path mode = some (scope, opened))
+    (ran : PackedControl.run scope fuel commands opened = some final)
+    {finished : State} (closed : closePackedContinuation scope final = some finished)
+    (name : String) :
+    ∃ program, RunsOnStorage {} program finished ∧
+      SequentialGate.BoundaryInvariant { SequentialGate.FragmentBoundary.empty with state := finished } ∧
+      (∀ {first rest middle}, program = first ++ rest → Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest finished) := by
+  obtain ⟨released, scopeClosed, destroyed⟩ := Option.bind_eq_some_iff.mp closed
+  obtain ⟨releaseProgram, _, releaseTrace⟩ := final.closeScope_kernel scopeClosed
+  have destroyTrace : Runs released.heap [.destroy record.owner] finished :=
+    .cons (Core.execute_sound destroyed) .nil
+  obtain ⟨_, _, _, _, _, _, previous, _, _, _, _, _, _, _⟩ :=
+    accepted.runPacked_composes allocated acquired ran name
+  have composed := (previous.append releaseTrace.onStorage).append destroyTrace.onStorage
+  obtain ⟨handoff, _⟩ := accepted.byteHeap_composes
+  have noAllocations : accepted.handoff.allocations = [] := allocations_empty_of_closed_bindings handoff.1
+  obtain ⟨init, allocation⟩ := Aethel.AutomaticLayout.PackedRecord.allocate_kernel allocated
+  have keys : released.heap.resources.allocations.map Prod.fst = [record.owner] := by
+    have extents := congrArg Core.ResourceState.allocations (PackedControl.run_sound ran).resources_eq
+    have openedExtents : opened.heap.resources.allocations = initial.heap.resources.allocations := by
+      simp only [State.resources, initial.openScope_allocations acquired]
+    have releasedExtents : released.heap.resources.allocations = final.heap.resources.allocations := by
+      simp only [State.resources, final.closeScope_allocations scopeClosed]
+    rw [releasedExtents, extents, openedExtents]
+    have allocatedHeap {state : State}
+        (step : Core.Step accepted.handoff (.alloc record.owner init.toBytes) state) :
+        state = accepted.handoff.addAllocation record.owner init.toBytes := by
+      cases step
+      rfl
+    simp [allocatedHeap allocation, State.resources, State.addAllocation, noAllocations]
+  have noFinalAllocations : finished.allocations = [] := by
+    cases Core.execute_sound destroyed
+    apply List.filter_eq_nil_iff.mpr
+    intro allocation member
+    have keyMember : allocation.owner ∈ released.heap.resources.allocations.map Prod.fst := by
+      simp only [State.resources, List.map_map, Function.comp_def]
+      exact List.mem_map_of_mem member
+    rw [keys] at keyMember
+    simp_all
+  obtain ⟨resourceFinal, raw, same⟩ := composed
+  have owners := raw.owners_valid State.empty_owners_valid
+  have live := raw.references_live State.empty_owners_valid State.empty_references_live
+  have compatible := raw.views_compatible State.empty_views_compatible
+  have machine : StatefulCore.StateWellFormed finished := by
+    change StatefulCore.StateWellFormed finished.withoutObservations
+    rw [← same]
+    exact ⟨owners, live, compatible⟩
+  have exit : SequentialGate.BoundaryInvariant { SequentialGate.FragmentBoundary.empty with state := finished } := by
+    refine ⟨⟨BindingOwnership.empty_valid.names, BindingOwnership.empty_valid.unique, ?_, machine.1⟩,
+      ?_, SequentialGate.BoundaryInvariant.empty.2.2.1, SequentialGate.BoundaryInvariant.empty.2.2.2.1,
+      machine.2.1, machine.2.2⟩
+    · intro key
+      simp [SequentialGate.FragmentBoundary.empty, BindingOwnership.Bindings.keys, State.allocation,
+        noFinalAllocations]
+    · simp [SequentialGate.FragmentBoundary.empty, SequentialGate.ViewAncestry.Valid]
+  refine ⟨_, ⟨resourceFinal, raw, same⟩, exit, ?_⟩
+  intro first rest middle cut reached
+  have traced : RunsOnStorage {} (first ++ rest) finished := by
+    rw [← cut]
+    exact ⟨resourceFinal, raw, same⟩
+  obtain ⟨continued, safety⟩ := SequentialGate.BoundaryInvariant.empty.prefix_safe traced reached
+  exact ⟨safety, continued⟩
+
+/-- A second admitted source fragment, replayed against the actual handoff.
+The standalone source proof supplies the logical result, while replay must
+independently satisfy the kernel authority and agree on the result. -/
+structure PackedReplay (start : State) {input : String}
+    (packed : SourcePacked.Verified input) where
+  record : Aethel.AutomaticLayout.PackedRecord .natural packed.mir.schema
+  placement : PackedMIR.describe record = packed.mir.layout
+  initial : record.Memory
+  final : PackedMIR.Execution record
+  allocated : record.allocate start packed.mir.initialValue = some initial
+  runs : PackedMIR.Runs { memory := initial } packed.mir.operations final
+  closes : final.memory.scopes = [] ∧ final.payloads = []
+  agrees : final.observations.head? = some packed.code
+  finished : State
+  cleanup : Core.Step final.memory.heap (.destroy record.owner) finished
+
+abbrev PackedSourceContinuation {source : Source} {verified : Verified source}
+    (entry : CheckedContinuation verified .finish) {input : String} (packed : SourcePacked.Verified input) :=
+  PackedReplay entry.handoff packed
+
+def replayPackedFrom (start : State) {input : String} (packed : SourcePacked.Verified input)
+    (owner : OwnerId) : Except Error (PackedReplay start packed) := do
+  let some record := Aethel.AutomaticLayout.PackedRecord.plan .natural packed.mir.schema owner
+    | throw .coreType
+  if placement : PackedMIR.describe record = packed.mir.layout then
+    match allocated : record.allocate start packed.mir.initialValue with
+    | none => throw .resourceConflict
+    | some initial =>
+      match ran : packed.mir.operations.foldlM PackedMIR.Op.execute { memory := initial } with
+      | none => throw .resourceConflict
+      | some final =>
+        if closes : final.memory.scopes = [] ∧ final.payloads = [] then
+          if observed : final.observations.head? = some packed.code then
+            match ended : Core.execute final.memory.heap (.destroy record.owner) with
+            | none => throw .resourceConflict
+            | some finished =>
+              return ⟨record, placement, initial, final, allocated, PackedMIR.run_sound ran, closes,
+                observed, finished, Core.execute_sound ended⟩
+          else throw .coreStuck
+        else throw .resourceConflict
+  else throw .sourceMIRMismatch
+
+def CheckedContinuation.replayPackedSource {source : Source} {verified : Verified source}
+    (entry : CheckedContinuation verified .finish) {input : String} (packed : SourcePacked.Verified input)
+    (owner : OwnerId) : Except Error (PackedSourceContinuation entry packed) :=
+  replayPackedFrom entry.handoff packed owner
+
+theorem PackedSourceContinuation.byteHeap_composes {source : Source} {verified : Verified source}
+    {entry : CheckedContinuation verified .finish} {input : String} {packed : SourcePacked.Verified input}
+    (accepted : PackedSourceContinuation entry packed) :
+    ∃ init : Aethel.AutomaticLayout.Image accepted.record.layout.size, ∃ body,
+      RunsOnStorage {} (entry.initialProgram ++ [.alloc accepted.record.owner init.toBytes] ++
+        body ++ [.destroy accepted.record.owner]) accepted.finished ∧
+      accepted.final.observations.head? = some packed.code ∧
+      (∀ {first rest middle},
+        entry.initialProgram ++ [.alloc accepted.record.owner init.toBytes] ++
+          body ++ [.destroy accepted.record.owner] = first ++ rest →
+        Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest accepted.finished) := by
+  obtain ⟨_, _, _, _, sourceRan, _, _, _, _⟩ := entry.byteHeap_composes
+  obtain ⟨init, allocated⟩ := Aethel.AutomaticLayout.PackedRecord.allocate_kernel accepted.allocated
+  obtain ⟨body, _, bodyRan⟩ := accepted.runs.kernel_trace
+  have initialized := sourceRan.trace.append (.cons allocated .nil)
+  have composed := (initialized.onStorage.append bodyRan).append
+    (Core.Runs.cons accepted.cleanup .nil).onStorage
+  refine ⟨init, body, composed, accepted.agrees, ?_⟩
+  intro first rest middle cut reached
+  rw [cut] at composed
+  obtain ⟨remaining, safe⟩ := SequentialGate.BoundaryInvariant.empty.prefix_safe composed reached
+  exact ⟨safe, remaining⟩
+
+/-- A packed source template has one incoming-byte token. Capture the
+token correspondence before passing the instantiated source to its verifier. -/
+structure PackedTemplate (template : String) (value : UInt8) where
+  input : String
+  singleInput : (tokensWithDecimals template).count "@incoming" = 1
+  substituted : tokensWithDecimals input =
+    (tokensWithDecimals template).map (fun token => if token = "@incoming" then toString value else token)
+
+def instantiatePackedTemplate (template : String) (value : UInt8) :
+    Except Error (PackedTemplate template value) := do
+  let original := tokensWithDecimals template
+  if single : original.count "@incoming" = 1 then
+    let tokens := original.map fun token => if token = "@incoming" then toString value else token
+    let input := String.intercalate " " tokens
+    if exactTokens : tokensWithDecimals input = tokens then
+      return ⟨input, single, exactTokens⟩
+    else throw (.syntax "packed template token boundary")
+  else throw (.syntax "one @incoming packed template token")
+
+structure PackedTemplateContinuation {source : Source} {verified : Verified source}
+    (entry : CheckedContinuation verified .finish) (template : String) where
+  instantiated : PackedTemplate template entry.value
+  packed : SourcePacked.Verified instantiated.input
+  replayed : PackedSourceContinuation entry packed
+
+def CheckedContinuation.replayPackedTemplate {source : Source} {verified : Verified source}
+    (entry : CheckedContinuation verified .finish) (template : String) (owner : OwnerId) :
+    Except Error (PackedTemplateContinuation entry template) := do
+  let instantiated ← instantiatePackedTemplate template entry.value
+  let packed ← SourcePacked.verify instantiated.input
+  let replayed ← entry.replayPackedSource packed owner
+  return ⟨instantiated, packed, replayed⟩
+
+theorem PackedTemplateContinuation.byteHeap_composes {source : Source} {verified : Verified source}
+    {entry : CheckedContinuation verified .finish} {template : String}
+    (accepted : PackedTemplateContinuation entry template) :
+    verified.value = some entry.value ∧
+    tokensWithDecimals accepted.instantiated.input =
+      (tokensWithDecimals template).map (fun token => if token = "@incoming" then toString entry.value else token) ∧
+    ∃ program, RunsOnStorage {} program accepted.replayed.finished ∧
+      accepted.replayed.final.observations.head? = some accepted.packed.code ∧
+      (∀ {first rest middle}, program = first ++ rest → Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧ RunsOnStorage middle rest accepted.replayed.finished) := by
+  obtain ⟨_, returned, _⟩ := entry.byteHeap_composes
+  obtain ⟨_, _, traced, output, safe⟩ := accepted.replayed.byteHeap_composes
+  exact ⟨returned, accepted.instantiated.substituted, _, traced, output, safe⟩
+
+structure VerifiedSourceChain (producer template : String) where
+  source : Source
+  parsed : parseSource (tokens producer) = .ok source
+  verified : Verified source
+  entry : CheckedContinuation verified .finish
+  continuation : PackedTemplateContinuation entry template
+
+def verifySourceChain (producer template : String) : Except Error (VerifiedSourceChain producer template) :=
+  match parsed : parseSource (tokens producer) with
+  | .error error => .error error
+  | .ok source => do
+    let verified ← verify source none
+    let entry ← checkContinuation verified .finish
+    let freshOwner := entry.handoff.issued.max?.getD 0 + 1
+    let continuation ← entry.replayPackedTemplate template freshOwner
+    return ⟨source, parsed, verified, entry, continuation⟩
+
+theorem VerifiedSourceChain.byteHeap_execution {producer template : String}
+    (accepted : VerifiedSourceChain producer template) :
+    parseSource (tokens producer) = .ok accepted.source ∧
+    accepted.verified.value = some accepted.entry.value ∧
+    tokensWithDecimals accepted.continuation.instantiated.input =
+      (tokensWithDecimals template).map
+        (fun token => if token = "@incoming" then toString accepted.entry.value else token) ∧
+    ∃ program, RunsOnStorage {} program accepted.continuation.replayed.finished ∧
+      accepted.continuation.replayed.final.observations.head? = some accepted.continuation.packed.code ∧
+      (∀ {first rest middle}, program = first ++ rest → Runs {} first middle →
+        StatefulCore.StateWellFormed middle ∧
+          RunsOnStorage middle rest accepted.continuation.replayed.finished) :=
+  ⟨accepted.parsed, accepted.continuation.byteHeap_composes⟩
+
+/-- The execution of the producer up to its result read and owner cleanup. -/
+structure LiveSourceEntry {source : Source} (verified : Verified source) where
+  program : Program
+  before : State
+  handle : Handle
+  value : UInt8
+  final : State
+  sourceRun : Structured.Executes Env.empty {} verified.mir.code (program ++ verified.mir.cleanup) final
+  execution : Core.Runs {} program before
+  resultHandle : before.handle verified.mir.result = some handle
+  resultByte : before.byte handle.location = some value
+
+def checkLiveSourceEntry {source : Source} (verified : Verified source) :
+    Except Error (LiveSourceEntry verified) := do
+  match ran : runCode Env.empty {} verified.mir.code with
+  | none => throw .coreStuck
+  | some (full, final) =>
+    let program := full.take (full.length - verified.mir.cleanup.length)
+    if split : full = program ++ verified.mir.cleanup then
+      let fullRun := (Structured.runCode_correct _ _ _ _ _).mp ran
+      match executed : Core.run {} program with
+      | none => throw .coreStuck
+      | some before =>
+        match found : before.handle verified.mir.result with
+        | none => throw .resourceConflict
+        | some handle =>
+          match loaded : before.byte handle.location with
+          | none => throw .coreStuck
+          | some value =>
+            return ⟨program, before, handle, value, final, split ▸ fullRun,
+              Core.run_sound executed, found, loaded⟩
+    else throw .coreStuck
+
+theorem LiveSourceEntry.source_agreement {source : Source} {verified : Verified source}
+    (entry : LiveSourceEntry verified) :
+    SequentialGate.BoundaryInvariant
+      { SequentialGate.FragmentBoundary.empty with bindings := verified.mir.entryBindings, state := entry.before } ∧
+    verified.value = some entry.value ∧
+    ∀ {index offset recordName fieldName fields initialValue},
+      verified.mir.records[index]? = some (recordName, fields) →
+      fields[offset]? = some (fieldName, initialValue) →
+      ∃ currentValue : UInt8,
+        HeapRepresents entry.before index offset (.int false 8 (Int.ofNat currentValue.toNat)) CoreType.byte := by
+  obtain ⟨entered, suffix, final, enteredRun, entryBoundary, _, _, sourceRun, _, _, body, _⟩ := verified.byteHeap_execution
+  obtain ⟨steps, before, handle, value, split, ran, extents, _, _, found, read, observed, represented⟩ := body
+  have full : entry.program ++ verified.mir.cleanup = verified.mir.entry ++ suffix :=
+    congrArg Prod.fst (Option.some.inj (entry.sourceRun.agrees.symm.trans sourceRun.agrees))
+  have sameProgram : entry.program = verified.mir.entry ++ steps := by
+    rw [split, ← List.append_assoc] at full
+    exact List.append_cancel_right full
+  have sameBefore : entry.before = before :=
+    Option.some.inj ((Core.run_complete entry.execution).symm.trans
+      (sameProgram.symm ▸ Core.run_complete (enteredRun.append ran)))
+  have sameHandle : entry.handle = handle :=
+    Option.some.inj (entry.resultHandle.symm.trans (sameBefore.symm ▸ found))
+  have sameValue : entry.value = value := by
+    apply Option.some.inj
+    rw [← entry.resultByte, sameBefore, sameHandle, read]
+  have fixed : entry.before.resources.allocations = entered.resources.allocations := sameBefore.symm ▸ extents
+  have machine := entry.execution.onStorage.safe
+  have covers (owner : OwnerId) :
+      owner ∈ verified.mir.entryBindings.keys ↔ (entry.before.allocation owner).isSome := by
+    have sameExtent : entry.before.resources.extent owner = entered.resources.extent owner := by
+      simp only [ResourceState.extent, fixed]
+    rw [State.resources_extent, State.resources_extent] at sameExtent
+    have sameLive := congrArg Option.isSome sameExtent
+    simp only [Option.isSome_map] at sameLive
+    rw [sameLive]
+    exact entryBoundary.1.covers owner
+  have boundary : SequentialGate.BoundaryInvariant
+      { SequentialGate.FragmentBoundary.empty with bindings := verified.mir.entryBindings, state := entry.before } := by
+    refine ⟨⟨entryBoundary.1.names, entryBoundary.1.unique, covers, machine.1⟩, ?_,
+      entryBoundary.2.2.1, entryBoundary.2.2.2.1, machine.2.1, machine.2.2⟩
+    simp [SequentialGate.FragmentBoundary.empty, SequentialGate.ViewAncestry.Valid]
+  refine ⟨boundary, observed.trans (congrArg some sameValue.symm), ?_⟩
+  intro _ _ _ _ _ _ record field
+  rw [sameBefore]
+  exact represented (first := steps) (rest := []) (by simp) ran record field
+
+end Aethel.SourceVerification.TwoRecordReturn

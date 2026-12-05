@@ -33,6 +33,7 @@ pub const emitMir = mir.emitMir;
 pub const emitZig = codegen_zig.emitZig;
 
 test {
+    _ = @import("verify/source_rust.zig");
     _ = @import("tests/lexer_test.zig");
     _ = @import("tests/parser_test.zig");
     _ = @import("tests/sema_test.zig");
@@ -47,3 +48,10 @@ test {
     _ = @import("tests/bitwise_native_test.zig");
     _ = @import("tests/div_shift_native_test.zig");
 }
+
+pub const encodeSourceRecord = @import("verify/source_record.zig").encode;
+
+pub const encodeSourceMIR = @import("verify/source.zig").encode;
+
+pub const validated_source = @import("codegen/validated_source.zig");
+pub const validated_llvm = @import("codegen/validated_llvm.zig");

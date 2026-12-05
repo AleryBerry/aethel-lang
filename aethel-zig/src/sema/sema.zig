@@ -8,6 +8,7 @@ const types = @import("types.zig");
 const analyzer_mod = @import("analyzer.zig");
 const expr_mod = @import("expr.zig");
 const Analyzer = analyzer_mod.Analyzer;
+const recursion = @import("recursion.zig");
 
 pub const hasIntegerPattern = expr_mod.hasIntegerPattern;
 pub const PackRegion = types.PackRegion;
@@ -140,8 +141,10 @@ pub fn analyzeWithModulesManifestAndRust(
     try az.registerImports();
     try az.registerTypeNames();
     try az.resolveAllTypeSignatures();
+    try recursion.identifyGroups(&az);
     try az.computeTransitiveCallEffects();
     try az.checkConstsAndFunctions();
+    try recursion.validateGroups(&az);
     const records = try az.synthesizeAllLayouts();
     try az.checkLaws(records);
 

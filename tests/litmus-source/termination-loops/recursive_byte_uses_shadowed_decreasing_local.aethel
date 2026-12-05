@@ -1,0 +1,9 @@
+fn descend(n: u8) -> u8 decreases n {
+  if n == 0 { 77 } else {
+    let n = n -| 1;
+    descend(n)
+  }
+}
+fn main() -> u8 {
+  descend(4)
+}

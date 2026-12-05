@@ -24,6 +24,379 @@ def model_args(source: Path) -> list[str]:
     return ["--model", str(model)] if model.is_file() else []
 
 
+def check_native_record_mir(checker: Path, compiler: Path, root: Path, expected: dict) -> None:
+    failures = []
+    artifacts = {}
+    checked = 0
+    with tempfile.TemporaryDirectory(prefix="aethel-zig-record-mir-") as directory:
+        candidate = Path(directory) / "record.mir"
+        for name, verdict in sorted(expected.items()):
+            if not isinstance(verdict, int):
+                continue
+            source = root / name
+            reference = invoke(checker, "--emit-source-mir", str(source))
+            if reference.returncode != 0:
+                raise SystemExit(f"{name}: reference classification failed: {reference.stderr}")
+            module = json.loads(reference.stdout)
+            if module.get("version") != 16 or "scopedHelpers" not in module:
+                continue
+            emitted = invoke(compiler, "emit-mir", "--source-record", str(source))
+            if emitted.returncode != 0 or emitted.stderr:
+                failures.append(f"{name}: {emitted.stderr.strip()}")
+                continue
+            candidate.write_text(emitted.stdout)
+            verified = invoke(checker, "--source-mir", str(source), str(candidate))
+            if (verified.returncode, verified.stdout, verified.stderr) != (
+                0, f"Source verified (u8 result: {verdict})\n", ""
+            ):
+                failures.append(f"{name}: {verified.stderr.strip()}")
+                continue
+            checked += 1
+            artifacts[name] = json.loads(emitted.stdout)
+        print(f"Zig record MIR validated for {checked}/{checked + len(failures)} fixtures")
+        if failures:
+            raise SystemExit("\n".join(failures))
+        if not checked:
+            raise SystemExit("No accepted record MIR fixtures found")
+
+        def rejects(source, module):
+            candidate.write_text(json.dumps(module, separators=(",", ":"), sort_keys=True))
+            result = invoke(checker, "--source-mir", str(source), str(candidate))
+            if result.returncode != 1 or result.stdout or "sourceMIRMismatch" not in result.stderr:
+                raise SystemExit(
+                    f"{source.name}: altered Zig MIR did not produce a correspondence error: {result.stderr}"
+                )
+
+        copy_name = "copy_reads_rhs_before_overwriting.aethel"
+        altered = deepcopy(artifacts[copy_name])
+        altered["body"]["copy"]["source"]["field"]["offset"] = 1
+        rejects(root / copy_name, altered)
+        altered = deepcopy(artifacts[copy_name])
+        copy = altered["body"]["copy"]
+        assignment = copy["next"]["assign"]
+        copy["next"] = assignment["next"]
+        assignment["next"] = {"copy": copy}
+        altered["body"] = {"assign": assignment}
+        rejects(root / copy_name, altered)
+        rejects(root / copy_name, dict(artifacts[copy_name], version=15))
+
+        branch_name = "branch_taken_then_join.aethel"
+        altered = deepcopy(artifacts[branch_name])
+        altered["body"]["branch"]["no"]["assign"]["value"] = 53
+        rejects(root / branch_name, altered)
+
+        with_unused = Path(directory) / "unused_helper.aethel"
+        with_unused.write_text((root / copy_name).read_text().replace(
+            "fn main", "fn unused(pair: Pair ~>.{right}) { pair.right = 77; }\nfn main", 1
+        ))
+        emitted = invoke(compiler, "emit-mir", "--source-record", str(with_unused))
+        if emitted.returncode != 0 or emitted.stderr:
+            raise SystemExit(f"Could not emit MIR for unused helper test: {emitted.stderr}")
+        candidate.write_text(emitted.stdout)
+        verified = invoke(checker, "--source-mir", str(with_unused), str(candidate))
+        if (verified.returncode, verified.stdout, verified.stderr) != (
+            0, "Source verified (u8 result: 42)\n", ""
+        ):
+            raise SystemExit(f"Unused helper fixture failed source MIR validation: {verified.stderr}")
+        altered = json.loads(emitted.stdout)
+        altered["functions"][0]["body"]["assign"]["value"] = 78
+        rejects(with_unused, altered)
+
+        conditional = Path(directory) / "conditional_returned_view.aethel"
+        conditional.write_text("""type Pair { left: u8, right: u8, }
+fn select(pair: Pair ~>.{left,right}) -> View(u8, Shared) {
+  return if pair.left < 10 { pair.left } else { pair.right }
+}
+fn main() -> u8 {
+  let mut pair = Pair { left: 17, right: 23, };
+  let held = select(pair);
+  let _ = held;
+  pair.right
+}
+""")
+        emitted = invoke(compiler, "emit-mir", "--source-record", str(conditional))
+        if emitted.returncode != 0 or emitted.stderr:
+            raise SystemExit(f"Could not emit MIR for conditional view test: {emitted.stderr}")
+        candidate.write_text(emitted.stdout)
+        verified = invoke(checker, "--source-mir", str(conditional), str(candidate))
+        if (verified.returncode, verified.stdout, verified.stderr) != (
+            0, "Source verified (u8 result: 23)\n", ""
+        ):
+            raise SystemExit(f"Conditional view fixture failed source MIR validation: {verified.stderr}")
+        altered = json.loads(emitted.stdout)
+        altered["functions"][0]["result"]["viewIf"]["yes"] = 1
+        rejects(conditional, altered)
+
+        hot = "production_mir_distinguishes_hot_setting.aethel"
+        cold = "production_mir_distinguishes_cold_setting.aethel"
+        rejects(root / cold, artifacts[hot])
+        for name, diagnostic in (
+            ("closure_captures_before_shadowing.aethel", "unsupported source-record MIR program"),
+            ("missing_field.aethel", "field"),
+        ):
+            rejected = invoke(compiler, "emit-mir", "--source-record", str(root / name))
+            if rejected.returncode != 1 or rejected.stdout or diagnostic not in rejected.stderr:
+                raise SystemExit(f"{name}: expected an emission error with no artifact: {rejected.stderr}")
+        print("Zig record MIR tamper and emission error checks passed")
+
+
+def check_validated_native(checker: Path, compiler: Path, root: Path, expected: dict) -> None:
+    with tempfile.TemporaryDirectory(prefix="aethel-validated-native-") as directory:
+        work = Path(directory)
+        candidate = work / "record.mir"
+        binary = work / "validated"
+        checked = 0
+
+        def compile_or_run(*args: str):
+            return subprocess.run(
+                [str(compiler), *args], cwd=work, capture_output=True, text=True, timeout=45,
+            )
+
+        litmus = root.parent / "litmus-source"
+        litmus_verdicts = json.loads((litmus / "expected.json").read_text())
+        bridge = work / "bridge.rs"
+        for corpus, verdicts in ((root, expected), (litmus, litmus_verdicts)):
+            for name, value in sorted(verdicts.items()):
+                if type(value) is not int:
+                    continue
+                source = corpus / name
+                rust = ("--rust", str(bridge)) if write_native_rust_model(source, bridge) else ()
+                native = compile_or_run("run", *rust, str(source))
+                if (native.returncode, native.stdout, native.stderr) != (value % 256, "", ""):
+                    raise SystemExit(
+                        f"{name}: validated native execution expected {value % 256}, got {native.returncode}\n"
+                        f"{native.stdout}{native.stderr}"
+                    )
+                checked += 1
+
+        rust_aliases = work / "rust_import_aliases.aethel"
+        rust_aliases.write_text("""
+@external(rust, "a_", "b")
+pub fn one(x: [mut u8]) -> ()
+@external(rust, "a_", "b")
+pub fn two(x: [mut u8]) -> ()
+@external(rust, "a", "_b")
+pub fn copy(x_ptr: [u8], x: [mut u8]) -> ()
+type Pair { first: u8, second: u8, }
+fn main() -> u8 {
+  let mut row = Pair { first: 3, second: 0, };
+  one(row.first);
+  two(row.first);
+  copy(row.first, row.second);
+  row.second
+}
+""")
+        bridge.write_text("""
+pub mod a_ { pub fn b(x: &mut [u8]) { x[0] += 7; } }
+pub mod a { pub fn _b(x: &[u8], y: &mut [u8]) { y[0] = x[0]; } }
+""")
+        native = compile_or_run("run", "--rust", str(bridge), str(rust_aliases))
+        if (native.returncode, native.stdout, native.stderr) != (17, "", ""):
+            raise SystemExit(f"Validated Rust import aliases failed\n{native.stdout}{native.stderr}")
+
+        mixed_root = root.parent / "mixed-source"
+        mixed = mixed_root / "returned_view_initializes_packed_field.aethel"
+        mixed_cases = {mixed: 37}
+        tagged = mixed_root / "rejects_replacement_during_variant_view.aethel"
+        after_scope = work / "replacement_after_variant_view.aethel"
+        after_scope.write_text(tagged.read_text().replace(
+            "    packet.tagged = Right(Payload { cell: 2, });\n  };",
+            "  };\n    packet.tagged = Right(Payload { cell: 2, });",
+        ))
+        mixed_cases[after_scope] = 37
+        for source, value in mixed_cases.items():
+            native = compile_or_run("run", str(source))
+            if (native.returncode, native.stdout, native.stderr) != (value, "", ""):
+                raise SystemExit(f"{source.name}: validated mixed build failed\n{native.stdout}{native.stderr}")
+
+        source = root / "copy_reads_rhs_before_overwriting.aethel"
+        emitted = invoke(compiler, "emit-mir", "--source-record", str(source))
+        if emitted.returncode or emitted.stderr:
+            raise SystemExit(f"Could not emit the saved MIR fixture\n{emitted.stderr}")
+        candidate.write_text(emitted.stdout)
+        built = compile_or_run("build", "--validated-mir", str(candidate), "-o", str(binary), str(source))
+        if built.returncode or built.stderr or not binary.is_file():
+            raise SystemExit(f"Validated build from saved MIR failed\n{built.stdout}{built.stderr}")
+        native = subprocess.run([str(binary)], cwd=work, capture_output=True, text=True, timeout=10)
+        if (native.returncode, native.stdout, native.stderr) != (42, "", ""):
+            raise SystemExit(f"Unexpected result from saved MIR executable: {native}")
+
+        altered = json.loads(emitted.stdout)
+        altered["body"]["copy"]["source"]["field"]["offset"] = 1
+        candidate.write_text(json.dumps(altered, sort_keys=True, separators=(",", ":")))
+        rejected_output = work / "rejected"
+        rejected = compile_or_run(
+            "build", "--validated-mir", str(candidate), "-o", str(rejected_output), str(source)
+        )
+        if (rejected.returncode != 1 or rejected.stdout or "sourceMIRMismatch" not in rejected.stderr
+                or rejected_output.exists()):
+            raise SystemExit(f"Altered MIR reached native compilation\n{rejected.stdout}{rejected.stderr}")
+
+        cross_record = litmus / "returned-origins" / "two_record_view_follows_argument_order.aethel"
+        emitted = invoke(compiler, "emit-mir", "--source", str(cross_record))
+        if emitted.returncode or emitted.stderr:
+            raise SystemExit(f"Could not emit record-return fixture\n{emitted.stderr}")
+        altered = json.loads(emitted.stdout)
+        altered["actuals"].reverse()
+        candidate.write_text(json.dumps(altered, sort_keys=True, separators=(",", ":")))
+        rejected = compile_or_run(
+            "build", "--validated-mir", str(candidate), "-o", str(rejected_output), str(cross_record)
+        )
+        if (rejected.returncode != 1 or rejected.stdout or "sourceMIRMismatch" not in rejected.stderr
+                or rejected_output.exists()):
+            raise SystemExit(f"Altered record-return MIR reached native compilation\n{rejected.stdout}{rejected.stderr}")
+
+        emitted = invoke(compiler, "emit-mir", "--source", str(mixed))
+        if emitted.returncode or emitted.stderr:
+            raise SystemExit(f"Could not emit mixed MIR fixture\n{emitted.stderr}")
+        altered = json.loads(emitted.stdout)
+        altered["packed"]["initializerSuffix"][3] = "0"
+        candidate.write_text(json.dumps(altered, sort_keys=True, separators=(",", ":")))
+        rejected = compile_or_run(
+            "build", "--validated-mir", str(candidate), "-o", str(rejected_output), str(mixed)
+        )
+        if (rejected.returncode != 1 or rejected.stdout or "sourceMIRMismatch" not in rejected.stderr
+                or rejected_output.exists()):
+            raise SystemExit(f"Altered mixed MIR reached native compilation\n{rejected.stdout}{rejected.stderr}")
+
+        packed = root.parent / "packed-source" / "tag_replacement_preserves_sibling.aethel"
+        emitted = invoke(checker, "--emit-packed-mir", str(packed))
+        if emitted.returncode or emitted.stderr:
+            raise SystemExit(f"Could not emit packed MIR fixture\n{emitted.stderr}")
+        candidate.write_text(emitted.stdout)
+        native = compile_or_run("run", "--validated-mir", str(candidate), str(packed))
+        if (native.returncode, native.stdout, native.stderr) != (7, "", ""):
+            raise SystemExit(f"Validated native lowering from saved packed MIR failed\n{native.stdout}{native.stderr}")
+        altered = json.loads(emitted.stdout)
+        altered["layout"]["byteCount"] += 1
+        candidate.write_text(json.dumps(altered, sort_keys=True, separators=(",", ":")))
+        rejected = compile_or_run(
+            "build", "--validated-mir", str(candidate), "-o", str(rejected_output), str(packed)
+        )
+        if (rejected.returncode != 1 or rejected.stdout or "packed MIR differs" not in rejected.stderr
+                or rejected_output.exists()):
+            raise SystemExit(f"Altered packed layout reached native compilation\n{rejected.stdout}{rejected.stderr}")
+
+        unsupported = work / "out_of_reference.aethel"
+        unsupported.write_text("fn main() -> u8 { 1 +% 2 }\n")
+        rejected = compile_or_run("build", "-o", str(rejected_output), str(unsupported))
+        if (rejected.returncode != 1 or rejected.stdout or "no admitted source MIR" not in rejected.stderr
+                or rejected_output.exists()):
+            raise SystemExit(f"Unsupported source reached validated native compilation\n{rejected.stdout}{rejected.stderr}")
+        unchecked = compile_or_run("run", "--unchecked", str(unsupported))
+        if (unchecked.returncode, unchecked.stdout, unchecked.stderr) != (3, "", ""):
+            raise SystemExit(f"Explicit unchecked build failed\n{unchecked.stdout}{unchecked.stderr}")
+
+        if checked == 0:
+            raise SystemExit("No accepted validated native fixtures found")
+        print(f"Validated native lowering matched {checked} corpus programs and both mixed programs")
+        print("Validated native builds rejected altered source MIR and packed layouts")
+
+
+def check_zig_source_mir(checker: Path, compiler: Path, tests: Path) -> None:
+    families = set()
+    mutated_families = set()
+    with tempfile.TemporaryDirectory(prefix="aethel-zig-source-mir-") as directory:
+        candidate = Path(directory) / "candidate.json"
+
+        def emit(source: Path) -> str:
+            result = invoke(compiler, "emit-mir", "--source", str(source))
+            if result.returncode or result.stderr or not result.stdout:
+                raise SystemExit(f"{source.name}: Zig source MIR emission failed\n{result.stderr}")
+            return result.stdout
+
+        def verify(source: Path, text: str, expected: str, mode: str = "--source-mir") -> None:
+            candidate.write_text(text)
+            result = invoke(checker, mode, str(source), str(candidate), *model_args(source))
+            if (result.returncode, result.stdout, result.stderr) != (0, expected + "\n", ""):
+                raise SystemExit(f"{source.name}: Zig source MIR validation failed\n{result.stdout}{result.stderr}")
+
+        def reject(source: Path, altered: dict, mode: str = "--source-mir") -> None:
+            candidate.write_text(json.dumps(altered, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            result = invoke(checker, mode, str(source), str(candidate), *model_args(source))
+            if result.returncode != 1 or result.stdout or "sourceMIRMismatch" not in result.stderr:
+                raise SystemExit(f"{source.name}: altered Zig MIR was not rejected by source matching\n{result.stderr}")
+
+        for corpus in ("source-verification", "litmus-source"):
+            root = tests / corpus
+            expected = json.loads((root / "expected.json").read_text())
+            count = 0
+            for name, value in sorted(expected.items()):
+                if type(value) is not int or name.startswith("layout-packing/"):
+                    continue
+                source = root / name
+                text = emit(source)
+                verify(source, text, f"Source verified (u8 result: {value})")
+                count += 1
+                module = json.loads(text)
+                if "imports" in module:
+                    family = "rust"
+                    module["calls"][0]["target"]["symbol"] = "changed"
+                elif module.get("fragment") == "ownership":
+                    family = "ownership"
+                    module["programs"][0].clear()
+                elif "callerLoan" in module:
+                    family = "record-return"
+                    actuals = module["actuals"]
+                    if len(actuals) < 2:
+                        families.add(family)
+                        continue
+                    actuals.reverse()
+                elif "scopedHelpers" in module:
+                    family = "record"
+                    module["version"] = 0
+                elif "expression" in module:
+                    family = "pure"
+                    module["expression"] = {"int": {"bits": 8, "signed": False, "val": (value + 1) % 256}}
+                elif module["version"] == 2:
+                    family = "recursive"
+                    module["entry"] = {"byte": {"value": (value + 1) % 256}}
+                elif module["version"] == 18:
+                    family = "collection"
+                    module["version"] = 0
+                else:
+                    raise SystemExit(f"{source.name}: unclassified source MIR")
+                families.add(family)
+                if family not in mutated_families:
+                    reject(source, module)
+                    mutated_families.add(family)
+            print(f"Zig source MIR validated for {count} accepted {corpus} programs")
+
+        if families != {"rust", "ownership", "record-return", "record", "pure", "recursive", "collection"}:
+            raise SystemExit(f"Source MIR families exercised: {sorted(families)}")
+        if families != mutated_families:
+            raise SystemExit(f"Missing MIR mutations for {sorted(families - mutated_families)}")
+
+        mixed = tests / "mixed-source"
+        source = mixed / "returned_view_initializes_packed_field.aethel"
+        text = emit(source)
+        verify(source, text, "Mixed source verified (u8 result: 37)", "--mixed-source-mir")
+        altered_initializer = json.loads(text)
+        altered_initializer["packed"]["initializerSuffix"][3] = "0"
+        reject(source, altered_initializer, "--mixed-source-mir")
+        altered_producer = json.loads(text)
+        altered_producer["producer"]["result"] = 0
+        reject(source, altered_producer, "--mixed-source-mir")
+
+        unsafe = mixed / "rejects_replacement_during_variant_view.aethel"
+        escaped = Path(directory) / "replacement_after_variant_view.aethel"
+        escaped.write_text(unsafe.read_text().replace(
+            "    packet.tagged = Right(Payload { cell: 2, });\n  };",
+            "  };\n    packet.tagged = Right(Payload { cell: 2, });",
+        ))
+        text = emit(escaped)
+        verify(escaped, text, "Mixed source verified (u8 result: 37)", "--mixed-source-mir")
+        altered_operation = json.loads(text)
+        altered_operation["packed"]["operations"]["borrow"]["rest"]["assign"]["literal"] = ["0"]
+        reject(escaped, altered_operation, "--mixed-source-mir")
+        candidate.write_text(emit(unsafe))
+        rejected = invoke(checker, "--mixed-source-mir", str(unsafe), str(candidate))
+        if (rejected.returncode != 1 or rejected.stdout
+                or "invalid packed operation or physical footprint" not in rejected.stderr):
+            raise SystemExit(f"Unsafe mixed-source artifact was not rejected\n{rejected.stderr}")
+    print("Zig source MIR tamper checks passed for all seven paths and the mixed composition")
+
+
 def check_mir(checker: Path, root: Path, expected: dict) -> None:
     with tempfile.TemporaryDirectory(prefix="aethel-source-mir-") as directory:
         candidate = Path(directory) / "candidate.mir"
@@ -721,7 +1094,65 @@ def check_packed_sources(checker: Path, test_root: Path) -> None:
     print("Packed source fixtures, source-bound MIR, and native-independent execution passed")
 
 
-def main(checker: Path, native: Path | None = None) -> None:
+def check_source_chain(checker: Path, tests: Path) -> None:
+    producer = (
+        tests / "litmus-source" / "returned-origins"
+        / "three_origin_return_tree_selects_third.aethel"
+    )
+    with tempfile.TemporaryDirectory(prefix="aethel-source-chain-") as directory:
+        template = Path(directory) / "template.aethel"
+        for expression, expected in (("@incoming", 37), ("0", None),
+                                     ("@incoming + @incoming", None)):
+            template.write_text(
+                "type Row { cell: u8, } fn main() -> u8 { "
+                f"let mut row = Row {{ cell: {expression}, }}; row.cell }}"
+            )
+            result = invoke(checker, "--source-chain", str(producer), str(template))
+            if expected is None:
+                passed = (result.returncode == 1 and not result.stdout
+                          and "one @incoming packed template token" in result.stderr)
+            else:
+                passed = (result.returncode == 0 and not result.stderr
+                          and result.stdout == f"Source chain verified (u8 result: {expected})\n")
+            if not passed:
+                raise SystemExit(
+                    f"Source chain {expression!r}: exit {result.returncode}\n"
+                    f"{result.stdout}{result.stderr}"
+                )
+    print("Source chain result and marker cardinality checks passed")
+
+
+def check_mixed_sources(checker: Path, tests: Path) -> None:
+    fixtures = tests / "mixed-source"
+    success = "Mixed source verified (u8 result: 37)\n"
+    accepted = fixtures / "returned_view_initializes_packed_field.aethel"
+    result = invoke(checker, "--mixed-source", str(accepted))
+    if (result.returncode, result.stdout, result.stderr) != (0, success, ""):
+        raise SystemExit(f"{accepted.name}: {result.stdout}{result.stderr}")
+
+    rejected = fixtures / "rejects_replacement_during_variant_view.aethel"
+    result = invoke(checker, "--mixed-source", str(rejected))
+    if (result.returncode != 1 or result.stdout
+            or "invalid packed operation or physical footprint" not in result.stderr):
+        raise SystemExit(f"{rejected.name}: {result.stdout}{result.stderr}")
+
+    # The same replacement is legal when the shared view has ended.
+    with tempfile.TemporaryDirectory(prefix="aethel-mixed-source-") as directory:
+        after_scope = Path(directory) / "replacement_after_variant_view.aethel"
+        scoped = "    packet.tagged = Right(Payload { cell: 2, });\n  };"
+        released = "  };\n  packet.tagged = Right(Payload { cell: 2, });"
+        source = rejected.read_text()
+        if source.count(scoped) != 1:
+            raise SystemExit(f"{rejected.name}: missing the scoped replacement")
+        after_scope.write_text(source.replace(scoped, released))
+        result = invoke(checker, "--mixed-source", str(after_scope))
+        if (result.returncode, result.stdout, result.stderr) != (0, success, ""):
+            raise SystemExit(f"{after_scope.name}: {result.stdout}{result.stderr}")
+    print("Mixed source returned-view and packed variant invalidation checks passed")
+
+
+def main(checker: Path, native: Path | None = None, record_mir: Path | None = None,
+         source_mir: Path | None = None, validated_native: Path | None = None) -> None:
     checker = checker.resolve()
     root = Path(__file__).resolve().parents[1] / "tests" / "source-verification"
     expected = json.loads((root / "expected.json").read_text())
@@ -754,13 +1185,24 @@ def main(checker: Path, native: Path | None = None) -> None:
     check_laws(checker, root)
     check_invariant_packages(checker, root.parent / "invariants")
     check_packed_sources(checker, root.parent)
+    check_source_chain(checker, root.parent)
+    check_mixed_sources(checker, root.parent)
     if native is not None:
         compare_native(checker, native, root, expected)
+    if record_mir is not None:
+        check_native_record_mir(checker, record_mir.resolve(), root, expected)
+    if source_mir is not None:
+        check_zig_source_mir(checker, source_mir.resolve(), root.parent)
+    if validated_native is not None:
+        check_validated_native(checker, validated_native.resolve(), root, expected)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checker", type=Path)
     parser.add_argument("--native", type=Path, help="compare the reference verdicts with an Aethel compiler")
+    parser.add_argument("--record-mir", type=Path, help="require Zig-to-Lean record MIR corpus coverage")
+    parser.add_argument("--source-mir", type=Path, help="check Zig MIR for all sequential reference paths")
+    parser.add_argument("--validated-native", type=Path, help="execute native programs lowered from admitted source MIR")
     args = parser.parse_args()
-    main(args.checker, args.native)
+    main(args.checker, args.native, args.record_mir, args.source_mir, args.validated_native)

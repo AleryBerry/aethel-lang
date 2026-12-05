@@ -1,0 +1,25 @@
+type Pair { left: u8, right: u8, }
+fn choose(x: Pair ~>.{left}, y: Pair ~>.{left}, z: Pair ~>.{left}) -> View(u8, Shared) {
+  return if x.left == 0 { x.left } else {
+    if y.left == 23 { y.left } else { z.left }
+  }
+}
+fn produce() -> u8 {
+  let mut first = Pair { left: 1, right: 0, };
+  let mut second = Pair { left: 24, right: 0, };
+  let mut third = Pair { left: 37, right: 0, };
+  let loan = choose(first, second, third);
+  if loan == 37 { first.right = loan; } else { first.right = 0; };
+  first.right
+}
+
+type Payload { cell: u8, }
+type Tagged { Left(Payload), Right(Payload), }
+type Packet { cell: u8, tagged: Tagged, }
+fn main() -> u8 {
+  let mut packet = Packet { cell: produce(), tagged: Left(Payload { cell: 1, }), };
+  view shared old = packet.tagged {
+    packet.tagged = Right(Payload { cell: 2, });
+  };
+  packet.cell
+}

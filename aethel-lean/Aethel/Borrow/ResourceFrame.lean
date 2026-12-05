@@ -75,6 +75,15 @@ theorem Step.preserves_extents {state next : State} {op : Instruction}
   cases step <;> simp_all [Instruction.keepsExtents, State.addHandle, State.addView, State.observe,
     State.removeView, State.removeHandle, State.resources_store] <;> rfl
 
+theorem Runs.preserves_extents {start final : State} {program : Program}
+    (ran : Runs start program final) (fixed : program.all Instruction.keepsExtents = true) :
+    final.resources.allocations = start.resources.allocations := by
+  induction ran with
+  | nil => rfl
+  | cons step _ ih =>
+    obtain ⟨head, tail⟩ := Bool.and_eq_true_iff.mp fixed
+    exact (ih tail).trans (step.preserves_extents head)
+
 theorem Step.preserves_data_withoutOperand {state next : State} {op : Instruction}
     (step : Step state op next) (fixed : op.keepsExtents = true)
     (noOperand : op.byteAccess state.resources = none) :

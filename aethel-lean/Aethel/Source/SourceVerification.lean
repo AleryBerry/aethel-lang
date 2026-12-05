@@ -1235,6 +1235,117 @@ private def FieldBlock.code : FieldBlock → Nat → Continuation → Continuati
   | .reborrow _ _ body next, base, rest => body.code base (next.code base rest)
   | .call _ firstView body next, base, rest => body.code (base + firstView) (next.code base rest)
 
+def CompletesWith (cleanup : Program) (start : State) (trace : Program) (final : State) : Prop :=
+  ∃ body before, trace = body ++ cleanup ∧ Runs start body before ∧
+    body.all Instruction.keepsExtents = true ∧ Runs before cleanup final
+
+private theorem CompletesWith.prepend {cleanup trace : Program} {start middle final : State}
+    {op : Instruction} (post : CompletesWith cleanup middle trace final)
+    (step : Step start op middle) (kept : op.keepsExtents = true) :
+    CompletesWith cleanup start (op :: trace) final := by
+  obtain ⟨body, before, rfl, ran, fixed, finished⟩ := post
+  exact ⟨op :: body, before, rfl, .cons step ran, by simp [kept, fixed], finished⟩
+
+private def CleanupPost (cleanup : Program) (rest : Continuation) : Prop :=
+  ∀ {ctx} {env : Env ctx} {start steps final},
+    Structured.Executes env start (rest ctx) steps final → CompletesWith cleanup start steps final
+
+private theorem repeat_cleanup (body : Continuation → Continuation) (count : Nat)
+    (cleanup : Program) (frame : ∀ rest, CleanupPost cleanup rest → CleanupPost cleanup (body rest))
+    (rest : Continuation) (post : CleanupPost cleanup rest) :
+    CleanupPost cleanup (repeatCode body count rest) := by
+  induction count with
+  | zero => exact post
+  | succ count ih => exact frame _ ih
+
+private theorem read_keepsExtents (target : AccessTarget) :
+    target.readInstruction.keepsExtents = true := by cases target <;> rfl
+
+private theorem write_keepsExtents (target : AccessTarget) (value : UInt8) :
+    (target.writeInstruction value).keepsExtents = true := by cases target <;> rfl
+
+private theorem bindOperand_cleanup {operand : ByteOperand AccessTarget} {env : Env ctx}
+    {state final : State} {body : Code (.byte :: ctx)} {steps cleanup : Program}
+    (ran : Structured.Executes env state (bindOperand operand body) steps final)
+    (post : ∀ {value middle rest}, Structured.Executes (env.extend value) middle body rest final →
+      CompletesWith cleanup middle rest final) :
+    CompletesWith cleanup state steps final := by
+  cases operand with
+  | literal => cases ran with | letValue _ following => exact post following
+  | place target =>
+    cases ran with | read step _ following => exact (post following).prepend step (read_keepsExtents target)
+
+private theorem FieldBlock.code_post (block : FieldBlock) (cleanup : Program)
+    (base : Nat) (rest : Continuation) (post : CleanupPost cleanup rest) :
+    CleanupPost cleanup (block.code base rest) := by
+  induction block generalizing base rest with
+  | done => exact post
+  | discard _ _ ih =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | read step _ following => exact (ih base rest post following).prepend step (read_keepsExtents _)
+  | assign _ _ _ ih =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | write _ step following => exact (ih base rest post following).prepend step (write_keepsExtents _ _)
+  | copy _ _ _ ih | subtract _ _ _ _ ih =>
+    all_goals
+      intro _ _ _ _ _ ran
+      cases ran with
+      | read readStep _ loaded =>
+        cases loaded with
+        | write _ writeStep following =>
+          exact ((ih base rest post following).prepend writeStep (write_keepsExtents _ _)).prepend
+            readStep (read_keepsExtents _)
+  | branch _ _ _ _ _ _ yes no next =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | read step _ loaded =>
+      refine (bindOperand_cleanup loaded ?_).prepend step (read_keepsExtents _)
+      intro _ _ _ chosen
+      cases chosen with
+      | branchTrue _ following => exact yes base _ (next base rest post) following
+      | branchFalse _ following => exact no base _ (next base rest post) following
+  | range _ _ body next inside after =>
+    intro _ _ _ _ _ ran
+    refine bindOperand_cleanup ran fun readStop => bindOperand_cleanup readStop ?_
+    intro _ _ _ selected
+    have repeated (count : Nat) :
+        CleanupPost cleanup (repeatCode (body.code base) count (next.code base rest)) :=
+      repeat_cleanup (body.code base) count cleanup (inside base)
+        (next.code base rest) (after base rest post)
+    unfold selectRange at selected
+    split at selected
+    · exact repeated _ selected
+    · cases selected with | selectByte _ following => exact repeated _ following
+  | countdown _ _ _ body next inside after =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | read step _ selected =>
+      cases selected with
+      | selectByte _ repeated =>
+        refine (repeat_cleanup _ _ cleanup ?_ _ (after base rest post) repeated).prepend
+          step (read_keepsExtents _)
+        intro tail tailPost _ _ _ _ _ iteration
+        cases iteration with
+        | read readStep _ loaded =>
+          cases loaded with
+          | write _ writeStep following =>
+            exact ((inside base tail tailPost following).prepend writeStep (write_keepsExtents _ _)).prepend
+              readStep (read_keepsExtents _)
+  | scope _ _ _ _ _ _ inside after next =>
+    intro _ _ _ _ _ ran
+    cases ran with
+    | instruction reserve opened =>
+      refine (inside base _ ?_ opened).prepend reserve rfl
+      intro _ _ _ _ _ released
+      cases released with
+      | instruction release resumed => exact (after base _ (next base rest post) resumed).prepend release rfl
+  | reborrow _ _ _ _ inside after =>
+    exact inside base _ (after base rest post)
+  | call _ _ _ _ inside after =>
+    exact inside _ _ (after base rest post)
+
 private abbrev LoanOrigins := List (ViewId × List HandleId)
 
 private def writtenHandles (origins : LoanOrigins) : AccessTarget → List HandleId
@@ -1289,11 +1400,139 @@ private def ReturnChoice.code (loan : FieldBlock) (exit : Continuation) : Return
   | .nested guard comparison right yes no =>
     branchReturn guard comparison right (yes.code loan exit) (no.code loan exit)
 
+def MIR.entry (mir : MIR) : Program :=
+  recordEntries 0 0 (mir.records.map fun record => record.2.map Prod.snd)
+
+def MIR.cleanup (mir : MIR) : Program :=
+  .read mir.result :: (List.range mir.records.length).reverse.map .destroy
+
+private theorem useReturned_post (mode : AccessMode) (field : ReturnedField)
+    (loan : FieldBlock) (exit : Continuation) (cleanup : Program) (post : CleanupPost cleanup exit) :
+    CleanupPost cleanup (fun _ => useReturned mode field loan exit) := by
+  intro _ _ _ _ _ ran
+  cases ran with
+  | instruction reserve opened =>
+    cases opened with
+    | requireLocation _ body =>
+      refine (loan.code_post cleanup 0 _ ?_ body).prepend reserve rfl
+      intro _ _ _ _ _ released
+      cases released with | instruction release resumed => exact (post resumed).prepend release rfl
+
+private theorem branchReturn_post (guard : HandleId) (comparison : Comparison)
+    (right : ByteOperand HandleId) (yes no : Continuation) (cleanup : Program)
+    (left : CleanupPost cleanup yes) (rightPost : CleanupPost cleanup no) :
+    CleanupPost cleanup (branchReturn guard comparison right yes no) := by
+  intro _ _ _ _ _ ran
+  cases ran with
+  | read guardStep _ first =>
+    cases right <;>
+      first
+      | cases first with
+        | letValue _ chosen =>
+          cases chosen with
+          | branchTrue _ continued => exact (left continued).prepend guardStep (read_keepsExtents _)
+          | branchFalse _ continued => exact (rightPost continued).prepend guardStep (read_keepsExtents _)
+      | cases first with
+        | read operandStep _ chosen =>
+          cases chosen with
+          | branchTrue _ continued => exact ((left continued).prepend operandStep (read_keepsExtents _)).prepend guardStep (read_keepsExtents _)
+          | branchFalse _ continued => exact ((rightPost continued).prepend operandStep (read_keepsExtents _)).prepend guardStep (read_keepsExtents _)
+
+private theorem ReturnChoice.code_post (choice : ReturnChoice) (loan : FieldBlock)
+    (exit : Continuation) (cleanup : Program) (post : CleanupPost cleanup exit) :
+    CleanupPost cleanup (choice.code loan exit) := by
+  induction choice with
+  | field mode returned => exact useReturned_post mode returned loan exit cleanup post
+  | branch mode guard comparison right yes no =>
+    exact branchReturn_post guard comparison right _ _ cleanup
+      (useReturned_post mode yes loan exit cleanup post) (useReturned_post mode no loan exit cleanup post)
+  | nested guard comparison right _ _ yes no =>
+    exact branchReturn_post guard comparison right _ _ cleanup yes no
+
 def MIR.code (mir : MIR) : Code [] :=
   let exit := mir.callerTail.code 0 (fun _ =>
-    Code.prepend (.read mir.result :: (List.range mir.records.length).reverse.map .destroy) .finish)
-  Code.prepend (recordEntries 0 0 (mir.records.map fun record => record.2.map Prod.snd))
+    Code.prepend mir.cleanup .finish)
+  Code.prepend mir.entry
     (mir.helperBody.code 0 (mir.choice.code mir.callerLoan exit) [])
+
+theorem MIR.executes_cleanup {mir : MIR} {steps : Program} {final : State}
+    (ran : Structured.Executes Env.empty {} mir.code steps final) :
+    ∃ entered suffix, steps = mir.entry ++ suffix ∧ Runs {} mir.entry entered ∧
+      CompletesWith mir.cleanup entered suffix final := by
+  obtain ⟨entered, suffix, splitTrace, entry, body⟩ := ran.prepend_split mir.entry
+  let exit : Continuation := fun _ => Code.prepend mir.cleanup .finish
+  have post : CleanupPost mir.cleanup exit := by
+    intro _ _ _ _ _ done
+    obtain ⟨_, _, splitExit, cleanup, finished⟩ := done.prepend_split mir.cleanup
+    cases finished
+    exact ⟨[], _, by simpa using splitExit, .nil, rfl, cleanup⟩
+  exact ⟨entered, suffix, splitTrace, entry, mir.helperBody.code_post mir.cleanup 0 _
+    (mir.choice.code_post mir.callerLoan _ mir.cleanup
+      (mir.callerTail.code_post mir.cleanup 0 exit post)) body⟩
+
+private theorem destroy_preserves_observations {keys : List OwnerId} {before final : State}
+    (ran : Runs before (keys.map Instruction.destroy) final) :
+    final.observations = before.observations := by
+  induction keys generalizing before with
+  | nil => cases ran; rfl
+  | cons owner rest ih =>
+    cases ran with
+    | cons destroyed later =>
+      cases destroyed
+      exact ih (before := before.removeOwner owner) later
+
+theorem MIR.cleanup_observes {mir : MIR} {before final : State}
+    (cleanup : Runs before mir.cleanup final) :
+    ∃ handle value, before.handle mir.result = some handle ∧
+      before.byte handle.location = some value ∧ final.observations.head? = some value := by
+  cases cleanup with
+  | cons read destroys =>
+    have observations := destroy_preserves_observations destroys
+    cases read with
+    | read found live _ =>
+      exact ⟨_, _, found, live, by simp [observations, State.observe]⟩
+
+private theorem destroy_filters_allocations {keys : List OwnerId} {before final : State}
+    (ran : Runs before (keys.map Instruction.destroy) final) :
+    final.resources.allocations = before.resources.allocations.filter (fun entry => !keys.contains entry.1) := by
+  induction keys generalizing before with
+  | nil => cases ran; symm; exact List.filter_eq_self.mpr (by simp)
+  | cons owner rest ih =>
+    cases ran with
+    | cons destroyed later =>
+      cases destroyed
+      rw [ih (before := before.removeOwner owner) later]
+      simp only [State.removeOwner, State.resources, List.filter_map, List.filter_filter, Function.comp_def]
+      apply congrArg (List.map fun a : Allocation => (a.owner, a.bytes.length))
+      apply List.filter_congr
+      intro allocation _
+      by_cases equal : allocation.owner = owner <;> simp [equal]
+
+/-- Cleanup retires every owner listed by the record entry. -/
+theorem MIR.cleanup_allocations {mir : MIR} {entered before final : State}
+    (entry : Core.Runs {} mir.entry entered)
+    (fixed : before.resources.allocations = entered.resources.allocations)
+    (cleanup : Core.Runs before mir.cleanup final) :
+    final.allocations = [] := by
+  cases cleanup with
+  | cons read destroys =>
+    cases read
+    have allocations := (recordEntries_allocations (Core.run_complete entry)).1
+    have frame := destroy_filters_allocations destroys
+    change final.resources.allocations =
+      before.resources.allocations.filter
+        (fun entry => !(List.range mir.records.length).reverse.contains entry.1) at frame
+    rw [fixed] at frame
+    have keys : entered.resources.allocations.map Prod.fst = (List.range mir.records.length).reverse := by
+      simp [State.resources, allocations, List.map_reverse, List.map_map, List.zipIdx_map_snd,
+        List.range_eq_range', Function.comp_def]
+    have empty : final.resources.allocations = [] := by
+      rw [frame, List.filter_eq_nil_iff]
+      intro allocation present
+      have member := List.mem_map_of_mem (f := Prod.fst) present
+      rw [keys] at member
+      simp [member]
+    exact List.map_eq_nil_iff.mp empty
 
 def targets (source : Source) : Bool :=
   !source.additionalRecords.isEmpty || source.functions.any (fun helper =>
@@ -1469,6 +1708,27 @@ private def recordSlots (owner : OwnerId) (first : HandleId) :
   | (name, fields) :: rest =>
     (name, ⟨owner, first, fields⟩) :: recordSlots (owner + 1) (first + fields.length) rest
 
+theorem recordSlots_entry_handle {records : List (String × List (String × UInt8))}
+    {owner first : Nat} {name : String} {slot : RecordSlot} {initial final : State}
+    (member : (name, slot) ∈ recordSlots owner first records)
+    (ran : Core.run initial (recordEntries owner first (records.map fun r => r.2.map Prod.snd)) =
+      some final) {offset : Nat} (within : offset < slot.fields.length) :
+    final.handle (slot.first + offset) = some ⟨⟨slot.owner, offset⟩, .exclusive⟩ := by
+  induction records generalizing owner first initial with
+  | nil => simp [recordSlots] at member
+  | cons record rest ih =>
+    obtain ⟨recordName, fields⟩ := record
+    simp only [List.map_cons, recordEntries, Core.run_append] at ran
+    obtain ⟨middle, entry, tail⟩ := Option.bind_eq_some_iff.mp ran
+    rcases List.mem_cons.mp member with same | later
+    · obtain ⟨_, rfl⟩ := Prod.mk.inj same
+      have earlier : first + offset < first + (fields.map Prod.snd).length :=
+        Nat.add_lt_add_left (by simpa using within) first
+      rw [recordEntries_preserves_earlier tail earlier]
+      rw [(Core.byteRegionEntryFrom_exact _ _ _ entry).2.2]
+      simp [within]
+    · exact ih later (by simpa using tail)
+
 private abbrev RecordBindings := List (String × (List String × RecordSlot))
 
 private structure RecordHelper where
@@ -1480,6 +1740,25 @@ private def resolveBoundField (source : Source) (bindings : RecordBindings)
   let some (paths, slot) := bindings.lookup path.root | throw (.unknownField path.root path.field)
   let offset ← resolveField { source with fields := slot.fields } path.root paths path
   return ⟨slot.first + offset.val, slot.owner, offset.val⟩
+
+theorem resolveBoundField_entry_handle {source : Source} {bindings : RecordBindings}
+    {path : FieldPath} {returned : ReturnedField} {paths : List String} {slot : RecordSlot}
+    {records : List (String × List (String × UInt8))} {owner first : Nat} {initial final : State}
+    (binding : bindings.lookup path.root = some (paths, slot))
+    (member : ∃ name, (name, slot) ∈ recordSlots owner first records)
+    (accepted : resolveBoundField source bindings path = .ok returned)
+    (ran : Core.run initial (recordEntries owner first (records.map fun r => r.2.map Prod.snd)) =
+      some final) :
+    final.handle returned.handle = some ⟨⟨returned.owner, returned.offset⟩, .exclusive⟩ := by
+  cases outcome : resolveField { source with fields := slot.fields } path.root paths path with
+  | error error => simp [resolveBoundField, binding, outcome, Functor.map, Except.map] at accepted
+  | ok offset =>
+    have same : (⟨slot.first + offset.val, slot.owner, offset.val⟩ : ReturnedField) = returned := by
+      simpa [resolveBoundField, binding, outcome, Functor.map, Except.map] using accepted
+    subst returned
+    obtain ⟨_, _, value, located⟩ := offset.property
+    obtain ⟨name, slotAt⟩ := member
+    exact recordSlots_entry_handle slotAt ran (List.getElem?_eq_some_iff.mp located).choose
 
 private def resolveRecordCall (known : List (String × RecordHelper))
     (bindings : RecordBindings) (name : String) (arguments : List String) : Except Error RecordCall := do
@@ -1514,37 +1793,40 @@ private def lowerRecordHelpers (source : Source) (slots : List RecordSlot)
     let _ ← instantiate sample
     return (helper.name, ⟨parameters, instantiate⟩) :: known) []
 
-private def lower (source : Source) : Except Error MIR := do
+private def lower (source : Source) :
+    Except Error { mir : MIR // (mir.records.map Prod.fst).Nodup } := do
   let records := (source.root, source.fields) ::
     source.additionalRecords.map (fun entry => (entry.name, entry.fields))
   let slots := recordSlots 0 0 records
   let bindings := slots.map fun (name, slot) => (name, slot.fields.map Prod.fst, slot)
   let roots := slots.map Prod.fst
-  unless roots.Nodup do throw (.invalidArgument source.root)
-  let [] := source.moves | throw (.syntax "unmoved caller records")
-  let [] := source.scopedHelpers | throw (.syntax "record view helper")
-  let (binding, name, actuals, inside) ← match source.body with
-    | .bindViewMany binding name first additional inside => pure (binding, name, first :: additional, inside)
-    | .bindView binding name argument inside => pure (binding, name, [argument], inside)
-    | _ => throw (.syntax "bound record view call")
-  let known ← lowerRecordHelpers source (slots.map Prod.snd) source.functions
-  let some helper := known.lookup name | throw (.unknownFunction name)
-  let callerCall := resolveRecordCall known bindings
-  let called ← callerCall name actuals
-  let some choice := called.returned | throw (.invalidCallResult name)
-  unless binding ∉ roots do throw (.invalidArgument binding)
-  let window := inside.loanWindow binding
-  let (loanMode, loanHandles) := choice.authority
-  let field := fun path => return (← resolveBoundField source bindings path).handle
-  let callerLoan ← lowerFieldBlock callerCall field roots [⟨binding, loanMode, loanHandles, false⟩] window.before
-  let callerTail ← lowerFieldBlock callerCall field roots [] window.after
-  let result ← field source.result
-  return ⟨1, records, name, helper.parameters.map (fun parameter => (parameter.name, parameter.paths)),
-    actuals, called.body, choice, callerLoan, callerTail, result⟩
+  if distinct : (records.map Prod.fst).Nodup then
+    let [] := source.moves | throw (.syntax "unmoved caller records")
+    let [] := source.scopedHelpers | throw (.syntax "record view helper")
+    let (binding, name, actuals, inside) ← match source.body with
+      | .bindViewMany binding name first additional inside => pure (binding, name, first :: additional, inside)
+      | .bindView binding name argument inside => pure (binding, name, [argument], inside)
+      | _ => throw (.syntax "bound record view call")
+    let known ← lowerRecordHelpers source (slots.map Prod.snd) source.functions
+    let some helper := known.lookup name | throw (.unknownFunction name)
+    let callerCall := resolveRecordCall known bindings
+    let called ← callerCall name actuals
+    let some choice := called.returned | throw (.invalidCallResult name)
+    unless binding ∉ roots do throw (.invalidArgument binding)
+    let window := inside.loanWindow binding
+    let (loanMode, loanHandles) := choice.authority
+    let field := fun path => return (← resolveBoundField source bindings path).handle
+    let callerLoan ← lowerFieldBlock callerCall field roots [⟨binding, loanMode, loanHandles, false⟩] window.before
+    let callerTail ← lowerFieldBlock callerCall field roots [] window.after
+    let result ← field source.result
+    return ⟨⟨1, records, name, helper.parameters.map (fun parameter => (parameter.name, parameter.paths)),
+      actuals, called.body, choice, callerLoan, callerTail, result⟩, distinct⟩
+  else throw (.invalidArgument source.root)
 
 structure Verified (source : Source) where
   mir : MIR
-  lowered : lower source = .ok mir
+  distinctRecords : (mir.records.map Prod.fst).Nodup
+  lowered : lower source = .ok ⟨mir, distinctRecords⟩
   checked : Structured.check {} mir.code = true
 
 def verify (source : Source) (candidate : Option String) : Except Error (Verified source) := do
@@ -1553,9 +1835,9 @@ def verify (source : Source) (candidate : Option String) : Except Error (Verifie
   | .ok mir =>
     if let some text := candidate then
       let decoded ← (Json.parse text).mapError fun _ => Error.invalidSourceMIR
-      unless encodeCanonicalMIR decoded = encodeCanonicalMIR mir do throw .sourceMIRMismatch
-    if checked : Structured.check {} mir.code = true then
-      return ⟨mir, lowered, checked⟩
+      unless encodeCanonicalMIR decoded = encodeCanonicalMIR mir.val do throw .sourceMIRMismatch
+    if checked : Structured.check {} mir.val.code = true then
+      return ⟨mir.val, mir.property, lowered, checked⟩
     else throw .resourceConflict
 
 theorem Verified.executes {source : Source} (verified : Verified source) :

@@ -297,9 +297,13 @@
   "termination-loops/countdown_4_to_3_by_255.aethel": 0,
   "termination-loops/countdown_4_to_3_by_3.aethel": 1,
   "termination-loops/countdown_copies_final_measure.aethel": 0,
+  "termination-loops/mutual_byte_call_result_is_bounded_before_reuse.aethel": 21,
   "termination-loops/mutual_byte_calls_alternate_to_base.aethel": 21,
   "termination-loops/mutual_byte_rejects_nondecreasing_edge.aethel": "invalidDecreases",
+  "termination-loops/mutual_byte_rejects_unbounded_call_result_reuse.aethel": "invalidDecreases",
   "termination-loops/recursive_byte_countdown_reaches_base.aethel": 77,
+  "termination-loops/recursive_byte_rejects_shadowed_larger_local.aethel": "invalidDecreases",
   "termination-loops/recursive_byte_rejects_unchanged_measure.aethel": "invalidDecreases",
+  "termination-loops/recursive_byte_uses_shadowed_decreasing_local.aethel": 77,
   "termination-loops/zero_stride_in_multi_statement_loop.aethel": "invalidDecreases"
 }

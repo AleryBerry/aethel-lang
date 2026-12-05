@@ -229,6 +229,135 @@ theorem BoundaryInvariant.compose_fragment {entry exitBoundary : FragmentBoundar
   subst cut
   exact entryInv.prefix_safe traced reached
 
+/-- A fragment supplies its actual byte trace and transports the source
+representation and boundary metadata. Composition shares the same handoff
+boundary on both sides. -/
+structure FragmentExecution (Represents : FragmentBoundary → Prop)
+    (entry exit : FragmentBoundary) (program : Program) : Prop where
+  trace : Core.RunsOnStorage entry.state program exit.state
+  bindings : BindingOwnership.Valid exit.bindings exit.state
+  ancestry : exit.ancestry.Valid exit.state
+  facts : exit.capturedFacts.Valid exit.capturedEnv
+  generations : exit.generations.Valid
+  representation : Represents entry → Represents exit
+
+inductive FragmentChain (Represents : FragmentBoundary → Prop) :
+    FragmentBoundary → Program → List FragmentBoundary → FragmentBoundary → Prop where
+  | done : FragmentChain Represents boundary [] [] boundary
+  | next : FragmentExecution Represents entry middle first →
+      FragmentChain Represents middle rest handoffs exit →
+      FragmentChain Represents entry (first ++ rest) (middle :: handoffs) exit
+
+/-- All recorded handoffs satisfy both the resource invariant and the source
+representation, and every machine cut can finish along the remaining trace. -/
+theorem FragmentChain.sound {Represents : FragmentBoundary → Prop}
+    {entry exit : FragmentBoundary} {program : Program} {handoffs : List FragmentBoundary}
+    (chain : FragmentChain Represents entry program handoffs exit)
+    (valid : BoundaryInvariant entry) (represented : Represents entry) :
+    Core.RunsOnStorage entry.state program exit.state ∧
+      BoundaryInvariant exit ∧ Represents exit ∧
+      (∀ handoff ∈ handoffs, BoundaryInvariant handoff ∧ Represents handoff) ∧
+      (∀ {first rest middle}, program = first ++ rest → Core.Runs entry.state first middle →
+        Core.RunsOnStorage middle rest exit.state ∧
+          middle.OwnersValid ∧ middle.ReferencesLive ∧ middle.ViewsCompatible) := by
+  induction chain with
+  | done =>
+    refine ⟨Core.Runs.nil.onStorage, valid, represented, by simp, ?_⟩
+    intro first rest middle cut reached
+    exact valid.prefix_safe (cut ▸ Core.Runs.nil.onStorage) reached
+  | next step _ ih =>
+    have boundary := (valid.compose_fragment step.trace step.bindings step.ancestry
+      step.facts step.generations).1
+    have representation := step.representation represented
+    obtain ⟨tail, closed, finalRep, handoffs, _⟩ := ih boundary representation
+    have trace := step.trace.append tail
+    refine ⟨trace, closed, finalRep, ?_, ?_⟩
+    · intro handoff member
+      rcases List.mem_cons.mp member with same | later
+      · exact same ▸ ⟨boundary, representation⟩
+      · exact handoffs handoff later
+    · intro first rest middle cut reached
+      exact valid.prefix_safe (cut ▸ trace) reached
+
+/-- The ownership source semantics exposes the actual state and bindings at
+each command boundary. This adapter retains those boundaries for composition. -/
+theorem ownership_command_chain {source : SourceOwnership.Source}
+    {context final : SourceOwnership.Context} {state finish : Core.State}
+    {commands : List SourceOwnership.Command} {programs : List Program}
+    (execution : SourceOwnership.Executes source context state commands programs final finish) :
+    ∃ handoffs,
+      FragmentChain (fun _ => True)
+        { FragmentBoundary.empty with bindings := context.bindings, state := state }
+        programs.flatten handoffs
+        { FragmentBoundary.empty with bindings := final.bindings, state := finish } ∧
+      handoffs.length = commands.length := by
+  induction execution with
+  | nil => exact ⟨[], .done, rfl⟩
+  | cons _ ran bindings _ ih =>
+    obtain ⟨handoffs, chain, count⟩ := ih
+    refine ⟨_ :: handoffs, .next ⟨ran.onStorage, bindings, ?_, ?_, ?_, id⟩ chain,
+      by simp [count]⟩
+    · simp [FragmentBoundary.empty, ViewAncestry.Valid]
+    · exact BoundaryInvariant.empty.2.2.1
+    · exact BoundaryInvariant.empty.2.2.2.1
+
+theorem ownership_source_chain {input : String} (accepted : SourceOwnership.Verified input) :
+    ∃ handoffs,
+      FragmentChain (fun _ => True) FragmentBoundary.empty
+        (accepted.programs ++ accepted.cleanupCode).flatten handoffs
+        { FragmentBoundary.empty with state := accepted.finish } ∧
+      handoffs.length = accepted.source.commands.length + accepted.context.bindings.names.length := by
+  have joined :
+      SourceOwnership.Executes accepted.source {} {}
+        (accepted.source.commands ++ accepted.context.bindings.names.map SourceOwnership.Command.drop)
+        (accepted.programs ++ accepted.cleanupCode) accepted.final accepted.finish := by
+    have append {source : SourceOwnership.Source}
+        {first middle final : SourceOwnership.Context} {entry state finish : Core.State}
+        {commands cleanup : List SourceOwnership.Command} {programs tail : List Program}
+        (prefixRun : SourceOwnership.Executes source first entry commands programs middle state)
+        (suffixRun : SourceOwnership.Executes source middle state cleanup tail final finish) :
+        SourceOwnership.Executes source first entry (commands ++ cleanup) (programs ++ tail) final finish := by
+      induction prefixRun with
+      | nil => exact suffixRun
+      | cons lowered ran valid _ ih => exact .cons lowered ran valid (ih suffixRun)
+    exact append accepted.executes accepted.cleanup
+  obtain ⟨handoffs, chain, count⟩ := ownership_command_chain joined
+  exact ⟨handoffs, by simpa [FragmentBoundary.empty, accepted.closed.1] using chain, by simpa using count⟩
+
+/-- Allocation extends the source bindings and the machine together. -/
+theorem BoundaryInvariant.allocate {entry : FragmentBoundary} {next : Core.State}
+    {name : String} {owner : Core.OwnerId} {bytes : List UInt8}
+    (valid : BoundaryInvariant entry) (freshName : name ∉ entry.bindings.names)
+    (step : Core.Step entry.state (.alloc owner bytes) next) :
+    BoundaryInvariant
+      { entry with bindings := (name, .allocation owner) :: entry.bindings, state := next } := by
+  obtain ⟨owners, live, compatible⟩ := valid.machine_invariant
+  have nextOwners := step.owners_valid owners
+  have nextLive := step.references_live owners live
+  have nextCompatible := step.views_compatible compatible
+  cases step with
+  | alloc fresh =>
+    have absent : owner ∉ entry.bindings.keys := by
+      intro present
+      obtain ⟨allocation, found⟩ := Option.isSome_iff_exists.mp ((valid.1.covers owner).mp present)
+      change entry.state.allocations.find? (fun cell => cell.owner == owner) = some allocation at found
+      have allocated := List.mem_of_find?_eq_some found
+      have matched := List.find?_some found
+      have key : allocation.owner = owner := beq_iff_eq.mp matched
+      have issued := owners.2 allocation.owner (List.mem_map_of_mem allocated)
+      exact fresh (by simpa [key] using issued)
+    refine ⟨⟨?_, ?_, ?_, nextOwners⟩, ?_, valid.2.2.1, valid.2.2.2.1, nextLive, nextCompatible⟩
+    · exact List.nodup_cons.mpr ⟨freshName, valid.1.names⟩
+    · exact List.nodup_cons.mpr ⟨absent, valid.1.unique⟩
+    · intro key
+      by_cases same : owner = key
+      · subst key
+        simp [BindingOwnership.Bindings.keys, BindingOwnership.Shape.keys, Core.State.addAllocation,
+          Core.State.allocation]
+      · simpa [BindingOwnership.Bindings.keys, BindingOwnership.Shape.keys, Core.State.addAllocation,
+          Core.State.allocation, same, Ne.symm same] using valid.1.covers key
+    · exact valid.2.1
+
 theorem BoundaryInvariant.reborrow {b : FragmentBoundary} (inv : BoundaryInvariant b)
     {parent child : ViewId}
     (parentActive : parent ∈ b.ancestry.active)
@@ -546,3 +675,41 @@ theorem Verified.resolveConditionalReturn {input : String} (verified : Verified 
     by cases taken <;> assumption, resolves, live⟩
 
 end Aethel.SourceVerification
+
+namespace Aethel.SourceVerification.TwoRecordReturn
+
+open Core SequentialGate
+
+def MIR.entryBindings (mir : MIR) : BindingOwnership.Bindings :=
+  ((mir.records.map Prod.fst).zipIdx).map fun (name, owner) => (name, .allocation owner)
+
+theorem MIR.entry_boundary (mir : MIR) {entered : State}
+    (names : (mir.records.map Prod.fst).Nodup) (entry : Core.Runs {} mir.entry entered) :
+    BoundaryInvariant { FragmentBoundary.empty with bindings := mir.entryBindings, state := entered } := by
+  obtain ⟨allocations, _⟩ := recordEntries_allocations (Core.run_complete entry)
+  have keys : mir.entryBindings.keys = List.range' 0 mir.records.length := by
+    simp [MIR.entryBindings, BindingOwnership.Bindings.keys, List.flatMap_map,
+      BindingOwnership.Shape.keys, ← List.map_eq_flatMap]
+  have covers (key : OwnerId) : key ∈ mir.entryBindings.keys ↔ (entered.allocation key).isSome := by
+    rw [keys, State.allocation, List.find?_isSome, allocations]
+    simp only [List.append_nil, List.mem_reverse, List.mem_map, beq_iff_eq]
+    rw [← List.length_map (f := fun record : String × List (String × UInt8) => record.2.map Prod.snd)]
+    rw [← List.zipIdx_map_snd 0]
+    simp only [List.mem_map]
+    constructor
+    · rintro ⟨record, present, rfl⟩
+      exact ⟨_, ⟨record, present, rfl⟩, rfl⟩
+    · rintro ⟨_, ⟨record, present, rfl⟩, rfl⟩
+      exact ⟨record, present, rfl⟩
+  have owners := entry.owners_valid State.empty_owners_valid
+  refine ⟨⟨?_, keys ▸ List.nodup_range' _, covers, owners⟩, ?_, ?_, ?_,
+    entry.references_live State.empty_owners_valid State.empty_references_live,
+    entry.views_compatible State.empty_views_compatible⟩
+  · simp only [MIR.entryBindings, BindingOwnership.Bindings.names, List.map_map]
+    change (((mir.records.map Prod.fst).zipIdx).map Prod.fst).Nodup
+    rwa [List.zipIdx_map_fst]
+  · simp [FragmentBoundary.empty, ViewAncestry.Valid]
+  · exact BoundaryInvariant.empty.2.2.1
+  · exact BoundaryInvariant.empty.2.2.2.1
+
+end Aethel.SourceVerification.TwoRecordReturn

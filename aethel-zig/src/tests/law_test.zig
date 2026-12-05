@@ -249,3 +249,92 @@ test "unsupported trait preserves leaves a mixed instance law unproved" {
     try std.testing.expectEqual(sema.LawVerdict.unverified_symbolic, law.verdict);
     try std.testing.expectEqual(sema.LawVerdict.unverified_symbolic, law.clauses[1].verdict.?);
 }
+
+test "byte mutual recursion checks forward and backward calls using each target's measure" {
+    const declarations = [_][:0]const u8{
+        \\fn even_step(n: u8) -> u8 decreases n {
+        \\  if n == 0 { 13 } else { odd_step(n -| 1) }
+        \\}
+        \\fn odd_step(m: u8) -> u8 decreases m {
+        \\  if m == 0 { 21 } else { even_step(m -| 1) }
+        \\}
+        ,
+        \\fn even_step(n: u8) -> u8 decreases n {
+        \\  if n == 0 { 13 } else { odd_step(n -| 1) }
+        \\}
+        \\fn odd_step(m: u8) -> u8 decreases m {
+        \\  if m == 0 { 21 } else { even_step(m) }
+        \\}
+        ,
+        \\fn even_step(n: u8) -> u8 decreases n {
+        \\  if n == 0 { 13 } else { odd_step(n -| 1) }
+        \\}
+        \\fn odd_step(m: u8) -> u8 {
+        \\  if m == 0 { 21 } else { even_step(m -| 1) }
+        \\}
+    };
+    const expected = [_]?sema.SemaDiagnostic.Kind{ null, .termination_error, .unknown_ident };
+    for (declarations, expected) |source, diagnostic| {
+        var res = try analyzeSource(source);
+        defer res.tree.deinit();
+        defer res.checked.deinit();
+        if (diagnostic) |kind| {
+            try std.testing.expect(res.checked.hasErrors());
+            try std.testing.expectEqual(kind, res.checked.diagnostics[0].kind);
+        } else {
+            try std.testing.expect(!res.checked.hasErrors());
+            for (res.checked.functions) |function| {
+                try std.testing.expectEqual(@as(usize, 1), function.decreases_certs.len);
+            }
+        }
+    }
+}
+
+test "finite byte descent checks calls whose results are unused" {
+    var res = try analyzeSource(
+        \\fn descend(n: u8) -> u8 decreases n {
+        \\  if n == 0 { 0 } else {
+        \\    let a = descend(n -| 1);
+        \\    let b = descend(n -| 1);
+        \\    let c = descend(n -| 1);
+        \\    let d = descend(n -| 1);
+        \\    let n = n -| 1;
+        \\    descend(n)
+        \\  }
+        \\}
+    );
+    defer res.tree.deinit();
+    defer res.checked.deinit();
+    try std.testing.expect(!res.checked.hasErrors());
+}
+
+test "legacy symbolic recursion rejects clamped locals" {
+    var res = try analyzeSource(
+        \\fn descend(n: u8) -> u8 decreases n {
+        \\  let a: Int(1..255) = n -| n;
+        \\  if a == 0 { 0 } else { descend(n) }
+        \\}
+        \\fn main() -> u8 { descend(1) }
+    );
+    defer res.tree.deinit();
+    defer res.checked.deinit();
+    try std.testing.expect(res.checked.hasErrors());
+    try std.testing.expectEqual(sema.SemaDiagnostic.Kind.termination_error, res.checked.diagnostics[0].kind);
+}
+
+test "legacy symbolic recursion rejects shadowed measures" {
+    var res = try analyzeSource(
+        \\fn descend(n: u8) -> u8 decreases n {
+        \\  if n == 0 { 0 } else {
+        \\    let extra = 1 + 1;
+        \\    let n: u8 = 255;
+        \\    descend(n -| 1)
+        \\  }
+        \\}
+        \\fn main() -> u8 { descend(1) }
+    );
+    defer res.tree.deinit();
+    defer res.checked.deinit();
+    try std.testing.expect(res.checked.hasErrors());
+    try std.testing.expectEqual(sema.SemaDiagnostic.Kind.termination_error, res.checked.diagnostics[0].kind);
+}

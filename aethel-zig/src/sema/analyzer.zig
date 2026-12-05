@@ -10,6 +10,7 @@ const traits_mod = @import("traits.zig");
 const ffi_mod = @import("ffi.zig");
 const borrow_mod = @import("borrow.zig");
 const expr_mod = @import("expr.zig");
+const recursion = @import("recursion.zig");
 
 const IntType = types.IntType;
 const IntRange = types.IntRange;
@@ -63,12 +64,6 @@ pub const CallLink = struct {
     callee_param: usize,
 };
 
-pub const ReturnField = union(enum) {
-    pending,
-    precise: ParamFieldEffect,
-    whole,
-};
-
 pub const FnSig = struct {
     name: []const u8,
     local_name: []const u8,
@@ -90,9 +85,13 @@ pub const FnSig = struct {
     param_reads: std.ArrayList(ParamFieldEffect) = .empty,
     param_writes: std.ArrayList(ParamFieldEffect) = .empty,
     call_links: std.ArrayList(CallLink) = .empty,
+    measured_byte_body: bool = false,
+    recursive_byte_needs_finite: bool = false,
+    has_recursive_forward_call: bool = false,
+    recursive_byte_edges: std.ArrayList(recursion.Edge) = .empty,
     returned_origin: ?usize = null,
     returned_origins_mask: u64 = 0,
-    returned_field: ?ParamFieldEffect = null,
+    returned_fields: []const ParamFieldEffect = &.{},
 };
 
 pub const TraitMethodDef = struct {
@@ -223,6 +222,8 @@ pub const ActiveView = struct {
     in_trace: bool = false,
     frozen_by: ?usize = null,
     parent_view_id: ?usize = null,
+    // Alternate roots of the same returned scalar view share its lifetime.
+    returned_group: ?usize = null,
 };
 
 pub const AccessRecord = struct {
@@ -322,7 +323,8 @@ pub const Analyzer = struct {
     active_using_stack: std.ArrayList([]const usize) = .empty,
     current_fn_ret: ?*const Ty,
     inferred_return_origin: ?usize = null,
-    inferred_return_field: ReturnField = .pending,
+    inferred_return_fields: std.ArrayList(ParamFieldEffect) = .empty,
+    inferred_return_fields_complete: bool = true,
     current_decreases_certs: ?*std.ArrayList(law_verifier.DecreasesCertEmit) = null,
     current_fn_name: ?[]const u8 = null,
     current_fn_params: []const []const u8 = &.{},
@@ -698,15 +700,11 @@ pub const Analyzer = struct {
             self.scopes.shrinkRetainingCapacity(mark);
         }
         if (self.view_marks.pop()) |vmark| {
-            if (self.current_perm_trace) |pt| {
-                var i = self.active_views.items.len;
-                while (i > vmark) {
-                    i -= 1;
-                    const av = &self.active_views.items[i];
-                    if (av.active and av.in_trace) {
-                        pt.append(self.alloc, .{ .release = .{ .view_id = av.id } }) catch {};
-                    }
-                }
+            var index = self.active_views.items.len;
+            while (index > vmark) {
+                index -= 1;
+                const view = self.active_views.items[index];
+                if (view.active) self.releaseActiveViewById(view.id);
             }
             self.active_views.shrinkRetainingCapacity(vmark);
         }
@@ -2660,6 +2658,19 @@ pub const Analyzer = struct {
         arg_exprs: []const *const ast.Expr,
     ) std.mem.Allocator.Error!void {
         const dec = self.current_fn_decreases orelse return;
+        for (self.current_fn_params) |parameter| {
+            const binding = self.lookupVar(parameter) orelse continue;
+            if (!binding.is_param or binding.mutable) {
+                self.addError(.termination_error, span, "symbolic recursive descent requires the original immutable parameters");
+                return;
+            }
+        }
+        for (self.scopes.items) |binding| {
+            if (binding.ty.* == .int_range and !binding.is_param) {
+                self.addError(.termination_error, span, "symbolic recursive descent cannot model clamped local bindings");
+                return;
+            }
+        }
         const bindings = try self.collectSymBindingsFromScopes();
         const fn_asts = try self.collectModuleFnAsts();
         switch (law_verifier.verifyRecursiveCallDecreases(
@@ -2950,6 +2961,8 @@ pub const Analyzer = struct {
     pub const checkRustFFISliceAliasing = ffi_mod.checkRustFFISliceAliasing;
     pub const containsAccess = borrow_mod.containsAccess;
     pub const releaseActiveViewById = borrow_mod.releaseActiveViewById;
+    pub const hasAlternativeViewFootprint = borrow_mod.hasAlternativeViewFootprint;
+    pub const reborrowAlternativeFootprints = borrow_mod.reborrowAlternativeFootprints;
     pub const peekWriteTargetType = borrow_mod.peekWriteTargetType;
     pub const resolveAccessRoot = borrow_mod.resolveAccessRoot;
     pub const checkAuthorizedPathAccess = borrow_mod.checkAuthorizedPathAccess;

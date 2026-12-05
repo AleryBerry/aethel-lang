@@ -373,3 +373,83 @@ example :
     some [⟨0, 1⟩, ⟨2, 0⟩, ⟨3, 0⟩] := by decide
 
 end Aethel.SourceVerification.Tests
+
+namespace Aethel.SourceVerification.Tests
+
+open Core Functional Structured TwoRecordReturn
+
+private def checkSourceContinuation : IO Unit := do
+  let input := "type Pair { cell: u8, } " ++
+    "fn choose(x: Pair ~>.{cell}, y: Pair ~>.{cell}) -> View(u8, Shared) { y.cell } " ++
+    "fn main() -> u8 { let mut first = Pair { cell: 0, }; let mut second = Pair { cell: 17, }; " ++
+    "let loan = choose(first, second); first.cell = loan; first.cell }"
+  let .ok source := parseSource (tokens input)
+    | throw (IO.userError "source continuation fixture did not parse")
+  let .ok verified := TwoRecordReturn.verify source none
+    | throw (IO.userError "source continuation fixture did not verify")
+  let later : RawCode := .instruction (.alloc 2 [0])
+    (.instruction (.alias 0 2 0 .exclusive)
+      (.write (.handle 0) (.var 0)
+        (.instruction (.read 0) (.instruction (.destroy 2) .finish))))
+  let .ok accepted := checkContinuation verified later
+    | throw (IO.userError "fresh continuation rejected")
+  let some (_, final) := runCode (Env.empty.extend (ty := .byte) accepted.value)
+      accepted.handoff accepted.code
+    | throw (IO.userError "fresh continuation did not execute")
+  unless final.observations.head? == some 17 do
+    throw (IO.userError "continuation lost the source result")
+  let .error .resourceConflict :=
+    checkContinuation verified (.instruction (.alloc 0 [0]) (.instruction (.destroy 0) .finish))
+    | throw (IO.userError "continuation reused a retired record owner")
+  let .ok handoff := checkContinuation verified .finish
+    | throw (IO.userError "packed handoff rejected")
+  let schema : AutomaticLayout.PackedSchema := .value (.raw 8) ⟨1, 1⟩
+  let values := fun (byte : UInt8) (_ : List Nat) => some byte.toNat
+  let some record := AutomaticLayout.PackedRecord.plan .natural schema 2
+    | throw (IO.userError "packed handoff layout failed")
+  let some memory := handoff.allocatePacked record values
+    | throw (IO.userError "packed handoff allocation failed")
+  unless memory.heap.byte ⟨2, 0⟩ == some 17 do
+    throw (IO.userError "packed handoff lost the source byte")
+  let some (scope, opened) := memory.openScope [] .exclusive
+    | throw (IO.userError "packed handoff scope failed")
+  let commands : List PackedControl.Command := [
+    .branch [] (· == 17) [.write [] 29] [.write [] 0]]
+  unless (PackedControl.run scope 1 commands opened).isNone do
+    throw (IO.userError "packed continuation accepted incomplete execution")
+  let some updated := PackedControl.run scope 2 commands opened
+    | throw (IO.userError "packed continuation did not finish")
+  unless updated.readInScope scope [] == some 29 do
+    throw (IO.userError "packed continuation ignored the initialized byte")
+  let some finished := closePackedContinuation scope updated
+    | throw (IO.userError "packed continuation did not clean up")
+  unless finished.allocations.isEmpty && finished.views.isEmpty && finished.issued.contains 2 do
+    throw (IO.userError "packed continuation left live resources or lost the retired owner")
+  let some retired := AutomaticLayout.PackedRecord.plan .natural schema 0
+    | throw (IO.userError "retired packed layout failed")
+  unless (handoff.allocatePacked retired values).isNone do
+    throw (IO.userError "packed handoff reused a retired record owner")
+  let packedInput := "type Pair { first: u8, second: u8, } " ++
+    "type Sample { flag: u1, pair: Pair, head: u17, } " ++
+    "fn main() -> u8 { let mut row = Sample { flag: 1, pair: Pair { first: 7, second: 9, }, head: 131071, }; " ++
+    "view exclusive pair = row.pair { pair.first = 255; }; row.pair.second }"
+  let .ok packed := SourcePacked.verify packedInput
+    | throw (IO.userError "packed source replay fixture did not verify")
+  let .ok replayed := handoff.replayPackedSource packed 2
+    | throw (IO.userError "packed source replay with fresh owner failed")
+  unless replayed.final.observations.head? == some 9 && replayed.finished.allocations.isEmpty do
+    throw (IO.userError "packed source replay did not return 9 and clean up")
+  let .error .resourceConflict := handoff.replayPackedSource packed 0
+    | throw (IO.userError "packed source replay accepted a retired owner")
+  let template := "type Row { cell: u8, } " ++
+    "fn main() -> u8 { let mut row = Row { cell: @incoming, }; row.cell }"
+  let .ok transferred := handoff.replayPackedTemplate template 2
+    | throw (IO.userError "packed source template rejected the handoff byte")
+  unless transferred.replayed.final.observations.head? == some 17 do
+    throw (IO.userError "packed source template lost the handoff byte")
+  let .error (.syntax _) := instantiatePackedTemplate "@incoming @incoming" (17 : UInt8)
+    | throw (IO.userError "packed source template accepted two input markers")
+
+#eval checkSourceContinuation
+
+end Aethel.SourceVerification.Tests

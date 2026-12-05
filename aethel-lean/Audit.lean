@@ -1,3 +1,5 @@
+import Aethel.Native.LinuxX86
+import Aethel.Source.SequentialVerification
 import Aethel.Layout.RecordInvariant
 import Aethel
 import Aethel.Tests.LitmusCorpus
@@ -31,6 +33,28 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.SourceVerification.recordEntries_preserves_earlier
 #print axioms Aethel.SourceVerification.CallerFieldAt.entry_handle
 #print axioms Aethel.SourceVerification.TwoRecordReturn.Verified.executes
+#print axioms Aethel.SourceVerification.TwoRecordReturn.Verified.byteHeap_execution
+#print axioms Aethel.SourceVerification.TwoRecordReturn.CheckedContinuation.byteHeap_composes
+#print axioms Aethel.SequentialGate.BoundaryInvariant.allocate
+#print axioms Aethel.SourceVerification.TwoRecordReturn.CheckedContinuation.allocatePacked_composes
+#print axioms Aethel.PackedControl.run_sound
+#print axioms Aethel.SourceVerification.TwoRecordReturn.CheckedContinuation.runPacked_composes
+#print axioms Aethel.PackedControl.Steps.resources_eq
+#print axioms Aethel.SourceVerification.TwoRecordReturn.CheckedContinuation.closePacked_composes
+#print axioms Aethel.SourceVerification.TwoRecordReturn.PackedSourceContinuation.byteHeap_composes
+#print axioms Aethel.SourceVerification.TwoRecordReturn.PackedTemplateContinuation.byteHeap_composes
+#print axioms Aethel.SourceVerification.TwoRecordReturn.VerifiedSourceChain.byteHeap_execution
+#print axioms Aethel.SourceVerification.recordEntries_allocations
+#print axioms Aethel.SourceVerification.recordEntries_allocation
+#print axioms Aethel.SourceVerification.TwoRecordReturn.MIR.entry_represents
+#print axioms Aethel.SourceVerification.TwoRecordReturn.MIR.executes_cleanup
+#print axioms Aethel.SourceVerification.TwoRecordReturn.MIR.cleanup_observes
+#print axioms Aethel.SourceVerification.TwoRecordReturn.MIR.cleanup_allocations
+#print axioms Aethel.SourceVerification.TwoRecordReturn.MIR.cleanup_boundary
+#print axioms Aethel.Core.Runs.preserves_extents
+#print axioms Aethel.SourceVerification.TwoRecordReturn.MIR.entry_boundary
+#print axioms Aethel.SourceVerification.TwoRecordReturn.recordSlots_entry_handle
+#print axioms Aethel.SourceVerification.TwoRecordReturn.resolveBoundField_entry_handle
 #print axioms Aethel.Core.acquireViews_release
 #print axioms Aethel.RustFFI.checkRustSliceAbi_correct
 #print axioms Aethel.RustFFI.runRustBorrowedCall_correct
@@ -1276,3 +1300,26 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.SourceVerification.RecursiveByte.MatchingMIR.corresponds
 
 #print axioms Aethel.MeasuredRecursion.checkGroup_exact
+
+#print axioms Aethel.ReferenceSource.observe_total
+#print axioms Aethel.ReferenceSource.machine_execution
+#print axioms Aethel.checkReferenceSource_execution
+#print axioms Aethel.SourcePacked.Verified.machine_execution
+#print axioms Aethel.SourceVerification.TwoRecordReturn.Verified.liveHandoff
+#print axioms Aethel.SourceVerification.TwoRecordReturn.livePackedHandoff
+#print axioms Aethel.SourceVerification.TwoRecordReturn.LiveSourceEntry.source_agreement
+#print axioms Aethel.PackedMIR.Runs.prefix_codes
+#print axioms Aethel.MixedSource.Verified.byteHeap_execution
+#print axioms Aethel.MixedSource.Verified.packed_prefix
+#print axioms Aethel.SequentialGate.FragmentChain.sound
+#print axioms Aethel.SequentialGate.ownership_command_chain
+#print axioms Aethel.SequentialGate.ownership_source_chain
+#print axioms Aethel.SequentialGate.sequential_source_execution
+#print axioms Aethel.SequentialGate.mixed_source_execution
+
+#print axioms Aethel.SequentialGate.mixed_source_mir_execution
+
+#print axioms Aethel.MixedSource.Verified.packedOperands_correct
+
+#print axioms Aethel.NativeLinuxX86.checkImage_sound
+#print axioms Aethel.NativeLinuxX86.Accepted.correspondence

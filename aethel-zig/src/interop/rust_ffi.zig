@@ -1,3 +1,4 @@
+pub const validatedSymbol = @import("rust_symbol.zig").validated;
 const std = @import("std");
 const Io = std.Io;
 const ast = @import("../frontend/ast.zig");
@@ -76,8 +77,7 @@ fn emitRustAdapterInner(
 ) Io.Writer.Error!void {
     try writer.writeAll("// Auto-generated Aethel -> Rust C-ABI adapter (verified against Aethel Rust Bridge proofs)\n");
 
-    var entries: [256]RustFFIEntry = undefined;
-    var entries_len: usize = 0;
+    var entries: std.ArrayList(RustFFIEntry) = .empty;
 
     var dyn_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer dyn_arena.deinit();
@@ -89,7 +89,6 @@ fn emitRustAdapterInner(
         const ex = decl.kind.extern_decl;
         if (!std.mem.eql(u8, ex.abi.slice(tree.source), "\"rust\"")) continue;
         for (ex.fns) |ef| {
-            if (entries_len >= entries.len) break;
             const fname = ef.name.slice(tree.source);
             var matched_cf: ?*const sema.CheckedFunction = null;
             for (checked.functions) |*f| {
@@ -100,15 +99,14 @@ fn emitRustAdapterInner(
             }
             const pnames = alloc.alloc([]const u8, ef.params.len) catch continue;
             for (ef.params, 0..) |p, pi| pnames[pi] = p.name.slice(tree.source);
-            entries[entries_len] = .{
+            entries.append(alloc, .{
                 .sym_name = fname,
                 .call_path = fname,
                 .param_names = pnames,
                 .param_types = if (matched_cf) |cf| cf.param_types else &.{},
                 .ret_type = if (matched_cf) |cf| cf.ret_type else &.{ .unit = {} },
                 .ast_extern = ef,
-            };
-            entries_len += 1;
+            }) catch return error.WriteFailed;
         }
     }
 
@@ -118,7 +116,6 @@ fn emitRustAdapterInner(
         if (decl.kind != .fn_decl) continue;
         const fd = decl.kind.fn_decl;
         if (fd.has_body) continue;
-        if (entries_len >= entries.len) break;
         const local_name = fd.name.slice(tree.source);
         const cname = checked.declCanonicalName(decl.span.start) orelse local_name;
         var matched_cf: ?*const sema.CheckedFunction = null;
@@ -154,8 +151,14 @@ fn emitRustAdapterInner(
             }
         }
         const pnames = alloc.alloc([]const u8, fd.params.len) catch continue;
-        for (fd.params, 0..) |p, pi| pnames[pi] = p.name.slice(tree.source);
-        entries[entries_len] = .{
+        const checked_symbol = std.mem.startsWith(u8, sym, @import("rust_symbol.zig").validated_prefix);
+        for (fd.params, 0..) |p, pi| {
+            pnames[pi] = if (checked_symbol)
+                std.fmt.allocPrint(alloc, "arg{d}", .{pi}) catch return error.WriteFailed
+            else
+                p.name.slice(tree.source);
+        }
+        entries.append(alloc, .{
             .sym_name = sym,
             .aethel_local_name = local_name,
             .call_path = call_path,
@@ -163,15 +166,13 @@ fn emitRustAdapterInner(
             .param_names = pnames,
             .param_types = cf.param_types,
             .ret_type = cf.ret_type,
-        };
-        entries_len += 1;
+        }) catch return error.WriteFailed;
     }
 
     // 3. `@external(rust, ...)` trait instances.
     for (checked.instances) |inst| {
         if (!inst.is_external_rust) continue;
         for (inst.methods) |cm| {
-            if (entries_len >= entries.len) break;
             const esym = cm.ext_sym orelse continue;
             const call_target = if (inst.rust_target) |rt|
                 (std.fmt.allocPrint(alloc, "{s}::{s}", .{ rt, cm.local_name }) catch cm.local_name)
@@ -186,18 +187,17 @@ fn emitRustAdapterInner(
                 else
                     (std.fmt.allocPrint(alloc, "arg{d}", .{pi}) catch "arg");
             }
-            entries[entries_len] = .{
+            entries.append(alloc, .{
                 .sym_name = esym,
                 .call_path = call_target,
                 .param_names = pnames,
                 .param_types = cm.params,
                 .ret_type = cm.ret,
-            };
-            entries_len += 1;
+            }) catch return error.WriteFailed;
         }
     }
 
-    const active_entries = entries[0..entries_len];
+    const active_entries = entries.items;
     var any_needs_shim = false;
     for (active_entries) |ent| {
         if (user_rust_source == null or !hasExplicitExternCExport(user_rust_source.?, ent.sym_name)) {
@@ -1416,6 +1416,19 @@ pub fn compileRustStaticlib(
     stem: []const u8,
     stderr: *Io.Writer,
 ) !?[]const u8 {
+    return compileRustStaticlibIn(io, arena, tree, checked, rust_path, stem, ".aethel-build", stderr);
+}
+
+pub fn compileRustStaticlibIn(
+    io: Io,
+    arena: std.mem.Allocator,
+    tree: *const ast.Ast,
+    checked: *const sema.CheckedModule,
+    rust_path: []const u8,
+    stem: []const u8,
+    output_dir: []const u8,
+    stderr: *Io.Writer,
+) !?[]const u8 {
     // Check if `rust_path` points to a Cargo.toml or a crate directory containing Cargo.toml.
     var manifest_opt: ?[]const u8 = null;
     var crate_dir_opt: ?[]const u8 = null;
@@ -1430,9 +1443,9 @@ pub fn compileRustStaticlib(
         } else |_| {}
     }
 
-    Io.Dir.cwd().createDirPath(io, ".aethel-build") catch {};
-    const bridge_path = try std.fmt.allocPrint(arena, ".aethel-build/{s}_rust_bridge.rs", .{stem});
-    const lib_path = try std.fmt.allocPrint(arena, ".aethel-build/lib{s}_rust.a", .{stem});
+    try Io.Dir.cwd().createDirPath(io, output_dir);
+    const bridge_path = try std.fmt.allocPrint(arena, "{s}/{s}_rust_bridge.rs", .{ output_dir, stem });
+    const lib_path = try std.fmt.allocPrint(arena, "{s}/lib{s}_rust.a", .{ output_dir, stem });
 
     if (manifest_opt) |manifest_path| {
         const crate_dir = crate_dir_opt.?;
@@ -1447,11 +1460,15 @@ pub fn compileRustStaticlib(
             return null;
         };
 
+        const target_dir = if (std.mem.eql(u8, output_dir, ".aethel-build"))
+            try std.fmt.allocPrint(arena, "{s}/target", .{crate_dir})
+        else
+            try std.fmt.allocPrint(arena, "{s}/rust-target", .{output_dir});
         const cargo_bins = [_][]const u8{ "cargo", "/sbin/cargo" };
         var cargo_res_opt: ?std.process.RunResult = null;
         for (cargo_bins) |cb| {
             if (std.process.run(arena, io, .{
-                .argv = &.{ cb, "build", "--release", "--offline", "--manifest-path", manifest_path },
+                .argv = &.{ cb, "build", "--release", "--offline", "--manifest-path", manifest_path, "--target-dir", target_dir },
             })) |res| {
                 cargo_res_opt = res;
                 break;
@@ -1484,8 +1501,8 @@ pub fn compileRustStaticlib(
             return null;
         };
 
-        const ext_arg = try std.fmt.allocPrint(arena, "{s}={s}/target/release/lib{s}.rlib", .{ crate_ident, crate_dir, crate_ident });
-        const dep_arg = try std.fmt.allocPrint(arena, "dependency={s}/target/release/deps", .{crate_dir});
+        const ext_arg = try std.fmt.allocPrint(arena, "{s}={s}/release/lib{s}.rlib", .{ crate_ident, target_dir, crate_ident });
+        const dep_arg = try std.fmt.allocPrint(arena, "dependency={s}/release/deps", .{target_dir});
 
         const rustc_candidates = [_][]const u8{ "rustc", "/sbin/rustc" };
         var rc_res_opt: ?std.process.RunResult = null;
@@ -1641,6 +1658,7 @@ pub const CargoBuildOptions = struct {
     use_cross_lto: bool = false,
     quiet_on_fail: bool = false,
     extra_rust_sources: []const []const u8 = &.{},
+    output_directory: ?[]const u8 = null,
 };
 
 pub fn compileCargoProjectStaticlib(
@@ -1684,7 +1702,7 @@ pub fn compileCargoProjectStaticlibOpts(
     stderr: *Io.Writer,
 ) !?CargoBuildResult {
     const norm_pkg = try manifest.normalizeCrateIdentAlloc(arena, proj_manifest.pkg_name);
-    const cargo_dir = try manifest.resolveFromDir(arena, project_root, try std.fmt.allocPrint(arena, ".aethel-build/cargo_{s}", .{norm_pkg}));
+    const cargo_dir = opts.output_directory orelse try manifest.resolveFromDir(arena, project_root, try std.fmt.allocPrint(arena, ".aethel-build/cargo_{s}", .{norm_pkg}));
     const cargo_src_dir = try std.fmt.allocPrint(arena, "{s}/src", .{cargo_dir});
     Io.Dir.cwd().createDirPath(io, cargo_src_dir) catch |err| {
         try stderr.print("error: failed to create Cargo adapter directory '{s}': {s}\n", .{ cargo_src_dir, @errorName(err) });

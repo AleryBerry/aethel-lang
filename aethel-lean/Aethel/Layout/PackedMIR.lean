@@ -857,7 +857,7 @@ private def Op.kernelProgram {record : PackedRecord abi schema}
     state.memory.readInScopeProgram scope payload.path
   | .fork scope tasks => tasksKernelProgram scope state tasks
 
-private def kernelProgramFrom {record : PackedRecord abi schema} :
+def kernelProgramFrom {record : PackedRecord abi schema} :
     Execution record → List Op → Option Core.Program
   | _, [] => some []
   | state, op :: rest => do
@@ -1679,6 +1679,29 @@ private theorem Op.updateCode_present (key : List Nat) (old : Option Nat) (op : 
 /-- Every execution cut has a live representation of all declared fields.
 The values at that cut are obtained by replaying the declaration-path
 stores from the initializer, independently of the chosen layout. -/
+theorem Runs.prefix_codes {record : PackedRecord abi schema} {entry : Core.State}
+    {values : List Nat → Option Nat} {initial : record.Memory} {final : Execution record}
+    {start rest : List Op}
+    (allocated : record.allocate entry values = some initial)
+    (ran : Runs { memory := initial } (start ++ rest) final) :
+    ∃ state : Execution record, ∃ image : Image record.layout.size,
+      Runs { memory := initial } start state ∧ Runs state rest final ∧
+      image.InAllocation record.owner state.memory.heap ∧
+      ∀ key ty, schema.typeAt key = some ty → ∃ code,
+        start.foldl (Op.updateCode key) (values key) = some code ∧
+        record.readImage image key = some code ∧ code < 2 ^ ty.width ∧ ty.Represents code := by
+  obtain ⟨state, earlier, later⟩ := ran.split
+  obtain ⟨_, allocated, initialized⟩ := PackedRecord.allocate_on_image allocated
+  obtain ⟨image, represented, imageCodes⟩ := earlier.refines_codes allocated
+  refine ⟨state, image, earlier, later, represented, fun key ty declared => ?_⟩
+  obtain ⟨original, supplied, initialRead⟩ := initialized key ty declared
+  have present : (values key).isSome := by simp [supplied]
+  obtain ⟨code, replay⟩ := Option.isSome_iff_exists.mp
+    (foldl_preserves_code (Op.updateCode_present key) start present)
+  have decoded := imageCodes key
+  rw [initialRead, ← supplied, replay] at decoded
+  exact ⟨code, replay, decoded, record.readImage_typed declared decoded⟩
+
 theorem Accepted.prefix_codes {mir : Module} (accepted : Accepted mir) {start rest : List Op}
     (cut : mir.operations = start ++ rest) :
     ∃ state : Execution accepted.record, ∃ image : Image accepted.record.layout.size,
@@ -1689,17 +1712,7 @@ theorem Accepted.prefix_codes {mir : Module} (accepted : Accepted mir) {start re
         accepted.record.readImage image key = some code ∧ code < 2 ^ ty.width ∧ ty.Represents code := by
   have ran := accepted.runs
   rw [cut] at ran
-  obtain ⟨state, earlier, later⟩ := ran.split
-  obtain ⟨_, allocated, initialized⟩ := PackedRecord.allocate_on_image accepted.starts
-  obtain ⟨image, represented, values⟩ := earlier.refines_codes allocated
-  refine ⟨state, image, earlier, later, represented, fun key ty declared => ?_⟩
-  obtain ⟨original, supplied, initialRead⟩ := initialized key ty declared
-  have present : (mir.initialValue key).isSome := by simp [supplied]
-  obtain ⟨code, replay⟩ := Option.isSome_iff_exists.mp
-    (foldl_preserves_code (Op.updateCode_present key) start present)
-  have decoded := values key
-  rw [initialRead, ← supplied, replay] at decoded
-  exact ⟨code, replay, decoded, accepted.record.readImage_typed declared decoded⟩
+  exact ran.prefix_codes accepted.starts
 
 theorem Accepted.final_codes {mir : Module} (accepted : Accepted mir) :
     ∃ image : Image accepted.record.layout.size,

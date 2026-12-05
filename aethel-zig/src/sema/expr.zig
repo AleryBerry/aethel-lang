@@ -8,6 +8,7 @@ const rust_lift = @import("../interop/rust_lift.zig");
 const types = @import("types.zig");
 const analyzer_mod = @import("analyzer.zig");
 const Analyzer = analyzer_mod.Analyzer;
+const recursion = @import("recursion.zig");
 const Ty = types.Ty;
 const IntType = types.IntType;
 const IntRange = types.IntRange;
@@ -47,7 +48,6 @@ const StdIntrinsicCall = types.StdIntrinsicCall;
 const LawVerdict = types.LawVerdict;
 const ParamFieldEffect = analyzer_mod.ParamFieldEffect;
 const CallLink = analyzer_mod.CallLink;
-const ReturnField = analyzer_mod.ReturnField;
 const FnSig = analyzer_mod.FnSig;
 const TraitMethodDef = analyzer_mod.TraitMethodDef;
 const TraitLawDef = analyzer_mod.TraitLawDef;
@@ -251,7 +251,8 @@ pub fn checkFunction(self: *Analyzer, span: ast.Span, fd: ast.Decl.Kind) std.mem
     const prev_ret = self.current_fn_ret;
     const prev_orig = self.inferred_return_origin;
     const prev_orig_mask = self.inferred_return_origins_mask;
-    const prev_return_field = self.inferred_return_field;
+    const prev_return_fields = self.inferred_return_fields;
+    const prev_return_fields_complete = self.inferred_return_fields_complete;
     self.current_accesses = &accesses;
     self.current_perm_trace = &perm_trace;
     self.current_disjoint_certs = &disjoint_certs;
@@ -265,7 +266,8 @@ pub fn checkFunction(self: *Analyzer, span: ast.Span, fd: ast.Decl.Kind) std.mem
     self.current_fn_ret = fsig.ret;
     self.inferred_return_origin = fsig.returned_origin;
     self.inferred_return_origins_mask = fsig.returned_origins_mask;
-    self.inferred_return_field = .pending;
+    self.inferred_return_fields = .empty;
+    self.inferred_return_fields_complete = true;
     self.field_ranges.clearRetainingCapacity();
     defer {
         self.field_ranges.clearRetainingCapacity();
@@ -283,7 +285,8 @@ pub fn checkFunction(self: *Analyzer, span: ast.Span, fd: ast.Decl.Kind) std.mem
         self.current_fn_ret = prev_ret;
         self.inferred_return_origin = prev_orig;
         self.inferred_return_origins_mask = prev_orig_mask;
-        self.inferred_return_field = prev_return_field;
+        self.inferred_return_fields = prev_return_fields;
+        self.inferred_return_fields_complete = prev_return_fields_complete;
     }
 
     const body_res = try self.checkBlock(&f.body, fsig.ret, f.ret != null);
@@ -304,10 +307,8 @@ pub fn checkFunction(self: *Analyzer, span: ast.Span, fd: ast.Decl.Kind) std.mem
     if (self.inferred_return_origins_mask != 0) {
         fsig.returned_origins_mask |= self.inferred_return_origins_mask;
     }
-    if (self.inferred_return_field == .precise and
-        self.inferred_return_field.precise.param_idx == fsig.returned_origin)
-    {
-        fsig.returned_field = self.inferred_return_field.precise;
+    if (self.inferred_return_fields_complete) {
+        fsig.returned_fields = try self.inferred_return_fields.toOwnedSlice(self.alloc);
     }
 
     // Release any lingering function-scope active views before ending the trace.
@@ -372,6 +373,17 @@ pub fn checkBlockWithViewRelease(
     try self.pushScope();
     defer self.popScope();
 
+    return checkBlockStatements(self, blk, expected, enforce_tail, view_id, early_release_idx);
+}
+
+fn checkBlockStatements(
+    self: *Analyzer,
+    blk: *const ast.Block,
+    expected: ?*const Ty,
+    enforce_tail: bool,
+    view_id: ?usize,
+    early_release_idx: ?usize,
+) std.mem.Allocator.Error!ExprResult {
     var extra_releases: std.ArrayList(EarlyReleaseTrigger) = .empty;
 
     for (blk.stmts, 0..) |*st, si| {
@@ -383,8 +395,21 @@ pub fn checkBlockWithViewRelease(
         if (st.* == .let_stmt and self.scopes.items.len > scopes_before) {
             const last_b = self.scopes.items[self.scopes.items.len - 1];
             if (last_b.view_id) |ret_vid| {
+                // An affine view move keeps its group ID and replaces the old binding's last use.
+                var transferred = false;
+                for (extra_releases.items, 0..) |trigger, index| {
+                    if (trigger.view_id == ret_vid) {
+                        _ = extra_releases.orderedRemove(index);
+                        transferred = true;
+                        break;
+                    }
+                }
                 if (self.lastUseStmtAfter(blk, si, last_b.name)) |rel_idx| {
                     try extra_releases.append(self.alloc, .{ .stmt_idx = rel_idx, .view_id = ret_vid });
+                } else if (transferred and
+                    (blk.tail == null or !self.exprMentionsIdent(blk.tail.?, last_b.name)))
+                {
+                    self.releaseActiveViewById(ret_vid);
                 }
             }
         }
@@ -732,12 +757,23 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
                     post_range = combined.range orelse write_val_ty.rangeOf();
                 }
             }
+            if (self.in_dead_branch) return;
             if (asg.target.* == .ident) {
                 const rname = asg.target.ident.slice(self.source);
                 self.invalidateRootFieldRanges(rname);
                 if (self.lookupVar(rname)) |vb| {
                     vb.known_variant = if (asg.op == .assign) knownVariant(self, vb.ty, asg.value) else null;
-                    if (vb.view_root != null and vb.view_record_idx != null and vb.view_field_idx != null) {
+                    if (self.hasAlternativeViewFootprint(vb.view_id)) {
+                        for (self.active_views.items) |view| {
+                            if (view.returned_group != vb.view_id) continue;
+                            self.invalidateRootFieldRanges(view.root_name);
+                            if (view.record_idx) |record| {
+                                if (self.record_defs.items[record].invariants.items.len != 0) {
+                                    self.addError(.borrow_conflict, asg.span, "cannot establish record invariants for a write through a conditional view");
+                                }
+                            }
+                        }
+                    } else if (vb.view_root != null and vb.view_record_idx != null and vb.view_field_idx != null) {
                         const vr = vb.view_root.?;
                         const ridx = vb.view_record_idx.?;
                         const fidx = vb.view_field_idx.?;
@@ -938,18 +974,7 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
             if (is_zero_trip) self.in_dead_branch = true;
             defer self.in_dead_branch = prev_dead;
             const loop_acc_start = if (self.current_accesses) |al| al.items.len else 0;
-            var body_use = false;
-            for (fs.body.stmts, 0..) |*st, si| {
-                if (st.* == .use_stmt) {
-                    body_use = true;
-                    _ = try self.checkUseStmtDesugar(st, fs.body.stmts[si + 1 ..], fs.body.tail, null);
-                    break;
-                }
-                try self.checkStmt(st);
-            }
-            if (!body_use) {
-                if (fs.body.tail) |tail| _ = try self.checkExpr(tail, null);
-            }
+            _ = try checkBlockStatements(self, &fs.body, null, false, null, null);
             if (iter_res.ty.* == .collection) {
                 if (recordOfType(elem_ty)) |ridx| {
                     self.markHotFieldsSince(ridx, loop_acc_start);
@@ -2357,18 +2382,7 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 defer self.popScope();
                 try self.applyBranchGuard(ie.cond, true);
                 try self.current_sym_guards.append(self.alloc, ie.cond);
-                var then_use: ?ExprResult = null;
-                for (ie.then_block.stmts, 0..) |*st, si| {
-                    if (st.* == .use_stmt) {
-                        then_use = try self.checkUseStmtDesugar(st, ie.then_block.stmts[si + 1 ..], ie.then_block.tail, expected);
-                        break;
-                    }
-                    try self.checkStmt(st);
-                }
-                then_res = then_use orelse if (ie.then_block.tail) |t|
-                    try self.checkExpr(t, expected)
-                else
-                    .{ .ty = try self.allocTy(.unit), .range = null };
+                then_res = try checkBlockStatements(self, &ie.then_block, expected, true, null, null);
             }
             self.current_sym_guards.shrinkRetainingCapacity(guard_mark);
             for (0..saved_ranges.len) |si| {
@@ -2695,6 +2709,12 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
 
             // Hierarchical view reborrowing: validate parent view mode & suspend parent.
             const parent_view_id = target_resolved.through_view_id;
+            if (self.hasAlternativeViewFootprint(parent_view_id) and
+                (vw.target.* != .ident or target_res.ty.* != .view or target_res.ty.view.target.isInteger() == null))
+            {
+                self.addError(.borrow_conflict, vw.span, "cannot project an ambiguous returned view");
+                return .{ .ty = try self.allocTy(.err), .range = null };
+            }
             var root_decl_start: ?usize = if (self.lookupVar(root_name)) |owner| owner.decl_span.start else null;
             if (parent_view_id) |pvid| {
                 for (self.active_views.items) |pav| {
@@ -2787,7 +2807,12 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 .is_sentinel = is_sentinel,
                 .in_trace = in_trace,
                 .parent_view_id = parent_view_id,
+                .returned_group = if (self.hasAlternativeViewFootprint(parent_view_id)) vid else null,
             });
+
+            if (parent_view_id) |parent| {
+                try self.reborrowAlternativeFootprints(parent, vid, bname_opt, mode, vw.span);
+            }
 
             if (bname_opt) |bn| {
                 const bspan = vw.binding.?;
@@ -4373,7 +4398,11 @@ pub fn checkCall(
                 fsig.decl_index != null and self.current_fn_decl_index != null and
                 fsig.decl_index.? > self.current_fn_decl_index.?)
             {
-                self.addError(.unknown_ident, span, "cannot call function before its declaration");
+                if (self.fn_sigs.items[cur_idx].measured_byte_body and fsig.measured_byte_body) {
+                    self.fn_sigs.items[cur_idx].has_recursive_forward_call = true;
+                } else {
+                    self.addError(.unknown_ident, span, "cannot call function before its declaration");
+                }
             }
         }
         try self.resolved_fn_calls.put(self.alloc, callee, fsig.name);
@@ -4388,6 +4417,11 @@ pub fn checkCall(
             }
         } else if (piped_recv == null and args.len != fsig.params.len) {
             try checkIsoCallArgs(self, span, fsig.params, args);
+            if (self.current_fn_idx) |cur_idx| {
+                if (self.fn_sigs.items[cur_idx].measured_byte_body) {
+                    try recursion.verifyEdge(self, cur_idx, fidx, span, args);
+                }
+            }
             return .{ .ty = fsig.ret, .range = fsig.ret.rangeOf() };
         } else if (piped_recv != null and args.len + recv_offset != fsig.params.len) {
             self.addError(.type_mismatch, span, "wrong number of arguments in call");
@@ -4609,7 +4643,12 @@ pub fn checkCall(
                 }
             }
         }
-        if (piped_recv == null and self.current_fn_name != null and self.current_fn_decreases != null and std.mem.eql(u8, fsig.name, self.current_fn_name.?)) {
+        if (self.current_fn_idx) |cur_idx| {
+            if (self.fn_sigs.items[cur_idx].measured_byte_body) {
+                try recursion.verifyEdge(self, cur_idx, fidx, span, args);
+            }
+        }
+        if (piped_recv == null and self.current_fn_idx == fidx and self.current_fn_decreases != null and !fsig.measured_byte_body) {
             const arg_exprs = try self.alloc.alloc(*const ast.Expr, args.len);
             for (args, 0..) |a, ai| arg_exprs[ai] = a.value;
             try self.verifyRecursiveDecreasesCall(span, arg_exprs);

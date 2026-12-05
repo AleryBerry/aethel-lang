@@ -47,7 +47,6 @@ const StdIntrinsicCall = types.StdIntrinsicCall;
 const LawVerdict = types.LawVerdict;
 const ParamFieldEffect = analyzer_mod.ParamFieldEffect;
 const CallLink = analyzer_mod.CallLink;
-const ReturnField = analyzer_mod.ReturnField;
 const FnSig = analyzer_mod.FnSig;
 const TraitMethodDef = analyzer_mod.TraitMethodDef;
 const TraitLawDef = analyzer_mod.TraitLawDef;
@@ -346,24 +345,7 @@ pub fn isDeclaredRustTarget(self: *const Analyzer, target: []const u8, declared:
 
 
 pub fn sanitizeRustExtSym(self: *Analyzer, target: []const u8, sym: []const u8) std.mem.Allocator.Error![]const u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    try buf.appendSlice(self.alloc, "ext_");
-    for (target) |c| {
-        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
-            try buf.append(self.alloc, c);
-        } else {
-            try buf.append(self.alloc, '_');
-        }
-    }
-    try buf.appendSlice(self.alloc, "__");
-    for (sym) |c| {
-        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
-            try buf.append(self.alloc, c);
-        } else {
-            try buf.append(self.alloc, '_');
-        }
-    }
-    return try buf.toOwnedSlice(self.alloc);
+    return @import("../interop/rust_symbol.zig").external(self.alloc, target, sym);
 }
 
 

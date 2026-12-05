@@ -1,0 +1,9 @@
+fn first(n: u8) -> u8 decreases n {
+  if n == 0 { 13 } else { second(second(n -| 1)) }
+}
+fn second(n: u8) -> u8 decreases n {
+  if n == 0 { 21 } else { first(n -| 1) }
+}
+fn main() -> u8 {
+  first(5)
+}

@@ -514,6 +514,16 @@ pub const Expr = union(enum) {
 };
 
 pub const Stmt = union(enum) {
+    proof_stmt: struct {
+        span: Span,
+        body: union(enum) {
+            assertion: []const LawClause,
+            application: struct {
+                path: []const Span,
+                args: []const *const Expr,
+            },
+        },
+    },
     let_stmt: struct {
         span: Span,
         attrs: []const Attribute,
@@ -559,6 +569,7 @@ pub const Stmt = union(enum) {
 
     pub fn getSpan(self: Stmt) Span {
         return switch (self) {
+            .proof_stmt => |v| v.span,
             .let_stmt => |v| v.span,
             .use_stmt => |v| v.span,
             .assign_stmt => |v| v.span,
@@ -1178,6 +1189,7 @@ pub fn formatBlock(source: []const u8, blk: *const Block, depth: usize, writer: 
 
 fn formatStmt(source: []const u8, stmt: *const Stmt, depth: usize, writer: *Io.Writer) Io.Writer.Error!void {
     switch (stmt.*) {
+        .proof_stmt => |proof| try writer.writeAll(proof.span.slice(source)),
         .let_stmt => |ls| {
             try writer.writeAll("(let");
             if (ls.mutable) try writer.writeAll(" mut");

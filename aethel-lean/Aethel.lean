@@ -16,6 +16,16 @@ import Aethel.Borrow.ResourceFrame
 import Aethel.Laws.Laws
 import Aethel.Core.BoundedSearch
 import Aethel.Laws.StructuredLaws
+import Aethel.Laws.PointLaws
+import Aethel.Laws.PointScalars
+import Aethel.Laws.PointPackage
+import Aethel.Laws.PointDeclarations
+import Aethel.Laws.PointFlow
+import Aethel.Laws.ExecutionProofs
+import Aethel.Laws.PointRecords
+import Aethel.Laws.PointRecordSource
+import Aethel.Laws.PointSource
+import Aethel.Laws.PointMIR
 import Aethel.Core.FunctionSummaries
 import Aethel.Core.Iteration
 import Aethel.Core.GeneralRecursion

@@ -1707,6 +1707,7 @@ pub fn collectPreEffectsBlock(self: *Analyzer, fidx: usize, blk: *const ast.Bloc
 
 pub fn collectPreEffectsStmt(self: *Analyzer, fidx: usize, stmt: *const ast.Stmt, aliases: *std.ArrayList(PreAlias)) std.mem.Allocator.Error!void {
     switch (stmt.*) {
+        .proof_stmt => {},
         .let_stmt => |ls| {
             try self.collectPreEffectsExpr(fidx, ls.value, aliases);
             if (ls.pattern.* == .ident) {
@@ -1922,6 +1923,7 @@ pub fn exprMutatesIdent(self: *const Analyzer, expr: *const ast.Expr, name: []co
 
 pub fn stmtMutatesIdent(self: *const Analyzer, stmt: *const ast.Stmt, name: []const u8) bool {
     return switch (stmt.*) {
+        .proof_stmt => false,
         .let_stmt => |ls| self.exprMutatesIdent(ls.value, name),
         .use_stmt => |us| self.exprMutatesIdent(us.expr, name),
         .assign_stmt => |asg| blk: {
@@ -1983,6 +1985,7 @@ pub fn lastUseStmtAfter(self: *const Analyzer, blk: *const ast.Block, decl_idx: 
 
 pub fn stmtMentionsIdent(self: *const Analyzer, stmt: *const ast.Stmt, name: []const u8) bool {
     return switch (stmt.*) {
+        .proof_stmt => false,
         .let_stmt => |ls| self.exprMentionsIdent(ls.value, name),
         .use_stmt => |us| self.exprMentionsIdent(us.expr, name),
         .assign_stmt => |asg| self.exprMentionsIdent(asg.target, name) or self.exprMentionsIdent(asg.value, name),

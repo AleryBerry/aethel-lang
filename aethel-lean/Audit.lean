@@ -1331,3 +1331,19 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.NativeReference.rustTrace_sound
 #print axioms Aethel.NativeLinuxX86.RetainedRecord.correspondence
 #print axioms Aethel.NativeLinuxX86.RetainedForeign.correspondence
+
+#print axioms Aethel.PointLaws.Code.check_entry_sound
+#print axioms Aethel.PointLaws.Code.erase_preserves_run
+#print axioms Aethel.PointLaws.Scalar.check_sound
+#print axioms Aethel.PointLaws.checkComparison_sound
+#print axioms Aethel.PointPackage.ElaboratedLaw.check_sound
+#print axioms Aethel.PointPackage.ElaboratedLaw.checkArguments_sound
+#print axioms Aethel.PointPackage.Accepted.traceSafe
+#print axioms Aethel.PointPackage.Flow.erase_run
+#print axioms Aethel.PointPackage.Admitted.traceSafe
+#print axioms Aethel.PointLaws.Scalar.instantiate_eval
+#print axioms Aethel.PointPackage.Accepted.every_visit_checked
+#print axioms Aethel.PointRecords.checkComparison_sound
+#print axioms Aethel.PointRecords.checkByteOperands_sound
+#print axioms Aethel.PointRecords.BoundComparison.check_sound
+#print axioms Aethel.PointRecords.CheckedRecordFlow.sound

@@ -355,7 +355,7 @@ inductive ReturnLawError where
   | budgetExceeded (inputs : Nat)
   deriving Repr
 
-private def bindLawField {input : String} (accepted : Verified input) (parameter : String)
+def bindLawField {input : String} (accepted : Verified input) (parameter : String)
     (path : FieldPath) : Except ReturnLawError (BoundLawField accepted.mir parameter path) := do
   let bound ← (resolveField accepted.source parameter (accepted.source.fields.map Prod.fst) path).mapError .sourceLaw
   return ⟨bound.val, bound.property.1, by

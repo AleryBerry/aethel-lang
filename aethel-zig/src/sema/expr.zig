@@ -599,6 +599,7 @@ fn forgetKnownVariants(self: *Analyzer) void {
 
 pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error!void {
     switch (stmt.*) {
+        .proof_stmt => |proof| self.addError(.proof_admission_required, proof.span, "proof statements require typed Lean package admission"),
         .let_stmt => |ls| {
             const expected: ?*const Ty = if (ls.ty) |t| try self.resolveType(t) else null;
             const val_res = try self.checkExpr(ls.value, expected);
@@ -3447,6 +3448,7 @@ pub fn collectFreeRefsBlockScoped(
     defer locals.shrinkRetainingCapacity(lmark);
     for (blk.stmts) |*st| {
         switch (st.*) {
+            .proof_stmt => {},
             .let_stmt => |ls| {
                 try self.collectFreeRefsExprScoped(ls.value, locals, out);
                 try self.collectPatNames(ls.pattern, locals);

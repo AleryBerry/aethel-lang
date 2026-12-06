@@ -39,10 +39,10 @@ def test(compiler, checker, work):
     ):
         source.write_text(content)
         mir.write_bytes(run([compiler, "emit-mir", "--source-record", source]))
-        run([compiler, "build", "--backend", "llvm-ir", "--validated-mir", mir, "-o", binary, source])
+        run([compiler, "build", "--backend", "llvm", "--validated-mir", mir, "-o", binary, source])
         run([checker, "--check-native", source, mir, binary])
         run([binary], expected)
-        run([compiler, "run", "--backend", "llvm-ir", source], expected)
+        run([compiler, "run", "--backend", "llvm", source], expected)
 
     accepted = binary.read_bytes()
     entry, table = struct.unpack_from("<QQ", accepted, 24)
@@ -95,16 +95,16 @@ def test(compiler, checker, work):
     )
     wrapper.chmod(0o755)
     env = dict(os.environ, PATH=f"{wrapper_dir}{os.pathsep}{os.environ['PATH']}")
-    run([compiler, "build", "--backend", "llvm-ir", "-o", binary, source], 1, env, b"aethel-check failed")
+    run([compiler, "build", "--backend", "llvm", "-o", binary, source], 1, env, b"aethel-check failed")
     assert marker.is_file(), "compiler stopped before the linker produced the corrupted image"
     assert binary.read_bytes() == accepted, "binary rejection replaced the existing executable"
     marker.unlink()
-    run([compiler, "run", "--backend", "llvm-ir", source], 1, env, b"aethel-check failed")
+    run([compiler, "run", "--backend", "llvm", source], 1, env, b"aethel-check failed")
     assert marker.is_file(), "run stopped before the linker produced the corrupted image"
 
     source.write_text(reordered)
     run([checker, "--check-native", source, mir, binary], 1)
-    run([compiler, "build", "--backend", "llvm-ir", "--validated-mir", mir, "-o", binary, source], 1)
+    run([compiler, "build", "--backend", "llvm", "--validated-mir", mir, "-o", binary, source], 1)
     assert binary.read_bytes() == accepted, "failed admission replaced the existing executable"
 
 
@@ -118,7 +118,7 @@ def test_retained(compiler, checker, work):
         ("loop_checks_join_and_runs_255_iterations.aethel", 0),
     )
     for name, status in examples:
-        run([compiler, "run", "--backend", "llvm-ir", fixture_dir / name], status)
+        run([compiler, "run", "--backend", "llvm", fixture_dir / name], status)
 
     source, mir, binary, corrupted = (work / name for name in
                                       ("branch.aethel", "branch.mir", "branch", "wrong-branch"))
@@ -130,7 +130,7 @@ fn main() -> u8 {
 }
 """)
     mir.write_bytes(run([compiler, "emit-mir", "--source-record", source]))
-    run([compiler, "build", "--backend", "llvm-ir", "--validated-mir", mir, "-o", binary, source])
+    run([compiler, "build", "--backend", "llvm", "--validated-mir", mir, "-o", binary, source])
     run([checker, "--check-native", source, mir, binary])
     run([binary], 17)
     code = binary.read_bytes()
@@ -173,7 +173,7 @@ pub unsafe extern "C" fn update(output: *mut u8, _: usize) {
         "accesses":[{"address":{"argument":0,"byte":0},"write":84}]}]"""
     model.write_text(valid_model)
     mir.write_bytes(run([compiler, "emit-mir", "--source", source]))
-    flags = ["--backend", "llvm-ir", "--rust", rust, "--rust-model", model]
+    flags = ["--backend", "llvm", "--rust", rust, "--rust-model", model]
     run([compiler, "build", *flags, "--validated-mir", mir, "-o", binary, source])
     run([checker, "--check-native", source, mir, binary, "--model", model])
     run([binary], 17)

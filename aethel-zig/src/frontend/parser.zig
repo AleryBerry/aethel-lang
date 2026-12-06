@@ -1756,6 +1756,36 @@ const Parser = struct {
         const head = self.peek();
         const attr_start = if (attrs.len > 0) attrs[0].span else Span.fromLoc(head.loc);
 
+        if (head.tag == .ident) {
+            const spelling = Span.fromLoc(head.loc).slice(self.source);
+            const next = self.peek2();
+            if (std.mem.eql(u8, spelling, "assert") and next.tag == .l_brace) {
+                _ = self.advance();
+                const clauses = try self.parseLawClauses();
+                _ = self.match(.semicolon);
+                return .{ .proof_stmt = .{
+                    .span = Span.merge(attr_start, self.lastConsumedSpan(head)),
+                    .body = .{ .assertion = clauses },
+                } };
+            }
+            if (std.mem.eql(u8, spelling, "apply") and (next.tag == .ident or next.tag == .upper_ident)) {
+                _ = self.advance();
+                const path = try self.parseDottedIdentPath();
+                _ = self.expect(.l_paren, "expected '(' after law name");
+                var args: std.ArrayList(*const ast.Expr) = .empty;
+                while (!self.at(.r_paren) and !self.at(.eof)) {
+                    try args.append(self.alloc, try self.parseExprPrec(1, true));
+                    if (self.match(.comma) == null) break;
+                }
+                _ = self.expect(.r_paren, "expected ')' after law arguments");
+                _ = self.match(.semicolon);
+                return .{ .proof_stmt = .{
+                    .span = Span.merge(attr_start, self.lastConsumedSpan(head)),
+                    .body = .{ .application = .{ .path = path, .args = try args.toOwnedSlice(self.alloc) } },
+                } };
+            }
+        }
+
         switch (head.tag) {
             .kw_let => {
                 _ = self.advance();

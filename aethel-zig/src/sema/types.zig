@@ -37,6 +37,7 @@ pub const SemaDiagnostic = struct {
         fork_data_race,
         invalid_ffi_type,
         law_violation,
+        proof_admission_required,
         invalid_layout,
         affine_capture,
         termination_error,

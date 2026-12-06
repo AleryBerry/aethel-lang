@@ -1,0 +1,13 @@
+import Combat
+
+fn main() -> u8 {
+  let hp: u8 = 10;
+  let dmg: u8 = 3;
+  let after = hp -| dmg;
+  apply Combat.damage_never_heals(hp, dmg);
+  assert {
+    always after <= hp
+    never after > hp
+  }
+  after
+}

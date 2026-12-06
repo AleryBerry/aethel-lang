@@ -24,6 +24,10 @@ import Aethel.Source.SourceVerification
 import Aethel.Source.SourcePacked
 import Aethel.Layout.RecordInvariant
 import Aethel.Laws.LawPackage
+import Aethel.Laws.PointPackage
+import Aethel.Laws.PointSource
+import Aethel.Laws.PointMIR
+import Aethel.Laws.PointRecordSource
 import Aethel.Source.SourceLaws
 import Aethel.Source.SourcePureLaws
 import Aethel.Source.SourceCollection
@@ -373,6 +377,65 @@ def main (args : List String) : IO UInt32 := do
   | ["--lower-packed-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .packed
   | ["--source-mir", path, mirPath] => checkSourceFile path false (some mirPath)
   | ["--source-mir", path, mirPath, "--model", model] => checkSourceFile path false (some mirPath) (some model)
+  | ["--verify-record-proof-source", path] =>
+    let text ← IO.FS.readFile path
+    match Aethel.PointPackage.decode text >>= Aethel.PointRecords.checkRecordSource with
+    | .ok _ => IO.println "Record proof source verified"; return 0
+    | .error message => IO.eprintln message; return 1
+  | ["--admit-record-proof-mir", path, candidate] =>
+    let text ← IO.FS.readFile path
+    let mirText ← IO.FS.readFile candidate
+    match Aethel.PointPackage.decode text >>= (Aethel.PointRecords.validateRecordProofMIR · mirText) with
+    | .ok mir => IO.println (Aethel.SourceVerification.encodeMIR mir); return 0
+    | .error message => IO.eprintln message; return 1
+  | ["--emit-proof-mir", path] =>
+    let text ← IO.FS.readFile path
+    let result : Except String String := do
+      let snapshot ← Aethel.PointPackage.decode text
+      let admitted ← Aethel.PointPackage.admitProofSource snapshot
+      return admitted.mir.compress
+    match result with
+    | .ok mir => IO.println mir; return 0
+    | .error message => IO.eprintln message; return 1
+  | ["--lower-proof-mir", path, candidate] =>
+    let text ← IO.FS.readFile path
+    let candidateText ← IO.FS.readFile candidate
+    let result : Except String String := do
+      let snapshot ← Aethel.PointPackage.decode text
+      let matched ← Aethel.PointPackage.checkMIR snapshot candidateText
+      matched.lowerZig
+    match result with
+    | .ok zig => IO.print zig; return 0
+    | .error message => IO.eprintln message; return 1
+  | ["--verify-proof-source", path] =>
+    try
+      let text ← IO.FS.readFile path
+      let result : Except String String := do
+        let snapshot ← Aethel.PointPackage.decode text
+        let admitted ← Aethel.PointPackage.admitProofSource snapshot
+        return admitted.function.name
+      match result with
+      | .ok name =>
+        IO.println s!"Proof source verified: {name}"
+        return 0
+      | .error message =>
+        IO.eprintln message
+        return 1
+    catch err =>
+      IO.eprintln s!"Failed to read '{path}': {err}"
+      return 1
+  | ["--read-proof-package-snapshot", path] =>
+    try
+      match Aethel.PointPackage.decode (← IO.FS.readFile path) with
+      | .ok checked =>
+        IO.println (Lean.toJson checked.snapshot).compress
+        return 0
+      | .error message =>
+        IO.eprintln message
+        return 1
+    catch err =>
+      IO.eprintln s!"Failed to read '{path}': {err}"
+      return 1
   | ["--law-package", path] => checkLawPackage path
   | ["--source-law", path, lawPath] => checkSourceLawFile path lawPath
   | ["--packed-mir", path] => checkPackedMIRFile path

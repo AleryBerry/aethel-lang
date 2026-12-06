@@ -110,6 +110,7 @@ pub fn emitStmt(
     rest_tail: ?*const ast.Expr,
 ) Io.Writer.Error!void {
     switch (stmt.*) {
+        .proof_stmt => return error.WriteFailed,
         .let_stmt => |ls| {
             const lty = self.checked.letType(ls.span.start);
             switch (ls.pattern.*) {
@@ -3945,6 +3946,7 @@ pub fn stmtsMentionIdent(self: *const Emitter, stmts: []const ast.Stmt, tail: ?*
 
 pub fn stmtMentionsIdent(self: *const Emitter, stmt: *const ast.Stmt, name: []const u8) bool {
     return switch (stmt.*) {
+        .proof_stmt => false,
         .let_stmt => |ls| self.exprMentionsIdent(ls.value, name),
         .use_stmt => |us| self.exprMentionsIdent(us.expr, name),
         .assign_stmt => |asg| self.exprMentionsIdent(asg.target, name) or self.exprMentionsIdent(asg.value, name),
@@ -4034,6 +4036,7 @@ pub fn stmtsMutateOrBorrowIdent(self: *const Emitter, stmts: []const ast.Stmt, t
 
 pub fn stmtMutatesOrBorrowsIdent(self: *const Emitter, stmt: *const ast.Stmt, name: []const u8) bool {
     return switch (stmt.*) {
+        .proof_stmt => false,
         .let_stmt => |ls| self.exprMutatesOrBorrowsIdent(ls.value, name),
         .use_stmt => |us| self.exprMutatesOrBorrowsIdent(us.expr, name),
         .assign_stmt => |asg| blk: {
@@ -4121,6 +4124,7 @@ pub fn exprIsDirectMoveAnyOwned(self: *const Emitter, expr: *const ast.Expr) boo
 
 pub fn stmtMayMoveIdent(self: *const Emitter, stmt: *const ast.Stmt, name: []const u8) bool {
     return switch (stmt.*) {
+        .proof_stmt => false,
         .let_stmt => |ls| self.exprIsDirectMoveOf(ls.value, name) or self.exprMayMoveIdent(ls.value, name),
         .use_stmt => |us| self.exprMayMoveIdent(us.expr, name),
         .assign_stmt => |asg| self.exprIsDirectMoveOf(asg.value, name) or self.exprMayMoveIdent(asg.value, name),
@@ -4389,6 +4393,7 @@ pub fn collectCapturesStmt(
     caps: *std.ArrayList(ForkCapture),
 ) void {
     switch (stmt.*) {
+        .proof_stmt => {},
         .let_stmt => |ls| {
             self.collectCapturesExpr(root_blk, ls.value, locals, caps);
             self.collectPatternBinders(ls.pattern, locals);

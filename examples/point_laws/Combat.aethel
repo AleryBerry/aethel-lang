@@ -1,0 +1,3 @@
+pub law damage_never_heals(hp: u8, dmg: u8) {
+  always hp -| dmg <= hp
+}

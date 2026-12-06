@@ -113,9 +113,15 @@ fn runCli(
         var explain_layout = false;
         var source_record = false;
         var source_mir = false;
+        var package_source = false;
+        var proof_mir = false;
         var path_opt: ?[]const u8 = null;
         for (args[2..]) |arg| {
-            if (emit_mir and std.mem.eql(u8, arg, "--source-record")) {
+            if (emit_mir and std.mem.eql(u8, arg, "--proof")) {
+                proof_mir = true;
+            } else if (emit_mir and std.mem.eql(u8, arg, "--package-source")) {
+                package_source = true;
+            } else if (emit_mir and std.mem.eql(u8, arg, "--source-record")) {
                 source_record = true;
             } else if (emit_mir and std.mem.eql(u8, arg, "--source")) {
                 source_mir = true;
@@ -150,6 +156,34 @@ fn runCli(
             }
             try stderr.flush();
             return 1;
+        }
+
+        if (proof_mir) {
+            if (source_record or source_mir or package_source) {
+                try stderr.writeAll("error: --proof cannot be combined with other MIR formats\n");
+                try stderr.flush();
+                return 2;
+            }
+            const artifact = (try emitPointMIR(arena, &loaded, stderr)) orelse return 1;
+            try stdout.print("{s}\n", .{artifact});
+            try stdout.flush();
+            return 0;
+        }
+
+        if (package_source) {
+            if (source_record or source_mir) {
+                try stderr.writeAll("error: --package-source cannot be combined with --source or --source-record\n");
+                try stderr.flush();
+                return 2;
+            }
+            const artifact = try aethel.point_package.encodeSnapshot(
+                arena,
+                loaded.slices,
+                loaded.entry_module_id,
+            );
+            try stdout.print("{s}\n", .{artifact});
+            try stdout.flush();
+            return 0;
         }
 
         var tree = try aethel.parse(arena, loaded.combined_source);
@@ -347,7 +381,6 @@ const OptLevel = enum {
 const BackendKind = enum {
     zig,
     llvm,
-    llvm_ir,
 };
 
 fn handleBuildOrRun(
@@ -438,7 +471,7 @@ fn handleBuildOrRun(
         } else if (std.mem.eql(u8, arg, "--backend")) {
             i += 1;
             if (i >= rest.len) {
-                try stderr.print("error: missing backend after '--backend' (zig|llvm|llvm-ir)\n", .{});
+                try stderr.print("error: missing backend after '--backend' (zig|llvm)\n", .{});
                 try stderr.flush();
                 return 2;
             }
@@ -447,10 +480,8 @@ fn handleBuildOrRun(
                 backend_opt = .zig;
             } else if (std.mem.eql(u8, b, "llvm")) {
                 backend_opt = .llvm;
-            } else if (std.mem.eql(u8, b, "llvm-ir")) {
-                backend_opt = .llvm_ir;
             } else {
-                try stderr.print("error: invalid --backend '{s}' (expected zig, llvm, or llvm-ir)\n", .{b});
+                try stderr.print("error: invalid --backend '{s}' (expected zig or llvm)\n", .{b});
                 try stderr.flush();
                 return 2;
             }
@@ -474,22 +505,17 @@ fn handleBuildOrRun(
     }
 
     const validated = validation != .unchecked;
-    const direct_llvm = backend_opt == .llvm_ir;
+    const direct_llvm = backend_opt == .llvm;
     if ((rust_model_opt != null and !direct_llvm) or
         (direct_llvm and ((rust_path_opt != null) != (rust_model_opt != null))) or
         (direct_llvm and rust_path_opt != null and !std.mem.endsWith(u8, rust_path_opt.?, ".rs")))
     {
-        try stderr.writeAll("error: llvm-ir foreign calls require --rust <file.rs> and --rust-model <file.json> together\n");
+        try stderr.writeAll("error: llvm foreign calls require --rust <file.rs> and --rust-model <file.json> together\n");
         try stderr.flush();
         return 2;
     }
     if (direct_llvm and (!validated or keep_zig)) {
-        try stderr.writeAll("error: --backend llvm-ir requires validation and does not emit Zig source\n");
-        try stderr.flush();
-        return 2;
-    }
-    if (validated and backend_opt == .llvm) {
-        try stderr.writeAll("error: validated compilation supports --backend zig or --backend llvm-ir\n");
+        try stderr.writeAll("error: --backend llvm requires validation and does not emit Zig source\n");
         try stderr.flush();
         return 2;
     }
@@ -528,7 +554,15 @@ fn handleBuildOrRun(
         merged_rust_src,
     );
     defer checked.deinit();
-    if (checked.hasErrors() and !validated) {
+    const needs_proof_admission = for (checked.diagnostics) |diag| {
+        if (diag.kind == .proof_admission_required) break true;
+    } else false;
+    if (needs_proof_admission and direct_llvm) {
+        try stderr.writeAll("error: proof-bearing source requires the validated Zig backend\n");
+        try stderr.flush();
+        return 2;
+    }
+    if (!validated and checked.hasErrors()) {
         for (checked.diagnostics) |diag| {
             try printLocatedCaretDiagnostic(stderr, loaded.slices, path, loaded.combined_source, diag.span, diag.message);
         }
@@ -593,12 +627,21 @@ fn handleBuildOrRun(
             loaded.imported_rust_sources.len != 0 or
             (resolved.manifest != null and resolved.manifest.?.rust_deps.len != 0);
         if (direct_llvm and has_rust and rust_path_opt == null) {
-            try stderr.writeAll("error: llvm-ir foreign calls require an explicit Rust source and model\n");
+            try stderr.writeAll("error: llvm foreign calls require an explicit Rust source and model\n");
             try stderr.flush();
             return 1;
         }
-        if (!try lowerValidatedSource(io, arena, path, entry, candidate_path, directory, has_rust, direct_llvm, &checked, &zig_buf.writer, stderr))
+        if (needs_proof_admission) {
+            if (has_rust) {
+                try stderr.writeAll("error: Rust calls are unsupported in proof-bearing scalar source\n");
+                try stderr.flush();
+                return 2;
+            }
+            if (!try lowerPointPackage(io, arena, &loaded, candidate_path, directory, &zig_buf.writer, stderr))
+                return 1;
+        } else if (!try lowerValidatedSource(io, arena, path, entry, candidate_path, directory, has_rust, direct_llvm, &checked, &zig_buf.writer, stderr)) {
             return 1;
+        }
     } else {
         try aethel.emitZig(&tree, &checked, &zig_buf.writer);
     }
@@ -795,7 +838,7 @@ fn buildLlvmIR(
 ) !u8 {
     const target = @import("builtin").target;
     if (is_run and (target.cpu.arch != .x86_64 or target.os.tag != .linux)) {
-        try stderr.writeAll("error: running llvm-ir binaries requires x86-64 Linux\n");
+        try stderr.writeAll("error: running llvm binaries requires x86-64 Linux\n");
         try stderr.flush();
         return 2;
     }
@@ -812,7 +855,7 @@ fn buildLlvmIR(
     };
     for (tools) |tool| {
         const version = std.process.run(arena, io, .{ .argv = &.{ tool.name, "--version" } }) catch |err| {
-            try stderr.print("error: llvm-ir requires {s} 17.0.0 on PATH: {s}\n", .{ tool.name, @errorName(err) });
+            try stderr.print("error: llvm requires {s} 17.0.0 on PATH: {s}\n", .{ tool.name, @errorName(err) });
             try stderr.flush();
             return 1;
         };
@@ -821,7 +864,7 @@ fn buildLlvmIR(
         const matches = std.mem.startsWith(u8, line, tool.version) and
             (line.len == tool.version.len or line[tool.version.len] == ' ');
         if (!version.term.success() or !matches) {
-            try stderr.print("error: llvm-ir requires {s} 17.0.0\n", .{tool.name});
+            try stderr.print("error: llvm requires {s} 17.0.0\n", .{tool.name});
             try stderr.flush();
             return 1;
         }
@@ -965,7 +1008,7 @@ fn lowerValidatedSource(
     // envelope at the handoff. Other formats lower the input artifact itself.
     const admitted = if (format == .mixed or format == .@"packed") result.stdout else artifact;
     if (direct_llvm and format != .record and format != .rust) {
-        try stderr.writeAll("error: the llvm-ir backend requires straight-line byte-record MIR\n");
+        try stderr.writeAll("error: the llvm backend requires straight-line byte-record MIR\n");
         try stderr.flush();
         return false;
     }
@@ -1002,6 +1045,123 @@ fn readSourceFile(
         stderr.flush() catch {};
         return null;
     };
+}
+
+fn isPointRecord(arena: std.mem.Allocator, loaded: *const aethel.module_loader.LoadedProgram) !bool {
+    for (loaded.slices) |slice| {
+        if (slice.module_id == loaded.entry_module_id)
+            return aethel.point_record_mir.isRecordSource(slice.source, arena);
+    }
+    return false;
+}
+
+fn emitPointMIR(arena: std.mem.Allocator, loaded: *const aethel.module_loader.LoadedProgram, stderr: *Io.Writer) !?[]const u8 {
+    if (try isPointRecord(arena, loaded)) {
+        return aethel.point_record_mir.encode(arena, loaded) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                try stderr.writeAll("error: unsupported record proof MIR source\n");
+                try stderr.flush();
+                return null;
+            },
+        };
+    }
+    return aethel.point_mir.encode(arena, loaded) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            try stderr.writeAll("error: source is outside the Zig proof MIR emitter's scalar fragment\n");
+            try stderr.flush();
+            return null;
+        },
+    };
+}
+
+fn lowerPointPackage(
+    io: Io,
+    arena: std.mem.Allocator,
+    loaded: *const aethel.module_loader.LoadedProgram,
+    candidate_path: ?[]const u8,
+    directory: []const u8,
+    writer: *Io.Writer,
+    stderr: *Io.Writer,
+) !bool {
+    const source = try aethel.point_package.encodeSnapshot(arena, loaded.slices, loaded.entry_module_id);
+    const snapshot_path = try std.fmt.allocPrint(arena, "{s}/proof-source.json", .{directory});
+    const mir_path = try std.fmt.allocPrint(arena, "{s}/proof.mir", .{directory});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot_path, .data = source });
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    const candidate = if (candidate_path) |path|
+        readSourceFile(io, arena, path, stderr) orelse return false
+    else
+        (try emitPointMIR(arena, loaded, stderr)) orelse return false;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = mir_path, .data = candidate });
+    if (try isPointRecord(arena, loaded)) {
+        const admitted = (try invokePointChecker(io, arena, &.{ checker, "--admit-record-proof-mir", snapshot_path, mir_path }, stderr)) orelse return false;
+        try aethel.validated_source.emit(.record, arena, admitted, writer);
+        return true;
+    }
+    const zig = (try invokePointChecker(io, arena, &.{ checker, "--lower-proof-mir", snapshot_path, mir_path }, stderr)) orelse return false;
+    try writer.writeAll(zig);
+    return true;
+}
+
+fn invokePointChecker(
+    io: Io,
+    arena: std.mem.Allocator,
+    argv: []const []const u8,
+    stderr: *Io.Writer,
+) !?[]const u8 {
+    const result = std.process.run(arena, io, .{ .argv = argv }) catch |err| {
+        try stderr.print("error: failed to invoke Lean proof checker: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return null;
+    };
+    if (!result.term.success() or result.stderr.len != 0) {
+        try stderr.print("error: Lean proof checker failed\n{s}", .{result.stderr});
+        try stderr.flush();
+        return null;
+    }
+    return result.stdout;
+}
+
+fn verifyPointPackage(
+    io: Io,
+    arena: std.mem.Allocator,
+    loaded: *const aethel.module_loader.LoadedProgram,
+    run_lean: bool,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    if (!run_lean) {
+        try stderr.writeAll("error: proof statements require Lean verification\n");
+        try stderr.flush();
+        return 2;
+    }
+    const snapshot = try aethel.point_package.encodeSnapshot(arena, loaded.slices, loaded.entry_module_id);
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const token = std.fmt.bytesToHex(random, .lower);
+    try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+    const dir = try std.fmt.allocPrint(arena, ".aethel-build/proof-{s}", .{&token});
+    try Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const path = try std.fmt.allocPrint(arena, "{s}/source.json", .{dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = snapshot });
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    const mode: []const u8 = if (try isPointRecord(arena, loaded)) "--verify-record-proof-source" else "--verify-proof-source";
+    const result = std.process.run(arena, io, .{ .argv = &.{ checker, mode, path } }) catch |err| {
+        try stderr.print("error: failed to invoke Lean proof source verifier: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return 1;
+    };
+    if (!result.term.success() or result.stderr.len != 0) {
+        try stderr.print("error: Lean proof source verification failed\n{s}", .{result.stderr});
+        try stderr.flush();
+        return 1;
+    }
+    try stdout.writeAll(result.stdout);
+    try stdout.flush();
+    return 0;
 }
 
 fn handleVerify(
@@ -1106,6 +1266,11 @@ fn handleVerify(
         merged_rust_src,
     );
     defer checked.deinit();
+
+    for (checked.diagnostics) |diag| {
+        if (diag.kind == .proof_admission_required)
+            return verifyPointPackage(io, arena, &loaded, run_lean, stdout, stderr);
+    }
 
     var has_non_law_error = false;
     for (checked.diagnostics) |diag| {
@@ -1318,10 +1483,12 @@ fn printUsage(writer: *Io.Writer) Io.Writer.Error!void {
         \\  aethel verify [<file.aethel|dir>] [--laws <LAWS.aethel>] [--lean|--no-lean]
         \\  aethel emit-mir [--source-record] [<file.aethel|dir>]
         \\  aethel emit-mir --source <file.aethel>
+        \\  aethel emit-mir --proof <file.aethel>
+        \\  aethel emit-mir --package-source <file.aethel>
         \\  aethel emit-zig [<file.aethel|dir>]
         \\  aethel emit-rust-adapter [<file.aethel|dir>]
-        \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm|llvm-ir] [--release] [--offline] [--keep-zig]
-        \\  aethel run [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-O debug|safe|fast|small] [--backend zig|llvm|llvm-ir] [--release] [--offline] [--keep-zig]
+        \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm] [--release] [--offline] [--keep-zig]
+        \\  aethel run [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-O debug|safe|fast|small] [--backend zig|llvm] [--release] [--offline] [--keep-zig]
         \\
     , .{});
 }

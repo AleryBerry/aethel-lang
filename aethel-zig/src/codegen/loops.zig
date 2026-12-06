@@ -982,6 +982,7 @@ pub fn collectStmtFieldUsage(
     usage: *RecordFieldUsage,
 ) void {
     switch (stmt.*) {
+        .proof_stmt => {},
         .let_stmt => |ls| self.collectExprFieldUsage(rec, elem_param, ls.value, usage),
         .use_stmt => |us| self.collectExprFieldUsage(rec, elem_param, us.expr, usage),
         .assign_stmt => |asg| {

@@ -789,17 +789,31 @@ theorem proveLt_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
 def flattenHyp : LawProp → List LawProp
   | .tt => []
   | .and p q => flattenHyp p ++ flattenHyp q
+  | .not .tt => [.ff]
   | .not (.lt a b) => [.le (normalizeExpr b) (normalizeExpr a)]
-  | .not (.le a b) => [.lt (normalizeExpr b) (normalizeExpr a)]
+  | .not (.le a b) =>
+    let a' := normalizeExpr a
+    let b' := normalizeExpr b
+    [.lt b' a', .le (normalizeExpr (.add b' (.const 1))) a']
+  | .not (.ne a b) => [.eq (normalizeExpr a) (normalizeExpr b)]
+  | .not (.eq a b) =>
+    let a' := normalizeExpr a
+    let b' := normalizeExpr b
+    if a' == .const 0 then [.ne a' b', .lt (.const 0) b', .le (.const 1) b']
+    else if b' == .const 0 then [.ne a' b', .lt (.const 0) a', .le (.const 1) a']
+    else [.ne a' b']
   | .not (.not p) => flattenHyp p
   | .eq a b => [.eq (normalizeExpr a) (normalizeExpr b)]
   | .le a b => [.le (normalizeExpr a) (normalizeExpr b)]
-  | .lt a b => [.lt (normalizeExpr a) (normalizeExpr b)]
+  | .lt a b =>
+    let a' := normalizeExpr a
+    let b' := normalizeExpr b
+    [.lt a' b', .le (normalizeExpr (.add a' (.const 1))) b']
   | .ne a b =>
     let a' := normalizeExpr a
     let b' := normalizeExpr b
-    if a' == .const 0 then [.ne a' b', .lt (.const 0) b']
-    else if b' == .const 0 then [.ne a' b', .lt (.const 0) a']
+    if a' == .const 0 then [.ne a' b', .lt (.const 0) b', .le (.const 1) b']
+    else if b' == .const 0 then [.ne a' b', .lt (.const 0) a', .le (.const 1) a']
     else [.ne a' b']
   | p => [p]
 
@@ -815,6 +829,7 @@ theorem flattenHyp_sound (env : Nat → Nat) (p : LawProp) (hp : p.Holds env) :
     rcases hq with h1 | h2
     · exact flattenHyp_sound env p1 hp.1 q h1
     · exact flattenHyp_sound env p2 hp.2 q h2
+  | .not .tt => exact False.elim (hp trivial)
   | .not (.lt a b) =>
     intro q hq
     simp only [flattenHyp, List.mem_singleton] at hq
@@ -824,11 +839,54 @@ theorem flattenHyp_sound (env : Nat → Nat) (p : LawProp) (hp : p.Holds env) :
     omega
   | .not (.le a b) =>
     intro q hq
+    simp only [flattenHyp, List.mem_cons, List.mem_nil_iff, or_false] at hq
+    dsimp [LawProp.Holds] at hp
+    have hGt : (normalizeExpr b).eval env < (normalizeExpr a).eval env := by
+      rw [normalizeExpr_sound, normalizeExpr_sound]
+      omega
+    rcases hq with rfl | rfl
+    · exact hGt
+    · dsimp [LawProp.Holds]
+      rw [normalizeExpr_sound]
+      dsimp [LawExpr.eval]
+      omega
+  | .not (.ne a b) =>
+    intro q hq
     simp only [flattenHyp, List.mem_singleton] at hq
     subst hq
     dsimp [LawProp.Holds] at hp ⊢
     rw [normalizeExpr_sound, normalizeExpr_sound]
-    omega
+    exact Classical.not_not.mp hp
+  | .not (.eq a b) =>
+    intro q hq
+    dsimp [flattenHyp] at hq
+    have hNe : (normalizeExpr a).eval env ≠ (normalizeExpr b).eval env := by
+      dsimp [LawProp.Holds] at hp
+      rw [normalizeExpr_sound, normalizeExpr_sound]
+      exact hp
+    split at hq
+    · next hZero =>
+      have ha0 : normalizeExpr a = .const 0 := beq_iff_eq.mp hZero
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
+      rw [ha0] at hNe
+      dsimp [LawExpr.eval] at hNe
+      rcases hq with rfl | rfl | rfl
+      · rw [ha0]; exact hNe
+      · dsimp [LawProp.Holds, LawExpr.eval]; omega
+      · dsimp [LawProp.Holds, LawExpr.eval]; omega
+    · split at hq
+      · next hZero =>
+        have hb0 : normalizeExpr b = .const 0 := beq_iff_eq.mp hZero
+        simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
+        rw [hb0] at hNe
+        dsimp [LawExpr.eval] at hNe
+        rcases hq with rfl | rfl | rfl
+        · rw [hb0]; exact hNe
+        · dsimp [LawProp.Holds, LawExpr.eval]; omega
+        · dsimp [LawProp.Holds, LawExpr.eval]; omega
+      · simp only [List.mem_singleton] at hq
+        subst hq
+        exact hNe
   | .not (.not p1) =>
     intro q hq
     exact flattenHyp_sound env p1 (Classical.not_not.mp hp) q hq
@@ -848,11 +906,17 @@ theorem flattenHyp_sound (env : Nat → Nat) (p : LawProp) (hp : p.Holds env) :
     exact hp
   | .lt a b =>
     intro q hq
-    simp only [flattenHyp, List.mem_singleton] at hq
-    subst hq
-    dsimp [LawProp.Holds] at hp ⊢
-    rw [normalizeExpr_sound, normalizeExpr_sound]
-    exact hp
+    simp only [flattenHyp, List.mem_cons, List.mem_nil_iff, or_false] at hq
+    dsimp [LawProp.Holds] at hp
+    have hLt : (normalizeExpr a).eval env < (normalizeExpr b).eval env := by
+      rw [normalizeExpr_sound, normalizeExpr_sound]
+      exact hp
+    rcases hq with rfl | rfl
+    · exact hLt
+    · dsimp [LawProp.Holds]
+      rw [normalizeExpr_sound]
+      dsimp [LawExpr.eval]
+      omega
   | .ne a b =>
     intro q hq
     dsimp [flattenHyp] at hq
@@ -864,20 +928,22 @@ theorem flattenHyp_sound (env : Nat → Nat) (p : LawProp) (hp : p.Holds env) :
     · next hZero =>
       have ha0 : normalizeExpr a = .const 0 := beq_iff_eq.mp hZero
       simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-      rcases hq with rfl | rfl
-      · exact hNe
-      · rw [ha0] at hNe
-        dsimp [LawProp.Holds, LawExpr.eval] at hNe ⊢
-        omega
+      rw [ha0] at hNe
+      dsimp [LawExpr.eval] at hNe
+      rcases hq with rfl | rfl | rfl
+      · rw [ha0]; exact hNe
+      · dsimp [LawProp.Holds, LawExpr.eval]; omega
+      · dsimp [LawProp.Holds, LawExpr.eval]; omega
     · split at hq
       · next hZero =>
         have hb0 : normalizeExpr b = .const 0 := beq_iff_eq.mp hZero
         simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-        rcases hq with rfl | rfl
-        · exact hNe
-        · rw [hb0] at hNe
-          dsimp [LawProp.Holds, LawExpr.eval] at hNe ⊢
-          omega
+        rw [hb0] at hNe
+        dsimp [LawExpr.eval] at hNe
+        rcases hq with rfl | rfl | rfl
+        · rw [hb0]; exact hNe
+        · dsimp [LawProp.Holds, LawExpr.eval]; omega
+        · dsimp [LawProp.Holds, LawExpr.eval]; omega
       · simp only [List.mem_singleton] at hq
         subst hq
         exact hNe
@@ -892,18 +958,7 @@ theorem flattenHyp_sound (env : Nat → Nat) (p : LawProp) (hp : p.Holds env) :
     simp only [flattenHyp, List.mem_singleton] at hq
     subst hq
     exact hp
-  | .not .tt => exact False.elim (hp trivial)
   | .not .ff =>
-    intro q hq
-    simp only [flattenHyp, List.mem_singleton] at hq
-    subst hq
-    exact hp
-  | .not (.eq _ _) =>
-    intro q hq
-    simp only [flattenHyp, List.mem_singleton] at hq
-    subst hq
-    exact hp
-  | .not (.ne _ _) =>
     intro q hq
     simp only [flattenHyp, List.mem_singleton] at hq
     subst hq
@@ -939,12 +994,147 @@ theorem hypImpliesNe_sound (env : Nat → Nat) {a b : LawExpr} {h : LawProp}
     · exact hHolds.symm
   | _ => cases hMatch
 
+private def deriveStrictFromLeNe (hyps : List LawProp) : List LawProp :=
+  hyps.flatMap fun h =>
+    match h with
+    | .le a b =>
+      if hyps.any (hypImpliesNe a b) then
+        let a' := normalizeExpr a
+        let b' := normalizeExpr b
+        [.lt a' b', .le (normalizeExpr (.add a' (.const 1))) b']
+      else []
+    | _ => []
+
+private theorem deriveStrictFromLeNe_sound (env : Nat → Nat) (hyps : List LawProp)
+    (hHyps : ∀ h ∈ hyps, h.Holds env) :
+    ∀ q ∈ deriveStrictFromLeNe hyps, q.Holds env := by
+  intro q hq
+  simp only [deriveStrictFromLeNe, List.mem_flatMap] at hq
+  obtain ⟨h, hMem, hqMem⟩ := hq
+  cases h with
+  | le a b =>
+    dsimp at hqMem
+    split at hqMem
+    · next hAny =>
+      obtain ⟨hne, hneMem, hneMatch⟩ := List.any_eq_true.mp hAny
+      have hLe : a.eval env ≤ b.eval env := hHyps (.le a b) hMem
+      have hNe : a.eval env ≠ b.eval env := hypImpliesNe_sound env hneMatch (hHyps hne hneMem)
+      have hLt : (normalizeExpr a).eval env < (normalizeExpr b).eval env := by
+        rw [normalizeExpr_sound, normalizeExpr_sound]
+        omega
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hqMem
+      rcases hqMem with rfl | rfl
+      · exact hLt
+      · dsimp [LawProp.Holds]
+        rw [normalizeExpr_sound]
+        dsimp [LawExpr.eval]
+        omega
+    · cases hqMem
+  | _ => cases hqMem
+
+private def upperBoundPairs (hyps : List LawProp) : List (LawExpr × LawExpr) :=
+  hyps.flatMap fun h =>
+    match h with
+    | .le a b => [(a, b)]
+    | .eq a b => [(a, b), (b, a)]
+    | .lt a b => [(a, b)]
+    | _ => []
+
+private theorem upperBoundPairs_sound (env : Nat → Nat) (hyps : List LawProp)
+    (hHyps : ∀ h ∈ hyps, h.Holds env) :
+    ∀ p ∈ upperBoundPairs hyps, p.1.eval env ≤ p.2.eval env := by
+  intro p hp
+  simp only [upperBoundPairs, List.mem_flatMap] at hp
+  obtain ⟨h, hMem, hpMem⟩ := hp
+  cases h with
+  | le a b =>
+    simp only [List.mem_singleton] at hpMem
+    subst hpMem
+    exact hHyps (.le a b) hMem
+  | eq a b =>
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hpMem
+    rcases hpMem with rfl | rfl
+    · exact Nat.le_of_eq (hHyps (.eq a b) hMem)
+    · exact Nat.le_of_eq (hHyps (.eq a b) hMem).symm
+  | lt a b =>
+    simp only [List.mem_singleton] at hpMem
+    subst hpMem
+    exact Nat.le_of_lt (hHyps (.lt a b) hMem)
+  | _ => cases hpMem
+
+private def strictBoundPairs (hyps : List LawProp) : List (LawExpr × LawExpr) :=
+  hyps.filterMap fun h =>
+    match h with
+    | .lt c d => some (c, d)
+    | _ => none
+
+private theorem strictBoundPairs_sound (env : Nat → Nat) (hyps : List LawProp)
+    (hHyps : ∀ h ∈ hyps, h.Holds env) :
+    ∀ p ∈ strictBoundPairs hyps, p.1.eval env < p.2.eval env := by
+  intro p hp
+  simp only [strictBoundPairs, List.mem_filterMap] at hp
+  obtain ⟨h, hMem, hpEq⟩ := hp
+  cases h with
+  | lt c d =>
+    cases hpEq
+    exact hHyps (.lt c d) hMem
+  | _ => cases hpEq
+
+def refuteHyps (hyps : List LawProp) (fuel : Nat) : Bool :=
+  let hyps' := deriveStrictFromLeNe hyps ++ hyps
+  let uppers := upperBoundPairs hyps'
+  let stricts := strictBoundPairs hyps'
+  hyps'.any (fun h => match h with
+    | .ff => true
+    | .lt a b => proveLe hyps' fuel b a
+    | .ne a b => proveEq hyps' fuel a b
+    | .eq a b => proveLt hyps' fuel a b || proveLt hyps' fuel b a
+    | _ => false) ||
+  uppers.any fun (a, b) =>
+    stricts.any fun (c, d) =>
+      linearLe (normalizeExpr (.add b d)) (normalizeExpr (.add a c))
+
+theorem refuteHyps_sound {hyps : List LawProp} {fuel : Nat}
+    (hRefute : refuteHyps hyps fuel = true) :
+    ∀ env, (∀ h ∈ hyps, h.Holds env) → False := by
+  intro env hHyps
+  dsimp [refuteHyps] at hRefute
+  have hHyps' : ∀ h ∈ deriveStrictFromLeNe hyps ++ hyps, h.Holds env := by
+    intro h hh
+    rcases List.mem_append.mp hh with hDer | hOrig
+    · exact deriveStrictFromLeNe_sound env hyps hHyps h hDer
+    · exact hHyps h hOrig
+  simp only [Bool.or_eq_true, List.any_eq_true] at hRefute
+  rcases hRefute with ⟨h, hMem, hMatch⟩ | ⟨⟨a, b⟩, hUp, ⟨c, d⟩, hSt, hLin⟩
+  · cases h with
+    | ff => exact hHyps' .ff hMem
+    | lt a b =>
+      have hLt : a.eval env < b.eval env := hHyps' (.lt a b) hMem
+      have hLe : b.eval env ≤ a.eval env := proveLe_sound hMatch env hHyps'
+      omega
+    | ne a b =>
+      have hNe : a.eval env ≠ b.eval env := hHyps' (.ne a b) hMem
+      have hEq : a.eval env = b.eval env := proveEq_sound hMatch env hHyps'
+      exact hNe hEq
+    | eq a b =>
+      have hEq : a.eval env = b.eval env := hHyps' (.eq a b) hMem
+      rcases Bool.or_eq_true_iff.mp hMatch with hLt1 | hLt2
+      · have := proveLt_sound hLt1 env hHyps'; omega
+      · have := proveLt_sound hLt2 env hHyps'; omega
+    | _ => cases hMatch
+  · have hLe : a.eval env ≤ b.eval env := upperBoundPairs_sound env _ hHyps' (a, b) hUp
+    have hLt : c.eval env < d.eval env := strictBoundPairs_sound env _ hHyps' (c, d) hSt
+    have hComb := linearLe_sound env hLin
+    rw [normalizeExpr_sound, normalizeExpr_sound] at hComb
+    dsimp [LawExpr.eval] at hComb
+    omega
+
 def autoProve (hyps : List LawProp) : Nat → LawProp → Bool
   | 0, _ => false
   | fuel + 1, goal =>
     match goal with
     | .tt => true
-    | .ff => hyps.any fun h => match h with | .ff => true | _ => false
+    | .ff => refuteHyps hyps fuel
     | .eq a b => proveEq hyps fuel (normalizeExpr a) (normalizeExpr b)
     | .ne a b =>
       let a' := normalizeExpr a
@@ -973,11 +1163,7 @@ theorem autoProve_sound {hyps : List LawProp} {fuel : Nat} {goal : LawProp}
     dsimp [autoProve] at hPrv
     cases goal with
     | tt => trivial
-    | ff =>
-      obtain ⟨h, hhMem, hhMatch⟩ := List.any_eq_true.mp hPrv
-      cases h with
-      | ff => exact hHyps .ff hhMem
-      | _ => cases hhMatch
+    | ff => exact refuteHyps_sound hPrv env hHyps
     | eq a b =>
       have hEq := proveEq_sound hPrv env hHyps
       dsimp [LawProp.Holds]

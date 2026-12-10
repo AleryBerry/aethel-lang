@@ -744,11 +744,15 @@ const Parser = struct {
             ret = try self.parseType();
         }
         var decreases: ?*const ast.Expr = null;
+        var contracts: []const ast.LawClause = &.{};
         var constraints: std.ArrayList(ast.TraitConstraint) = .empty;
-        while (self.atContextual(.decreases) or self.atContextual(.with)) {
+        while (self.atContextual(.decreases) or self.atContextual(.with) or (self.at(.kw_law) and self.peek2().tag == .l_brace)) {
             if (self.atContextual(.decreases)) {
                 _ = self.advance();
                 decreases = try self.parseExprPrec(1, false);
+            } else if (self.at(.kw_law)) {
+                _ = self.advance();
+                contracts = try self.parseLawClauses();
             } else {
                 _ = self.advance(); // 'with'
                 const parsed = try self.parseTraitConstraintList();
@@ -762,6 +766,7 @@ const Parser = struct {
                 .params = params,
                 .ret = ret,
                 .decreases = decreases,
+                .contracts = contracts,
                 .constraints = try constraints.toOwnedSlice(self.alloc),
                 .has_body = false,
                 .body = .{ .span = name, .attrs = &.{}, .stmts = &.{}, .tail = null },
@@ -773,6 +778,7 @@ const Parser = struct {
             .params = params,
             .ret = ret,
             .decreases = decreases,
+            .contracts = contracts,
             .constraints = try constraints.toOwnedSlice(self.alloc),
             .has_body = true,
             .body = body,
@@ -1759,6 +1765,14 @@ const Parser = struct {
         if (head.tag == .ident) {
             const spelling = Span.fromLoc(head.loc).slice(self.source);
             const next = self.peek2();
+            if (std.mem.eql(u8, spelling, "unreachable") and (next.tag == .semicolon or next.tag == .r_brace)) {
+                _ = self.advance();
+                _ = self.match(.semicolon);
+                return .{ .proof_stmt = .{
+                    .span = Span.merge(attr_start, self.lastConsumedSpan(head)),
+                    .body = .unreachable_branch,
+                } };
+            }
             if (std.mem.eql(u8, spelling, "assert") and next.tag == .l_brace) {
                 _ = self.advance();
                 const clauses = try self.parseLawClauses();
@@ -1848,16 +1862,23 @@ const Parser = struct {
             .kw_while => {
                 _ = self.advance();
                 const cond = try self.parseExprPrec(1, false);
+                var invariants: []const ast.LawClause = &.{};
                 var decreases: ?*const ast.Expr = null;
-                if (self.atContextual(.decreases)) {
-                    _ = self.advance();
-                    decreases = try self.parseExprPrec(1, false);
+                while (true) {
+                    if (self.peek().tag == .ident and std.mem.eql(u8, self.source[self.peek().loc.start..self.peek().loc.end], "invariant") and self.peek2().tag == .l_brace) {
+                        _ = self.advance();
+                        invariants = try self.parseLawClauses();
+                    } else if (self.atContextual(.decreases)) {
+                        _ = self.advance();
+                        decreases = try self.parseExprPrec(1, false);
+                    } else break;
                 }
                 const body = try self.parseBlock();
                 _ = self.match(.semicolon);
                 return .{ .while_stmt = .{
                     .span = Span.merge(attr_start, body.span),
                     .cond = cond,
+                    .invariants = invariants,
                     .decreases = decreases,
                     .body = body,
                 } };
@@ -1867,10 +1888,16 @@ const Parser = struct {
                 const pat = try self.parsePattern();
                 _ = self.expect(.kw_in, "expected 'in' in for loop");
                 const iter = try self.parseExprPrec(1, false);
+                var invariants: []const ast.LawClause = &.{};
                 var decreases: ?*const ast.Expr = null;
-                if (self.atContextual(.decreases)) {
-                    _ = self.advance();
-                    decreases = try self.parseExprPrec(1, false);
+                while (true) {
+                    if (self.peek().tag == .ident and std.mem.eql(u8, self.source[self.peek().loc.start..self.peek().loc.end], "invariant") and self.peek2().tag == .l_brace) {
+                        _ = self.advance();
+                        invariants = try self.parseLawClauses();
+                    } else if (self.atContextual(.decreases)) {
+                        _ = self.advance();
+                        decreases = try self.parseExprPrec(1, false);
+                    } else break;
                 }
                 const body = try self.parseBlock();
                 _ = self.match(.semicolon);
@@ -1878,6 +1905,7 @@ const Parser = struct {
                     .span = Span.merge(attr_start, body.span),
                     .pattern = pat,
                     .iter = iter,
+                    .invariants = invariants,
                     .decreases = decreases,
                     .body = body,
                 } };
@@ -2259,6 +2287,37 @@ const Parser = struct {
                 return try self.allocExpr(.{ .upper_ident = Span.fromLoc(tok.loc) });
             },
             .ident => {
+                if (std.mem.eql(u8, Span.fromLoc(tok.loc).slice(self.source), "forall") and self.peek2().tag == .ident) {
+                    const forall_tok = self.advance();
+                    const var_tok = self.advance();
+                    _ = self.expect(.kw_in, "expected 'in' after forall variable");
+                    const range_expr = try self.parseExprPrec(0, true);
+                    if (range_expr.* != .binary or range_expr.binary.op != .range) {
+                        self.reportError(.expected_token, range_expr.getSpan(), "expected 'lo..hi' range in forall expression");
+                        return try self.allocExpr(.{ .err = Span.fromLoc(forall_tok.loc) });
+                    }
+                    _ = self.expect(.fat_arrow, "expected '=>' after forall range");
+                    const body = try self.parseExprPrec(0, true);
+                    return try self.allocExpr(.{ .forall_expr = .{
+                        .var_name = Span.fromLoc(var_tok.loc),
+                        .lo = range_expr.binary.left,
+                        .hi = range_expr.binary.right,
+                        .body = body,
+                        .span = Span.merge(Span.fromLoc(forall_tok.loc), body.getSpan()),
+                    } });
+                }
+                if (std.mem.eql(u8, Span.fromLoc(tok.loc).slice(self.source), "unreachable")) {
+                    _ = self.advance();
+                    const tok_span = Span.fromLoc(tok.loc);
+                    const stmts = try self.alloc.alloc(ast.Stmt, 1);
+                    stmts[0] = .{ .proof_stmt = .{ .span = tok_span, .body = .unreachable_branch } };
+                    return try self.allocExpr(.{ .block = .{
+                        .span = tok_span,
+                        .attrs = &.{},
+                        .stmts = stmts,
+                        .tail = null,
+                    } });
+                }
                 if (self.atContextual(.fork) and self.peek2().tag == .l_brace) {
                     return try self.parseForkExpr();
                 }

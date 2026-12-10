@@ -20,6 +20,7 @@ import Aethel.Tests.TraitBridgeTests
 import Aethel.Tests.DynamicAndInteropTests
 import Aethel.Tests.IntInferenceTests
 import Aethel.Tests.LitmusCorpus
+import Aethel.Source.SourceTraitComparison
 import Aethel.Source.SourceVerification
 import Aethel.Source.SourcePacked
 import Aethel.Layout.RecordInvariant
@@ -31,6 +32,7 @@ import Aethel.Laws.PointRecordSource
 import Aethel.Source.SourceLaws
 import Aethel.Source.SourcePureLaws
 import Aethel.Source.SourceCollection
+import Aethel.Source.SourceCollectionLaws
 import Aethel.Source.SourceOwnership
 import Aethel.Source.SequentialVerification
 import Aethel.Native.Correspondence
@@ -41,6 +43,7 @@ open Aethel.LitmusCorpus
 private def usage :=
   "Usage: aethel-check [--self-test | --help | <file.mir> | --source <file.aethel> [--model <file.json>]
 " ++
+  "  | --emit-trait-comparison <file.aethel> | --check-trait-comparison <file.aethel> <file.json>\n" ++
   "  | --emit-source-mir <file.aethel> | --source-mir <file.aethel> <file.mir> [--model <file.json>]\n" ++
   "  | --law-package <entry.aethel> | --source-law <file.aethel> <laws.aethel> | --packed-mir <file.json>\n" ++
   "  | --packed-source <file.aethel> | --emit-packed-mir <file.aethel>\n" ++
@@ -134,6 +137,27 @@ private def checkPureLaws {input : String} (accepted : SourceVerification.Verifi
           exitCode := 1
     return exitCode
 
+private def checkCollectionLaws {input : String}
+    (accepted : SourceVerification.VerifiedCollection input) (laws : String) : IO UInt32 := do
+  match SourceVerification.parseCollectionLaws laws with
+  | .error err =>
+    IO.eprintln s!"Collection law syntax error: {repr err}"
+    return 1
+  | .ok parsed =>
+    let mut status : UInt32 := 0
+    for law in parsed.declarations do
+      match accepted.observeColumn law.field with
+      | .error message =>
+        IO.eprintln s!"Law {law.name} verification failed: {message}"
+        status := 1
+      | .ok observation =>
+        if law.kind.check observation.initial observation.current then
+          IO.println s!"Law {law.name} proved for the closed collection execution"
+        else
+          IO.eprintln s!"Law {law.name} is false for the closed collection execution"
+          status := 1
+    return status
+
 private def checkSourceLawFile (path lawPath : String) : IO UInt32 := do
   try
     let input ← IO.FS.readFile path
@@ -144,8 +168,9 @@ private def checkSourceLawFile (path lawPath : String) : IO UInt32 := do
       return 1
     | .ok (.record accepted) => checkRecordLaws accepted laws
     | .ok (.pure accepted) => checkPureLaws accepted laws
-    | .ok (.twoRecords ..) | .ok (.recursive _) | .ok (.collection _) | .ok (.ownership _) | .ok (.rust _) =>
-      IO.eprintln "Source law verification requires a pure module or a byte-record program"
+    | .ok (.collection accepted) => checkCollectionLaws accepted laws
+    | .ok (.twoRecords ..) | .ok (.recursive _) | .ok (.ownership _) | .ok (.rust _) =>
+      IO.eprintln "Source law verification requires a supported pure, byte-record, or fixed collection program"
       return 1
   catch err =>
     IO.eprintln s!"Source law verification failed: {err}"
@@ -375,6 +400,15 @@ def main (args : List String) : IO UInt32 := do
   | ["--admit-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .source
   | ["--lower-mixed-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .mixed
   | ["--lower-packed-source-mir", path, mirPath] => admitNativeSourceMIR path mirPath .packed
+  | ["--emit-trait-comparison", path] =>
+    match Aethel.TraitResolution.emitComparisonArtifact (← IO.FS.readFile path) with
+    | .ok text => IO.println text; return 0
+    | .error msg => IO.eprintln msg; return 1
+  | ["--check-trait-comparison", path, artifact] =>
+    match Aethel.TraitResolution.checkComparisonText (← IO.FS.readFile path)
+        (← IO.FS.readFile artifact) with
+    | .ok _ => IO.println "trait comparison admitted"; return 0
+    | .error msg => IO.eprintln msg; return 1
   | ["--source-mir", path, mirPath] => checkSourceFile path false (some mirPath)
   | ["--source-mir", path, mirPath, "--model", model] => checkSourceFile path false (some mirPath) (some model)
   | ["--verify-record-proof-source", path] =>
@@ -392,8 +426,7 @@ def main (args : List String) : IO UInt32 := do
     let text ← IO.FS.readFile path
     let result : Except String String := do
       let snapshot ← Aethel.PointPackage.decode text
-      let admitted ← Aethel.PointPackage.admitProofSource snapshot
-      return admitted.mir.compress
+      Aethel.PointPackage.emitAnyProofMIR snapshot
     match result with
     | .ok mir => IO.println mir; return 0
     | .error message => IO.eprintln message; return 1
@@ -402,8 +435,7 @@ def main (args : List String) : IO UInt32 := do
     let candidateText ← IO.FS.readFile candidate
     let result : Except String String := do
       let snapshot ← Aethel.PointPackage.decode text
-      let matched ← Aethel.PointPackage.checkMIR snapshot candidateText
-      matched.lowerZig
+      Aethel.PointPackage.checkAndLowerAnyProofMIR snapshot candidateText
     match result with
     | .ok zig => IO.print zig; return 0
     | .error message => IO.eprintln message; return 1
@@ -412,8 +444,7 @@ def main (args : List String) : IO UInt32 := do
       let text ← IO.FS.readFile path
       let result : Except String String := do
         let snapshot ← Aethel.PointPackage.decode text
-        let admitted ← Aethel.PointPackage.admitProofSource snapshot
-        return admitted.function.name
+        Aethel.PointPackage.admitAnyProofSource snapshot
       match result with
       | .ok name =>
         IO.println s!"Proof source verified: {name}"

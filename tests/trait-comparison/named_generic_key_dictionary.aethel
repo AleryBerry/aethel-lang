@@ -1,0 +1,32 @@
+import std/cmp.{Hash, hash}
+import std/map as map
+import std/set as set
+
+instance option_key: Hash(Option(a)) with Hash(a) {
+  fn eq(x: Option(a), y: Option(a)) -> bool {
+    case x {
+      None -> case y {
+        None -> true
+        Some(_) -> false
+      }
+      Some(left) -> case y {
+        None -> false
+        Some(right) -> left == right
+      }
+    }
+  }
+  fn hash(x: Option(a)) -> u64 {
+    case x {
+      None -> 0
+      Some(value) -> hash(value)
+    }
+  }
+}
+
+fn main() -> u8 {
+  let mut entries: Map(Option(u8), u8, option_key) = map.new() using option_key
+  let mut seen: Set(Option(u8), option_key) = set.new()
+  map.put(entries, Some(2 as u8), 37)
+  let _ = set.insert(seen, Some(2 as u8))
+  if map.contains(entries, Some(2 as u8)) && set.contains(seen, Some(2 as u8)) { 37 } else { 1 }
+}

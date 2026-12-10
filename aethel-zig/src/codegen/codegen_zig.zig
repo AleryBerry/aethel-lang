@@ -11,6 +11,15 @@ pub fn emitZig(
     checked: *const sema.CheckedModule,
     writer: *Io.Writer,
 ) Io.Writer.Error!void {
+    return emitZigWithContainerTrace(tree, checked, writer, false);
+}
+
+pub fn emitZigWithContainerTrace(
+    tree: *const ast.Ast,
+    checked: *const sema.CheckedModule,
+    writer: *Io.Writer,
+    container_trace: bool,
+) Io.Writer.Error!void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var em = Emitter{
@@ -18,6 +27,7 @@ pub fn emitZig(
         .tree = tree,
         .checked = checked,
         .w = writer,
+        .container_trace = container_trace,
     };
     try em.emitModule();
 }

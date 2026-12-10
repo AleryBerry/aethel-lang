@@ -147,6 +147,7 @@ pub fn analyzeWithModulesManifestAndRust(
     try recursion.validateGroups(&az);
     const records = try az.synthesizeAllLayouts();
     try az.checkLaws(records);
+    try az.checkContainerDictionaries();
 
     const adts = try alloc.alloc(CheckedADT, az.adt_defs.items.len);
     for (az.adt_defs.items, 0..) |a, ai| {
@@ -269,6 +270,7 @@ pub fn analyzeWithModulesManifestAndRust(
         .alias_types = az.type_aliases,
         .traits = checked_traits,
         .instances = checked_instances,
+        .container_dictionaries = az.container_dictionaries.items,
         .foreign_contracts = try az.foreign_contracts.toOwnedSlice(alloc),
         .type_decl_params = az.type_decl_params,
         .call_trait_resolutions = az.call_trait_resolutions,

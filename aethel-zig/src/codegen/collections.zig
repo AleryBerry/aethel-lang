@@ -71,12 +71,43 @@ pub fn emitStdIntrinsicRecv(
 }
 
 
+fn isByte(ty: *const sema.Ty) bool {
+    const integer = ty.isInteger() orelse return false;
+    return !integer.signed and integer.bits == 8;
+}
+
 pub fn emitStdIntrinsicCall(
     self: *Emitter,
     intr: sema.StdIntrinsicCall,
     args: []const ast.CallArg,
     piped_recv: ?*const ast.Expr,
 ) Io.Writer.Error!void {
+    if (self.container_trace and piped_recv == null and !intr.recv_is_ptr and
+        args.len > 0 and args[0].value.* == .ident)
+    {
+        const observation: ?[]const u8 = switch (intr.kind) {
+            .map_insert, .map_get, .map_remove => "__result",
+            .set_insert => "if (__result) null else 0",
+            .set_contains, .set_remove => "if (__result) 0 else null",
+            else => null,
+        };
+        if (observation) |observed| {
+            const byte_map = intr.container_ty.* == .map and
+                isByte(intr.container_ty.map.key_ty) and isByte(intr.container_ty.map.val_ty);
+            const byte_set = intr.container_ty.* == .set and isByte(intr.container_ty.set.elem_ty);
+            if (byte_map or byte_set) {
+                try self.w.writeAll("(trace: { const __result = ");
+                self.container_trace = false;
+                defer self.container_trace = true;
+                try emitStdIntrinsicCall(self, intr, args, piped_recv);
+                try self.w.writeAll("; aethelTraceContainer");
+                try self.w.writeByte('(');
+                try self.emitExpr(args[0].value);
+                try self.w.print(", {s}); break :trace __result; }})", .{observed});
+                return;
+            }
+        }
+    }
     const roff: usize = if (piped_recv != null) 0 else 1;
     const is_layout_vec = intr.container_ty.* == .vec and self.tyBackingKind(intr.container_ty) != null;
     switch (intr.kind) {

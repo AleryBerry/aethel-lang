@@ -19,11 +19,15 @@ inductive Scalar (width : Width) where
   | local (id : Nat)
   | literal (value : BitVec width.bits)
   | subSat (lhs rhs : Scalar width)
+  | sub (lhs rhs : Scalar width)
   | add (lhs rhs : Scalar width)
+  | addSat (lhs rhs : Scalar width)
+  | minVal (lhs rhs : Scalar width)
+  | maxVal (lhs rhs : Scalar width)
 
 abbrev ScalarEnv (width : Width) := Nat → BitVec width.bits
 
-/-- Independent fixed-width evaluator. Ordinary addition is checked. -/
+/-- Independent fixed-width evaluator. Ordinary addition and subtraction are checked. -/
 def Scalar.eval (env : ScalarEnv width) : Scalar width → Option (BitVec width.bits)
   | .local id => some (env id)
   | .literal v => some v
@@ -31,17 +35,37 @@ def Scalar.eval (env : ScalarEnv width) : Scalar width → Option (BitVec width.
     let l ← lhs.eval env
     let r ← rhs.eval env
     return BitVec.ofNat width.bits (l.toNat - r.toNat)
+  | .sub lhs rhs => do
+    let l ← lhs.eval env
+    let r ← rhs.eval env
+    if r.toNat ≤ l.toNat then some (l - r) else none
   | .add lhs rhs => do
     let l ← lhs.eval env
     let r ← rhs.eval env
     if l.toNat + r.toNat < 2 ^ width.bits then some (l + r) else none
+  | .addSat lhs rhs => do
+    let l ← lhs.eval env
+    let r ← rhs.eval env
+    return BitVec.ofNat width.bits (Nat.min (l.toNat + r.toNat) (2 ^ width.bits - 1))
+  | .minVal lhs rhs => do
+    let l ← lhs.eval env
+    let r ← rhs.eval env
+    return BitVec.ofNat width.bits (Nat.min l.toNat r.toNat)
+  | .maxVal lhs rhs => do
+    let l ← lhs.eval env
+    let r ← rhs.eval env
+    return BitVec.ofNat width.bits (Nat.max l.toNat r.toNat)
 
 /-- Inline a helper body using scalar expressions for its formal parameters. -/
 def Scalar.instantiate (arguments : Nat → Scalar width) : Scalar width → Scalar width
   | .local id => arguments id
   | .literal v => .literal v
   | .subSat lhs rhs => .subSat (lhs.instantiate arguments) (rhs.instantiate arguments)
+  | .sub lhs rhs => .sub (lhs.instantiate arguments) (rhs.instantiate arguments)
   | .add lhs rhs => .add (lhs.instantiate arguments) (rhs.instantiate arguments)
+  | .addSat lhs rhs => .addSat (lhs.instantiate arguments) (rhs.instantiate arguments)
+  | .minVal lhs rhs => .minVal (lhs.instantiate arguments) (rhs.instantiate arguments)
+  | .maxVal lhs rhs => .maxVal (lhs.instantiate arguments) (rhs.instantiate arguments)
 
 theorem Scalar.instantiate_eval (body : Scalar width) (arguments : Nat → Scalar width)
     (caller callee : ScalarEnv width)
@@ -51,17 +75,28 @@ theorem Scalar.instantiate_eval (body : Scalar width) (arguments : Nat → Scala
   | «local» id => exact evaluated id
   | literal value => rfl
   | subSat lhs rhs ihL ihR => simp only [Scalar.instantiate, Scalar.eval, ihL, ihR]
+  | sub lhs rhs ihL ihR => simp only [Scalar.instantiate, Scalar.eval, ihL, ihR]
   | add lhs rhs ihL ihR => simp only [Scalar.instantiate, Scalar.eval, ihL, ihR]
+  | addSat lhs rhs ihL ihR => simp only [Scalar.instantiate, Scalar.eval, ihL, ihR]
+  | minVal lhs rhs ihL ihR => simp only [Scalar.instantiate, Scalar.eval, ihL, ihR]
+  | maxVal lhs rhs ihL ihR => simp only [Scalar.instantiate, Scalar.eval, ihL, ihR]
 
 def Scalar.symbolic : Scalar width → LawExpr
   | .local id => .var id
   | .literal v => .const v.toNat
   | .subSat lhs rhs => .sub lhs.symbolic rhs.symbolic
+  | .sub lhs rhs => .sub lhs.symbolic rhs.symbolic
   | .add lhs rhs => .add lhs.symbolic rhs.symbolic
+  | .addSat lhs rhs => .min (.add lhs.symbolic rhs.symbolic) (.const (2 ^ width.bits - 1))
+  | .minVal lhs rhs => .min lhs.symbolic rhs.symbolic
+  | .maxVal lhs rhs => .max lhs.symbolic rhs.symbolic
 
 def Scalar.obligations : Scalar width → List LawProp
   | .local _ | .literal _ => []
-  | .subSat lhs rhs => lhs.obligations ++ rhs.obligations
+  | .subSat lhs rhs | .addSat lhs rhs | .minVal lhs rhs | .maxVal lhs rhs =>
+    lhs.obligations ++ rhs.obligations
+  | .sub lhs rhs =>
+    .le rhs.symbolic lhs.symbolic :: (lhs.obligations ++ rhs.obligations)
   | .add lhs rhs =>
     .lt (.add lhs.symbolic rhs.symbolic) (.const (2 ^ width.bits)) ::
       (lhs.obligations ++ rhs.obligations)
@@ -81,6 +116,22 @@ theorem Scalar.symbolic_correct (e : Scalar width) (env : ScalarEnv width)
     · simp [Scalar.eval, el, er]
     · simp only [BitVec.toNat_ofNat, Scalar.symbolic, LawExpr.eval, ← hl, ← hr]
       exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.sub_le ..) l.isLt)
+  | sub lhs rhs ihL ihR =>
+    obtain ⟨l, el, hl⟩ := ihL (fun p hp => bounds p
+      (List.mem_cons_of_mem _ (List.mem_append_left _ hp)))
+    obtain ⟨r, er, hr⟩ := ihR (fun p hp => bounds p
+      (List.mem_cons_of_mem _ (List.mem_append_right _ hp)))
+    have noUnderflow : r.toNat ≤ l.toNat := by
+      rw [hl, hr]
+      exact bounds _ (List.mem_cons_self ..)
+    refine ⟨l - r, ?_, ?_⟩
+    · simp [Scalar.eval, el, er, noUnderflow]
+    · rw [BitVec.toNat_sub]
+      have hLlt : l.toNat < 2 ^ width.bits := l.isLt
+      have hSub : 2 ^ width.bits - r.toNat + l.toNat = 2 ^ width.bits + (l.toNat - r.toNat) := by
+        omega
+      rw [hSub, Nat.add_mod_left, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.sub_le ..) hLlt), hl, hr]
+      rfl
   | add lhs rhs ihL ihR =>
     obtain ⟨l, el, hl⟩ := ihL (fun p hp => bounds p
       (List.mem_cons_of_mem _ (List.mem_append_left _ hp)))
@@ -93,6 +144,28 @@ theorem Scalar.symbolic_correct (e : Scalar width) (env : ScalarEnv width)
     · simp [Scalar.eval, el, er, fits]
     · rw [BitVec.toNat_add, Nat.mod_eq_of_lt fits, hl, hr]
       rfl
+  | addSat lhs rhs ihL ihR =>
+    obtain ⟨l, el, hl⟩ := ihL (fun p hp => bounds p (List.mem_append_left _ hp))
+    obtain ⟨r, er, hr⟩ := ihR (fun p hp => bounds p (List.mem_append_right _ hp))
+    refine ⟨BitVec.ofNat width.bits (Nat.min (l.toNat + r.toNat) (2 ^ width.bits - 1)), ?_, ?_⟩
+    · simp [Scalar.eval, el, er]
+    · simp only [BitVec.toNat_ofNat, Scalar.symbolic, LawExpr.eval, ← hl, ← hr]
+      have hPowPos : 0 < 2 ^ width.bits := Nat.pow_pos (by decide : 0 < 2)
+      exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.min_le_right ..) (Nat.sub_lt hPowPos (by decide)))
+  | minVal lhs rhs ihL ihR =>
+    obtain ⟨l, el, hl⟩ := ihL (fun p hp => bounds p (List.mem_append_left _ hp))
+    obtain ⟨r, er, hr⟩ := ihR (fun p hp => bounds p (List.mem_append_right _ hp))
+    refine ⟨BitVec.ofNat width.bits (Nat.min l.toNat r.toNat), ?_, ?_⟩
+    · simp [Scalar.eval, el, er]
+    · simp only [BitVec.toNat_ofNat, Scalar.symbolic, LawExpr.eval, ← hl, ← hr]
+      exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.min_le_left ..) l.isLt)
+  | maxVal lhs rhs ihL ihR =>
+    obtain ⟨l, el, hl⟩ := ihL (fun p hp => bounds p (List.mem_append_left _ hp))
+    obtain ⟨r, er, hr⟩ := ihR (fun p hp => bounds p (List.mem_append_right _ hp))
+    refine ⟨BitVec.ofNat width.bits (Nat.max l.toNat r.toNat), ?_, ?_⟩
+    · simp [Scalar.eval, el, er]
+    · simp only [BitVec.toNat_ofNat, Scalar.symbolic, LawExpr.eval, ← hl, ← hr]
+      exact Nat.mod_eq_of_lt (Nat.max_lt.mpr ⟨l.isLt, r.isLt⟩)
 
 def Scalar.check (e : Scalar width) (facts : List LawProp) : Bool :=
   e.obligations.all (provePoint facts)

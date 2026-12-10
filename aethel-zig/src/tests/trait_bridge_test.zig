@@ -404,3 +404,34 @@ test "6. offline Cargo crate staticlib compilation and @external(rust) instance 
     );
     try std.testing.expect(std.mem.startsWith(u8, bytes, "!<arch>\n"));
 }
+
+test "generic comparisons dispatch through Eq and Ord witnesses" {
+    const source: [:0]const u8 =
+        \\type Ordering { Lt Eq Gt }
+        \\trait Eq(a) { fn eq(x: a, y: a) -> bool }
+        \\trait Ord(a) <= Eq(a) { fn compare(x: a, y: a) -> Ordering }
+        \\fn equal(x: a, y: a) -> bool with Eq(a) { x == y }
+        \\fn unequal(x: a, y: a) -> bool with Ord(a) { x != y }
+        \\fn ordered(x: a, y: a) -> bool with Ord(a) {
+        \\  x < y || x <= y || x > y || x >= y
+        \\}
+    ;
+    var result = try checkAndEmitAll(source);
+    defer {
+        result.checked.deinit();
+        result.tree.deinit();
+        std.testing.allocator.free(result.mir_txt);
+        std.testing.allocator.free(result.zig_txt);
+        std.testing.allocator.free(result.rust_txt);
+    }
+    try std.testing.expectEqual(@as(usize, 6), result.checked.call_trait_resolutions.count());
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, result.zig_txt, ".compare("));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.zig_txt, "__W_0.eq("));
+}
+
+test "generic ordering requires an Ord constraint" {
+    try expectSemaError(
+        \\trait Eq(a) { fn eq(x: a, y: a) -> bool }
+        \\fn ordered(x: a, y: a) -> bool with Eq(a) { x < y }
+    , .type_mismatch);
+}

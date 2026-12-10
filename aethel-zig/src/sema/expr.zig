@@ -189,6 +189,9 @@ pub fn checkConstsAndFunctions(self: *Analyzer) std.mem.Allocator.Error!void {
 
 pub fn checkFunction(self: *Analyzer, span: ast.Span, fd: ast.Decl.Kind) std.mem.Allocator.Error!void {
     const f = fd.fn_decl;
+    if (f.contracts.len > 0) {
+        self.addError(.proof_admission_required, span, "function contracts require typed Lean package admission");
+    }
     const local_name = f.name.slice(self.source);
     const fsig_idx = self.findFnInModule(self.current_module_id, local_name) orelse self.findFnIndex(local_name) orelse return;
     const fname = self.fn_sigs.items[fsig_idx].name;
@@ -855,6 +858,9 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
             }
         },
         .while_stmt => |ws| {
+            if (ws.invariants.len > 0) {
+                self.addError(.proof_admission_required, ws.span, "loop invariants require typed Lean package admission");
+            }
             forgetKnownVariants(self);
             defer forgetKnownVariants(self);
             _ = try self.checkExpr(ws.cond, null);
@@ -923,6 +929,9 @@ pub fn checkStmt(self: *Analyzer, stmt: *const ast.Stmt) std.mem.Allocator.Error
             try self.applyBranchGuard(ws.cond, false);
         },
         .for_stmt => |fs| {
+            if (fs.invariants.len > 0) {
+                self.addError(.proof_admission_required, fs.span, "loop invariants require typed Lean package admission");
+            }
             forgetKnownVariants(self);
             defer forgetKnownVariants(self);
             const iter_res = try self.checkExpr(fs.iter, null);
@@ -1653,6 +1662,24 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
         .string_lit => return .{ .ty = try self.allocTy(.string), .range = null },
         .bool_lit => return .{ .ty = try self.allocTy(.bool), .range = null },
         .placeholder => return .{ .ty = try self.allocTy(.err), .range = null },
+        .forall_expr => |fe| {
+            const lo_res = try self.checkExpr(fe.lo, null);
+            _ = try self.checkExpr(fe.hi, lo_res.ty);
+            try self.pushScope();
+            defer self.popScope();
+            try self.scopes.append(self.alloc, .{
+                .name = fe.var_name.slice(self.source),
+                .ty = lo_res.ty,
+                .mutable = false,
+                .moved = false,
+                .range = null,
+                .authorized_paths = null,
+                .decl_span = fe.var_name,
+            });
+            const bool_ty = try self.allocTy(.bool);
+            _ = try self.checkExpr(fe.body, bool_ty);
+            return .{ .ty = bool_ty, .range = null };
+        },
         .ident => |sp| {
             const name = sp.slice(self.source);
             if (self.lookupVar(name)) |vb| {
@@ -1841,7 +1868,17 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 rr = try self.checkExpr(b.right, r_hint);
             }
             switch (b.op) {
-                .eq, .ne, .lt, .le, .gt, .ge, .range, .range_eq, .sub_sat => {
+                .eq, .ne, .lt, .le, .gt, .ge => {
+                    // Trait and top-level laws use logical equality in the law checker.
+                    if (self.current_fn_ret != null and (lr.ty.* == .type_var or rr.ty.* == .type_var)) {
+                        try resolveGenericComparison(self, expr, b.span, b.op, lr.ty, rr.ty);
+                        return .{ .ty = try self.allocTy(.bool), .range = null };
+                    }
+                    const left = try self.readIntegerOperand(b.left, lr);
+                    const right = try self.readIntegerOperand(b.right, rr);
+                    return try self.combineBinary(b.span, b.op, left, right, expected);
+                },
+                .range, .range_eq, .sub_sat => {
                     const left = try self.readIntegerOperand(b.left, lr);
                     const right = try self.readIntegerOperand(b.right, rr);
                     return try self.combineBinary(b.span, b.op, left, right, expected);
@@ -1855,21 +1892,6 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 if (try self.resolveNumericOpTrait(expr, b.span, b.op, lr.ty)) |_| {
                     return .{ .ty = lr.ty, .range = null };
                 }
-            }
-            if ((b.op == .eq or b.op == .ne) and isTraitDispatchableScalarTarget(lr.ty)) {
-                if (!lr.ty.eql(rr.ty.*)) {
-                    self.addError(.type_mismatch, b.span, "equality operand types do not match");
-                }
-                if (self.resolveVisibleTraitIndex("Eq", b.span)) |eq_tidx| {
-                    if (self.resolveTraitWitness(eq_tidx, &.{lr.ty}, &.{null}, b.span, false)) |w| {
-                        try self.call_trait_resolutions.put(self.alloc, expr, .{
-                            .kind = .{ .trait_method = .{ .method_name = "eq", .witness = w } },
-                            .witnesses = &.{},
-                            .type_args = &.{},
-                        });
-                    }
-                }
-                return .{ .ty = try self.allocTy(.bool), .range = null };
             }
             return try self.combineBinary(b.span, b.op, lr, rr, expected);
         },
@@ -3639,6 +3661,22 @@ pub fn resolveStdNsForCall(self: *Analyzer, callee: *const ast.Expr) ?struct { n
 }
 
 
+fn rejectScopedKeyDictionary(self: *Analyzer, span: ast.Span, key: *const Ty, dictionary: []const u8) void {
+    if (self.active_using_stack.items.len == 0) return;
+    const hash_trait = self.findTraitIndex("mod__std_cmp__Hash") orelse return;
+    for (self.active_using_stack.items) |scope| {
+        for (scope) |inst| {
+            var subst: std.StringHashMapUnmanaged(*const Ty) = .empty;
+            if (self.instanceMatchesRequirement(inst, hash_trait, &.{key}, &.{null}, &subst)) {
+                if (!std.mem.eql(u8, self.instance_defs.items[inst].name, dictionary)) {
+                    self.addError(.type_mismatch, span, "scoped Hash selection must match the instance named in the Map or Set type");
+                }
+                return;
+            }
+        }
+    }
+}
+
 pub fn tryCheckStdIntrinsicCall(
     self: *Analyzer,
     call_expr: *const ast.Expr,
@@ -3856,6 +3894,7 @@ pub fn tryCheckStdIntrinsicCall(
                 }
                 if (is_cap) _ = try self.checkExpr(args[0].value, null);
                 if (expected != null and expected.?.* == .map) {
+                    rejectScopedKeyDictionary(self, span, expected.?.map.key_ty, expected.?.map.key_dictionary);
                     try self.std_intrinsic_calls.put(self.alloc, call_expr, .{
                         .kind = if (is_cap) .map_with_capacity else .map_new,
                         .container_ty = expected.?,
@@ -3935,6 +3974,7 @@ pub fn tryCheckStdIntrinsicCall(
                 }
                 if (is_cap) _ = try self.checkExpr(args[0].value, null);
                 if (expected != null and expected.?.* == .set) {
+                    rejectScopedKeyDictionary(self, span, expected.?.set.elem_ty, expected.?.set.key_dictionary);
                     try self.std_intrinsic_calls.put(self.alloc, call_expr, .{
                         .kind = if (is_cap) .set_with_capacity else .set_new,
                         .container_ty = expected.?,
@@ -4999,6 +5039,61 @@ pub fn resolveNumeralFromInt(
     return target_ty;
 }
 
+
+fn resolveGenericComparison(
+    self: *Analyzer,
+    expr: *const ast.Expr,
+    span: ast.Span,
+    op: ast.BinaryOp,
+    left: *const Ty,
+    right: *const Ty,
+) std.mem.Allocator.Error!void {
+    if (!left.eql(right.*)) {
+        self.addError(.type_mismatch, span, "comparison operands must have the same generic type");
+        return;
+    }
+    const equality = op == .eq or op == .ne;
+    const trait_name = if (equality) "Eq" else "Ord";
+    const method_name = if (equality) "eq" else "compare";
+    const trait_idx = self.resolveVisibleTraitIndex(trait_name, span) orelse {
+        self.addError(.type_mismatch, span, if (equality)
+            "generic equality requires an Eq constraint"
+        else
+            "generic ordering requires an Ord constraint");
+        return;
+    };
+    const trait = self.trait_defs.items[trait_idx];
+    for (trait.methods) |method| {
+        if (!std.mem.eql(u8, method.name, method_name)) continue;
+        if (trait.params.len != 1 or trait.params[0].arity != 0 or method.params.len != 2 or
+            method.type_params.len != 0 or
+            method.params[0].* != .type_var or method.params[1].* != .type_var or
+            !std.mem.eql(u8, method.params[0].type_var, trait.params[0].name) or
+            !std.mem.eql(u8, method.params[1].type_var, trait.params[0].name) or
+            !(if (equality) method.ret.* == .bool else hasOrderingVariants(self, method.ret))) break;
+
+        const witness = self.resolveTraitWitness(trait_idx, &.{left}, &.{null}, span, true) orelse return;
+        try self.call_trait_resolutions.put(self.alloc, expr, .{
+            .kind = .{ .trait_method = .{ .method_name = method_name, .witness = witness } },
+            .witnesses = &.{},
+            .type_args = &.{},
+        });
+        return;
+    }
+    self.addError(.type_mismatch, span, "comparison trait has an invalid method signature");
+}
+
+fn hasOrderingVariants(self: *const Analyzer, ty: *const Ty) bool {
+    if (ty.* != .adt) return false;
+    const variants = self.adt_defs.items[ty.adt].variants;
+    if (variants.len != 3) return false;
+    for ([_][]const u8{ "Lt", "Eq", "Gt" }) |name| {
+        for (variants) |variant| {
+            if (variant.field_types.len == 0 and std.mem.eql(u8, variant.name, name)) break;
+        } else return false;
+    }
+    return true;
+}
 
 pub fn resolveNumericTraitByName(
     self: *Analyzer,

@@ -25,6 +25,7 @@ pub const Emitter = struct {
     checked: *const sema.CheckedModule,
     w: *Io.Writer,
     label_counter: usize = 0,
+    container_trace: bool = false,
     indent: usize = 0,
     current_fn_ret: ?*const sema.Ty = null,
     scope_vars: std.ArrayList(ScopeVar) = .empty,
@@ -160,8 +161,88 @@ pub const Emitter = struct {
         return span.slice(self.tree.source);
     }
 
+    fn emitKeyDictionaries(self: *Emitter) Io.Writer.Error!void {
+        try self.w.writeAll("fn aethelKeyDictionary(comptime K: type) type {\n");
+        var option: ?[]const u8 = null;
+        var result: ?[]const u8 = null;
+        for (self.checked.instances) |inst| {
+            const trait = self.checked.traits[inst.trait_idx];
+            if (!std.mem.eql(u8, trait.name, "mod__std_cmp__Hash") or !inst.is_default or
+                inst.target_tys.len != 1) continue;
+            if (std.mem.eql(u8, inst.name, "mod__std_cmp__hash_option")) option = inst.name;
+            if (std.mem.eql(u8, inst.name, "mod__std_cmp__hash_result")) result = inst.name;
+            if (inst.type_params.len != 0 or inst.hkt_params.len != 0 or inst.constraints.len != 0) continue;
+
+            try self.w.writeAll("    if (K == ");
+            try self.emitTy(inst.target_tys[0]);
+            try self.w.print(") return __Inst_{s};\n", .{inst.name});
+        }
+        if (option) |name| {
+            try self.w.writeAll(
+                \\    if (@typeInfo(K) == .optional) {
+                \\        const T = @typeInfo(K).optional.child;
+                \\        const Payload = aethelKeyDictionary(T);
+                \\        if (Payload != aethelStructuralKeyDictionary(T))
+                \\
+            );
+            try self.w.print("            return __Inst_{s}(T, Payload);\n    }}\n", .{name});
+        }
+        if (result) |name| {
+            try self.w.writeAll(
+                \\    if (@typeInfo(K) == .@"union" and @hasDecl(K, "aethel_result_payloads")) {
+                \\        const T, const E = K.aethel_result_payloads;
+                \\        const Ok = aethelKeyDictionary(T);
+                \\        const Err = aethelKeyDictionary(E);
+                \\        if (Ok != aethelStructuralKeyDictionary(T) and Err != aethelStructuralKeyDictionary(E))
+                \\
+            );
+            try self.w.print("            return __Inst_{s}(T, E, Ok, Err);\n    }}\n", .{name});
+        }
+        try self.w.writeAll(
+            \\    return aethelStructuralKeyDictionary(K);
+            \\}
+            \\fn aethelStructuralKeyDictionary(comptime K: type) type {
+            \\    return struct {
+            \\        fn hash(key: K) u64 { return aethelHashVal(key); }
+            \\        fn eq(left: K, right: K) bool { return aethelEqlVal(left, right); }
+            \\    };
+            \\}
+            \\
+        );
+    }
+
+    fn emitContainerTraceSupport(self: *Emitter) Io.Writer.Error!void {
+        try self.w.writeAll(
+            \\fn aethelTraceContainer(table: anytype, observation: ?u8) void {
+            \\    const Slot = struct { ctrl: u8, key: ?u8 = null, value: ?u8 = null };
+            \\    const slots = aethel_gpa.alloc(Slot, table.cap) catch @panic("trace allocation failed");
+            \\    defer aethel_gpa.free(slots);
+            \\    for (slots, 0..) |*slot, i| {
+            \\        const ctrl = table.ctrl.?[i];
+            \\        slot.* = .{ .ctrl = ctrl };
+            \\        if ((ctrl & 0x80) != 0) {
+            \\            slot.key = table.keys.?[i];
+            \\            slot.value = if (@hasField(@TypeOf(table), "vals")) table.vals.?[i] else 0;
+            \\        }
+            \\    }
+            \\    var buf: [4096]u8 = undefined;
+            \\    var out: std.Io.File.Writer = .init(.stdout(), aethel_io, &buf);
+            \\    const w = &out.interface;
+            \\    std.json.Stringify.value(.{
+            \\        .observation = observation,
+            \\        .snapshot = .{ .live = table.len, .used = table.used, .slots = slots },
+            \\    }, .{}, w) catch @panic("trace serialization failed");
+            \\    w.writeByte(10) catch @panic("trace write failed");
+            \\    w.flush() catch @panic("trace flush failed");
+            \\}
+            \\
+        );
+    }
+
     pub fn emitModule(self: *Emitter) Io.Writer.Error!void {
         try self.emitPreamble();
+        try self.emitKeyDictionaries();
+        if (self.container_trace) try self.emitContainerTraceSupport();
 
         // Top-level imports are module compile-time comments in single-file lowering.
         for (self.tree.module.decls) |decl| {
@@ -410,7 +491,7 @@ pub const Emitter = struct {
             \\}
             \\
             \\fn AethelResult(comptime T: type, comptime E: type) type {
-            \\    return union(enum) { Ok: T, Err: E };
+            \\    return union(enum) { Ok: T, Err: E, pub const aethel_result_payloads = .{ T, E }; };
             \\}
             \\
             \\fn AethelClosure(comptime FnPtr: type) type {
@@ -515,10 +596,10 @@ pub const Emitter = struct {
             \\            if (val) |inner| return aethelHashVal(inner) ^ 0x5555555555555555;
             \\            return 0xaaaaaaaaaaaaaaaa;
             \\        },
-            \\        .@"struct" => |si| {
+            \\        .@"struct" => {
             \\            var h: u64 = 0x243f6a8885a308d3;
-            \\            inline for (si.fields) |fld| {
-            \\                h = h *% 0x9e3779b185ebca87 +% aethelHashVal(@field(val, fld.name));
+            \\            inline for (comptime std.meta.fieldNames(T)) |name| {
+            \\                h = h *% 0x9e3779b185ebca87 +% aethelHashVal(@field(val, name));
             \\            }
             \\            return h;
             \\        },
@@ -545,9 +626,9 @@ pub const Emitter = struct {
             \\            }
             \\            return b == null;
             \\        },
-            \\        .@"struct" => |si| {
-            \\            inline for (si.fields) |fld| {
-            \\                if (!aethelEqlVal(@field(a, fld.name), @field(b, fld.name))) return false;
+            \\        .@"struct" => {
+            \\            inline for (comptime std.meta.fieldNames(T)) |name| {
+            \\                if (!aethelEqlVal(@field(a, name), @field(b, name))) return false;
             \\            }
             \\            return true;
             \\        },
@@ -776,6 +857,9 @@ pub const Emitter = struct {
             \\}
             \\
             \\fn AethelMap(comptime K: type, comptime V: type) type {
+            \\    return AethelMapWith(K, V, aethelKeyDictionary(K));
+            \\}
+            \\fn AethelMapWith(comptime K: type, comptime V: type, comptime KeyDictionary: type) type {
             \\    return struct {
             \\        ctrl: ?[*]align(64) u8 = null,
             \\        keys: ?[*]K = null,
@@ -812,7 +896,7 @@ pub const Emitter = struct {
             \\                for (0..self.cap) |i| {
             \\                    if ((oc[i] & 0x80) != 0) {
             \\                        const k = ok[i];
-            \\                        const h = aethelHashVal(k);
+            \\                        const h = KeyDictionary.hash(k);
             \\                        const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\                        var idx: usize = @intCast(h & mask);
             \\                        while (new_ctrl[idx] != 0) idx = (idx + 1) & mask;
@@ -845,7 +929,7 @@ pub const Emitter = struct {
             \\            const ks = self.keys.?;
             \\            const vs = self.vals.?;
             \\            const mask = self.cap - 1;
-            \\            const h = aethelHashVal(k);
+            \\            const h = KeyDictionary.hash(k);
             \\            const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\            var idx: usize = @intCast(h & mask);
             \\            var first_tomb: ?usize = null;
@@ -862,7 +946,7 @@ pub const Emitter = struct {
             \\                }
             \\                if (slot == 1) {
             \\                    if (first_tomb == null) first_tomb = idx;
-            \\                } else if (slot == h2 and aethelEqlVal(ks[idx], k)) {
+            \\                } else if (slot == h2 and KeyDictionary.eq(ks[idx], k)) {
             \\                    const prev = vs[idx];
             \\                    vs[idx] = v;
             \\                    return prev;
@@ -881,13 +965,13 @@ pub const Emitter = struct {
             \\            const ks = self.keys orelse return null;
             \\            const vs = self.vals orelse return null;
             \\            const mask = self.cap - 1;
-            \\            const h = aethelHashVal(k);
+            \\            const h = KeyDictionary.hash(k);
             \\            const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\            var idx: usize = @intCast(h & mask);
             \\            while (true) {
             \\                const slot = c[idx];
             \\                if (slot == 0) return null;
-            \\                if (slot == h2 and aethelEqlVal(ks[idx], k)) return vs[idx];
+            \\                if (slot == h2 and KeyDictionary.eq(ks[idx], k)) return vs[idx];
             \\                idx = (idx + 1) & mask;
             \\            }
             \\        }
@@ -902,13 +986,13 @@ pub const Emitter = struct {
             \\            const ks = self.keys orelse return null;
             \\            const vs = self.vals orelse return null;
             \\            const mask = self.cap - 1;
-            \\            const h = aethelHashVal(k);
+            \\            const h = KeyDictionary.hash(k);
             \\            const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\            var idx: usize = @intCast(h & mask);
             \\            while (true) {
             \\                const slot = c[idx];
             \\                if (slot == 0) return null;
-            \\                if (slot == h2 and aethelEqlVal(ks[idx], k)) {
+            \\                if (slot == h2 and KeyDictionary.eq(ks[idx], k)) {
             \\                    c[idx] = 1;
             \\                    self.len -= 1;
             \\                    return vs[idx];
@@ -936,6 +1020,9 @@ pub const Emitter = struct {
             \\}
             \\
             \\fn AethelSet(comptime K: type) type {
+            \\    return AethelSetWith(K, aethelKeyDictionary(K));
+            \\}
+            \\fn AethelSetWith(comptime K: type, comptime KeyDictionary: type) type {
             \\    return struct {
             \\        ctrl: ?[*]align(64) u8 = null,
             \\        keys: ?[*]K = null,
@@ -969,7 +1056,7 @@ pub const Emitter = struct {
             \\                for (0..self.cap) |i| {
             \\                    if ((oc[i] & 0x80) != 0) {
             \\                        const k = ok[i];
-            \\                        const h = aethelHashVal(k);
+            \\                        const h = KeyDictionary.hash(k);
             \\                        const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\                        var idx: usize = @intCast(h & mask);
             \\                        while (new_ctrl[idx] != 0) idx = (idx + 1) & mask;
@@ -998,7 +1085,7 @@ pub const Emitter = struct {
             \\            const c = self.ctrl.?;
             \\            const ks = self.keys.?;
             \\            const mask = self.cap - 1;
-            \\            const h = aethelHashVal(k);
+            \\            const h = KeyDictionary.hash(k);
             \\            const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\            var idx: usize = @intCast(h & mask);
             \\            var first_tomb: ?usize = null;
@@ -1014,7 +1101,7 @@ pub const Emitter = struct {
             \\                }
             \\                if (slot == 1) {
             \\                    if (first_tomb == null) first_tomb = idx;
-            \\                } else if (slot == h2 and aethelEqlVal(ks[idx], k)) {
+            \\                } else if (slot == h2 and KeyDictionary.eq(ks[idx], k)) {
             \\                    return false;
             \\                }
             \\                idx = (idx + 1) & mask;
@@ -1026,13 +1113,13 @@ pub const Emitter = struct {
             \\            const c = self.ctrl orelse return false;
             \\            const ks = self.keys orelse return false;
             \\            const mask = self.cap - 1;
-            \\            const h = aethelHashVal(k);
+            \\            const h = KeyDictionary.hash(k);
             \\            const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\            var idx: usize = @intCast(h & mask);
             \\            while (true) {
             \\                const slot = c[idx];
             \\                if (slot == 0) return false;
-            \\                if (slot == h2 and aethelEqlVal(ks[idx], k)) return true;
+            \\                if (slot == h2 and KeyDictionary.eq(ks[idx], k)) return true;
             \\                idx = (idx + 1) & mask;
             \\            }
             \\        }
@@ -1042,13 +1129,13 @@ pub const Emitter = struct {
             \\            const c = self.ctrl orelse return false;
             \\            const ks = self.keys orelse return false;
             \\            const mask = self.cap - 1;
-            \\            const h = aethelHashVal(k);
+            \\            const h = KeyDictionary.hash(k);
             \\            const h2: u8 = @as(u8, @truncate((h >> 57) & 0x7F)) | 0x80;
             \\            var idx: usize = @intCast(h & mask);
             \\            while (true) {
             \\                const slot = c[idx];
             \\                if (slot == 0) return false;
-            \\                if (slot == h2 and aethelEqlVal(ks[idx], k)) {
+            \\                if (slot == h2 and KeyDictionary.eq(ks[idx], k)) {
             \\                    c[idx] = 1;
             \\                    self.len -= 1;
             \\                    return true;

@@ -1,0 +1,20 @@
+import std/cmp.{Hash}
+import std/map as map
+import std/set as set
+
+instance all_keys: Hash(u8) {
+  fn eq(x: u8, y: u8) -> bool { true }
+  fn hash(x: u8) -> u64 { 0 }
+}
+
+fn new_entries() -> Map(u8, u8, all_keys) {
+  map.new() using all_keys
+}
+
+fn main() -> u8 {
+  let mut entries = new_entries()
+  let mut seen: Set(u8, all_keys) = set.with_capacity(1) using all_keys
+  map.put(entries, 2, 37)
+  let _ = set.insert(seen, 2)
+  if map.contains(entries, 9) && set.contains(seen, 9) { 37 } else { 1 }
+}

@@ -309,6 +309,13 @@ pub const Analyzer = struct {
     utf8_rust_strs: []const rust_lift.Utf8VerifiedStrSpec = &.{},
     trait_defs: std.ArrayList(TraitDef) = .empty,
     instance_defs: std.ArrayList(InstanceDef) = .empty,
+    container_dictionary_checks: std.ArrayList(struct {
+        name: []const u8,
+        key: *const Ty,
+        span: ast.Span,
+    }) = .empty,
+    container_dictionaries: std.ArrayList(types.ContainerDictionary) = .empty,
+    trait_resolution_depth: usize = 0,
     foreign_contracts: std.ArrayList(ForeignContract) = .empty,
     type_decl_params: std.AutoHashMapUnmanaged(usize, []const []const u8) = .empty,
     call_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Expr, CallTraitResolution) = .empty,
@@ -1017,12 +1024,12 @@ pub const Analyzer = struct {
                 return try self.unifyType(fv.elem_ty, actual.vec.elem_ty, subst);
             },
             .map => |fm| {
-                if (actual.* != .map) return false;
+                if (actual.* != .map or !std.mem.eql(u8, fm.key_dictionary, actual.map.key_dictionary)) return false;
                 return (try self.unifyType(fm.key_ty, actual.map.key_ty, subst)) and
                     (try self.unifyType(fm.val_ty, actual.map.val_ty, subst));
             },
             .set => |fs| {
-                if (actual.* != .set) return false;
+                if (actual.* != .set or !std.mem.eql(u8, fs.key_dictionary, actual.set.key_dictionary)) return false;
                 return try self.unifyType(fs.elem_ty, actual.set.elem_ty, subst);
             },
             .deque => |fd| {
@@ -1152,11 +1159,12 @@ pub const Analyzer = struct {
                 return if (sk == m.key_ty and sv == m.val_ty) ty else try self.allocTy(.{ .map = .{
                     .key_ty = sk,
                     .val_ty = sv,
+                    .key_dictionary = m.key_dictionary,
                 } });
             },
             .set => |s| {
                 const sub = try self.substituteType(s.elem_ty, subst);
-                return if (sub == s.elem_ty) ty else try self.allocTy(.{ .set = .{ .elem_ty = sub } });
+                return if (sub == s.elem_ty) ty else try self.allocTy(.{ .set = .{ .elem_ty = sub, .key_dictionary = s.key_dictionary } });
             },
             .deque => |d| {
                 const sub = try self.substituteType(d.elem_ty, subst);
@@ -1619,6 +1627,68 @@ pub const Analyzer = struct {
         }
     }
 
+    fn resolveContainerDictionary(self: *Analyzer, args: []const *const ast.TypeExpr, index: usize, key: *const Ty, span: ast.Span) std.mem.Allocator.Error![]const u8 {
+        if (args.len == index) return "";
+        if (args.len != index + 1) {
+            self.addError(.type_mismatch, span, "invalid container type argument count");
+            return "";
+        }
+        const argument = args[index];
+        const path: []const ast.Span = switch (argument.*) {
+            .type_var => |v| &.{v.name},
+            .named => |n| if (n.args.len == 0) n.path else &.{},
+            else => &.{},
+        };
+        if (path.len == 0 or path.len > 2) {
+            self.addError(.type_mismatch, span, "expected a named Hash instance as the last container type argument");
+            return "";
+        }
+        const local = path[path.len - 1].slice(self.source);
+        var module_id = self.current_module_id;
+        if (path.len == 2) {
+            module_id = self.resolveImportedModule(module_id, path[0].slice(self.source)) orelse {
+                self.addError(.unknown_ident, span, "unknown module for container Hash instance");
+                return "";
+            };
+        } else {
+            for (self.module.decls) |decl| {
+                if (self.moduleIdOfSpan(decl.span) != module_id or decl.kind != .instance_decl) continue;
+                if (decl.kind.instance_decl.name) |name| {
+                    if (std.mem.eql(u8, name.slice(self.source), local)) break;
+                }
+            } else module_id = self.memberImportTarget(module_id, local) orelse module_id;
+        }
+        const name = try self.canonicalName(module_id, local, false);
+        try self.container_dictionary_checks.append(self.alloc, .{ .name = name, .key = key, .span = span });
+        return name;
+    }
+
+    pub fn checkContainerDictionaries(self: *Analyzer) std.mem.Allocator.Error!void {
+        for (self.container_dictionary_checks.items) |check| {
+            const index = for (self.instance_defs.items, 0..) |instance, index| {
+                if (std.mem.eql(u8, instance.name, check.name)) break index;
+            } else {
+                self.addError(.unknown_ident, check.span, "unknown container Hash instance");
+                continue;
+            };
+            const instance = self.instance_defs.items[index];
+            if (instance.module_id != self.moduleIdOfSpan(check.span) and !instance.is_pub) {
+                self.addError(.visibility_error, check.span, "container Hash instance is private");
+                continue;
+            }
+            var subst: std.StringHashMapUnmanaged(*const Ty) = .empty;
+            if (!std.mem.eql(u8, self.trait_defs.items[instance.trait_idx].name, "mod__std_cmp__Hash") or
+                instance.hkt_params.len != 0 or containsUnresolvedTypeVar(check.key, &subst) or
+                !self.instanceMatchesRequirement(index, instance.trait_idx, &.{check.key}, &.{null}, &subst))
+            {
+                self.addError(.type_mismatch, check.span, "container Hash instance must match the fully applied key type");
+                continue;
+            }
+            const witness = self.instantiateConstraintWitness(index, &subst, check.span, true) orelse continue;
+            try self.container_dictionaries.append(self.alloc, .{ .name = check.name, .key = check.key, .witness = witness });
+        }
+    }
+
     pub fn recordOfType(ty: *const Ty) ?usize {
         return switch (ty.*) {
             .record => |idx| idx,
@@ -1841,6 +1911,7 @@ pub const Analyzer = struct {
                     return try self.allocTy(.{ .map = .{
                         .key_ty = key_ty,
                         .val_ty = val_ty,
+                        .key_dictionary = try self.resolveContainerDictionary(n.args, 2, key_ty, n.span),
                     } });
                 }
                 if (std.mem.eql(u8, head_name, "Set")) {
@@ -1850,6 +1921,7 @@ pub const Analyzer = struct {
                     }
                     return try self.allocTy(.{ .set = .{
                         .elem_ty = elem,
+                        .key_dictionary = try self.resolveContainerDictionary(n.args, 1, elem, n.span),
                     } });
                 }
                 if (std.mem.eql(u8, head_name, "Deque")) {

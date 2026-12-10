@@ -1,0 +1,22 @@
+import std/cmp.{Hash}
+import std/map as map
+import std/set as set
+
+type Key { group: u8, detail: u8 }
+
+default instance by_group: Hash(Key) {
+  fn eq(x: Key, y: Key) -> bool { x.group == y.group }
+  fn hash(x: Key) -> u64 { x.group as u64 }
+}
+
+fn main() -> u8 {
+  let mut entries: Map(Option(Result(Key, bool)), u8) = map.new()
+  let mut seen: Set(Option(Result(Key, bool))) = set.new()
+  let stored: Result(Key, bool) = Ok(Key { group: 2, detail: 0 })
+  let equivalent: Result(Key, bool) = Ok(Key { group: 2, detail: 1 })
+  let other: Result(Key, bool) = Err(false)
+  map.put(entries, Some(stored), 37)
+  let _ = set.insert(seen, Some(stored))
+  if map.contains(entries, Some(equivalent)) && set.contains(seen, Some(equivalent)) &&
+     !map.contains(entries, Some(other)) && !set.contains(seen, Some(other)) { 37 } else { 1 }
+}

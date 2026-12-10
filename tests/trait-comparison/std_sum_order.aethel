@@ -1,0 +1,19 @@
+import std/cmp as cmp
+
+fn lower(x: a, y: a) -> bool with cmp.Ord(a) { x < y }
+fn same(x: a, y: a) -> bool with cmp.Eq(a) { x == y }
+
+fn main() -> u8 {
+  let absent: Option(u8) = None
+  let small: Option(u8) = Some(2 as u8)
+  let large: Option(u8) = Some(9 as u8)
+  let err_small: Result(u8, bool) = Err(false)
+  let err_large: Result(u8, bool) = Err(true)
+  let ok_small: Result(u8, bool) = Ok(2 as u8)
+  let ok_large: Result(u8, bool) = Ok(9 as u8)
+  if same(absent, absent) && !same(absent, small) &&
+     same(ok_small, ok_small) && !same(ok_small, err_small) &&
+     lower(absent, small) && lower(small, large) &&
+     lower(err_small, err_large) && lower(err_large, ok_small) &&
+     lower(ok_small, ok_large) { 37 } else { 1 }
+}

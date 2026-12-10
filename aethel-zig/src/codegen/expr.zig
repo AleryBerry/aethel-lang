@@ -1110,6 +1110,7 @@ pub fn emitExpr(self: *Emitter, expr: *const ast.Expr) Io.Writer.Error!void {
             try self.emitIdent(name);
         },
         .placeholder => try self.w.writeAll("{}"),
+        .forall_expr => try self.w.writeAll("true"),
         .unary => |u| {
             if (u.op == .neg) {
                 if (self.checked.numeral_trait_resolutions.get(expr)) |w| {
@@ -1996,21 +1997,28 @@ pub fn emitBinary(self: *Emitter, full_expr: *const ast.Expr, b: anytype) Io.Wri
             try self.w.writeByte(')');
         },
         .eq, .ne, .lt, .le, .gt, .ge => {
-            if (b.op == .eq or b.op == .ne) {
-                if (self.checked.call_trait_resolutions.get(full_expr)) |tres| {
-                    if (tres.kind == .trait_method) {
-                        if (b.op == .ne) try self.w.writeAll("(!(");
-                        try self.emitWitnessExpr(tres.kind.trait_method.witness);
-                        try self.w.writeByte('.');
-                        try self.emitIdent(tres.kind.trait_method.method_name);
-                        try self.w.writeByte('(');
-                        try self.emitExpr(b.left);
-                        try self.w.writeAll(", ");
-                        try self.emitExpr(b.right);
-                        try self.w.writeByte(')');
-                        if (b.op == .ne) try self.w.writeAll("))");
-                        return;
-                    }
+            if (self.checked.call_trait_resolutions.get(full_expr)) |tres| {
+                if (tres.kind == .trait_method) {
+                    const ordering_cases: ?[]const u8 = switch (b.op) {
+                        .lt => ".Lt => true, else => false",
+                        .le => ".Gt => false, else => true",
+                        .gt => ".Gt => true, else => false",
+                        .ge => ".Lt => false, else => true",
+                        else => null,
+                    };
+                    if (ordering_cases != null) try self.w.writeAll("(switch (");
+                    if (b.op == .ne) try self.w.writeAll("(!(");
+                    try self.emitWitnessExpr(tres.kind.trait_method.witness);
+                    try self.w.writeByte('.');
+                    try self.emitIdent(tres.kind.trait_method.method_name);
+                    try self.w.writeByte('(');
+                    try self.emitExpr(b.left);
+                    try self.w.writeAll(", ");
+                    try self.emitExpr(b.right);
+                    try self.w.writeByte(')');
+                    if (b.op == .ne) try self.w.writeAll("))");
+                    if (ordering_cases) |cases| try self.w.print(") {{ {s} }})", .{cases});
+                    return;
                 }
             }
             const lt = self.checked.exprType(b.left);

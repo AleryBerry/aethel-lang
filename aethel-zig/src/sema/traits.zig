@@ -498,6 +498,13 @@ pub fn resolveTraitWitness(
     span: ast.Span,
     emit_error: bool,
 ) ?ResolvedWitness {
+    if (self.trait_resolution_depth >= 128) {
+        if (emit_error) self.addError(.type_mismatch, span, "trait resolution exceeded its recursion limit");
+        return null;
+    }
+    self.trait_resolution_depth += 1;
+    defer self.trait_resolution_depth -= 1;
+
     // 1. Explicit `using` overrides in lexical stack (supports direct + supertrait forgetful functor).
     var ui = self.active_using_stack.items.len;
     while (ui > 0) {

@@ -1,0 +1,27 @@
+import std/cmp.{Hash}
+import std/map as map
+import std/set as set
+
+type Key { group: u8, detail: u8 }
+
+default instance by_group: Hash(Key) {
+  fn eq(x: Key, y: Key) -> bool { x.group == y.group }
+  fn hash(x: Key) -> u64 { 0 }
+}
+
+fn main() -> u8 {
+  let mut entries: Map(Key, u8) = map.with_capacity(1)
+  let mut seen: Set(Key) = set.new()
+  for i in 0..10 {
+    let key = Key { group: i as u8, detail: 0 }
+    map.put(entries, key, i as u8)
+    let _ = set.insert(seen, key)
+  }
+  let same_group = Key { group: 7, detail: 99 }
+  let absent = Key { group: 10, detail: 0 }
+  let hit = map.contains(entries, same_group) && set.contains(seen, same_group)
+  let miss = !map.contains(entries, absent) && !set.contains(seen, absent)
+  let _ = map.remove(entries, same_group)
+  let _ = set.remove(seen, same_group)
+  if hit && miss && map.len(entries) == 9 && set.len(seen) == 9 { 37 } else { 1 }
+}

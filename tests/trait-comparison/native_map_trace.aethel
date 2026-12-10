@@ -1,0 +1,19 @@
+import std/map as map;
+import std/cmp as cmp;
+
+fn main() -> u8 {
+  let mut entries: Map(u8, u8) = map.new();
+  let _ = map.insert(entries, 0, 37);
+  let _ = map.insert(entries, 8, 41);
+  let _ = map.insert(entries, 16, 42);
+  let _ = map.insert(entries, 24, 43);
+  let _ = map.insert(entries, 32, 44);
+  let _ = map.insert(entries, 40, 45);
+  let _ = map.insert(entries, 48, 46);
+  let _ = map.insert(entries, 56, 47);
+  let _ = map.remove(entries, 0);
+  let _ = map.get(entries, 16);
+  let _ = map.insert(entries, 64, 48);
+  let _ = map.get(entries, 0);
+  0
+}

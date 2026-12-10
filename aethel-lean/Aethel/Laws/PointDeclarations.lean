@@ -20,76 +20,255 @@ private def isParameterName (name : String) : Bool :=
   name.toList.head?.any (fun c => c.isAlpha || c == '_') &&
     name.toList.all (fun c => c.isAlphanum || c == '_')
 
-def parseParameters : Nat → List String → Except String (List Parameter)
+structure RecordType where
+  name : String
+  fields : List Parameter
+  deriving BEq, Repr
+
+def parseParametersWithRecords (records : List RecordType) :
+    Nat → List String → Except String (List Parameter)
   | _, [")"] => .ok []
   | fuel + 1, name :: ":" :: ty :: "," :: tail => do
     unless isParameterName name do throw "invalid law parameter name"
-    let width ← parseWidth ty
-    return ⟨name, width⟩ :: (← parseParameters fuel tail)
+    match parseWidth ty with
+    | .ok width =>
+      return ⟨name, width⟩ :: (← parseParametersWithRecords records fuel tail)
+    | .error err =>
+      if let some recTy := records.find? (·.name == ty) then
+        let flat := recTy.fields.map fun f => ⟨s!"{name}.{f.name}", f.width⟩
+        return flat ++ (← parseParametersWithRecords records fuel tail)
+      else
+        throw err
   | _ + 1, [name, ":", ty, ")"] => do
     unless isParameterName name do throw "invalid law parameter name"
-    return [⟨name, ← parseWidth ty⟩]
+    match parseWidth ty with
+    | .ok width => return [⟨name, width⟩]
+    | .error err =>
+      if let some recTy := records.find? (·.name == ty) then
+        return recTy.fields.map fun f => ⟨s!"{name}.{f.name}", f.width⟩
+      else
+        throw err
   | _, _ => .error "expected typed scalar law parameters"
+
+def parseParameters : Nat → List String → Except String (List Parameter) :=
+  parseParametersWithRecords []
 
 private def lookupParameter (params : List Parameter) (name : String) :
     Option (Nat × Width) :=
   (params.zipIdx.find? (fun p => p.1.name == name)).map (fun p => (p.2, p.1.width))
 
+private def normalizeFieldAndOldTokens (params : List Parameter) : List String → List String
+  | [] => []
+  | "old" :: "(" :: r :: "." :: f :: ")" :: rest =>
+    let oldName := s!"__old_{r}.{f}"
+    let tok := if (lookupParameter params oldName).isSome then oldName else s!"{r}.{f}"
+    tok :: normalizeFieldAndOldTokens params rest
+  | "old" :: "(" :: x :: ")" :: rest =>
+    let oldName := s!"__old_{x}"
+    let tok := if (lookupParameter params oldName).isSome then oldName else x
+    tok :: normalizeFieldAndOldTokens params rest
+  | r :: "." :: f :: rest =>
+    if (lookupParameter params s!"{r}.{f}").isSome then
+      s!"{r}.{f}" :: normalizeFieldAndOldTokens params rest
+    else
+      r :: "." :: normalizeFieldAndOldTokens params (f :: rest)
+  | tok :: rest => tok :: normalizeFieldAndOldTokens params rest
+
 /-- The expected width is inferred from parameter references in the comparison.
     Literal-only comparisons default to u32. -/
 def comparisonWidth (params : List Parameter) (tokens : List String) : Except String Width := do
+  let tokens := normalizeFieldAndOldTokens params tokens
   let widths := tokens.filterMap (fun t => (lookupParameter params t).map Prod.snd)
   let width := widths.headD .u32
   unless widths.all (· == width) do throw "mixed scalar widths in law comparison"
   return width
 
-private def parseAtom (params : List Parameter) (width : Width) (token : String) :
-    Except String (Scalar width) := do
-  if let some (id, actual) := lookupParameter params token then
-    unless actual == width do throw "law operand width mismatch"
-    return .local id
-  if let some value := token.toNat? then
-    unless value < 2 ^ width.bits do throw "law literal exceeds its scalar width"
-    return .literal (BitVec.ofNat width.bits value)
-  throw s!"unknown law operand '{token}'"
+private def findMatchingParen (fuel : Nat) (depth : Nat) : List String → Option (List String × List String)
+  | [] => none
+  | "(" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 =>
+      (findMatchingParen f (depth + 1) rest).map fun (inside, after) => ("(" :: inside, after)
+  | ")" :: rest =>
+    if depth == 0 then some ([], rest)
+    else match fuel with
+      | 0 => none
+      | f + 1 =>
+        (findMatchingParen f (depth - 1) rest).map fun (inside, after) => (")" :: inside, after)
+  | tok :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 =>
+      (findMatchingParen f depth rest).map fun (inside, after) => (tok :: inside, after)
 
-private def parseScalarTail (params : List Parameter) (width : Width) :
-    Nat → Scalar width → List String → Except String (Scalar width)
-  | _, lhs, [] => .ok lhs
-  | fuel + 1, lhs, op :: rhs :: tail => do
-    let value ← parseAtom params width rhs
-    match op with
-    | "-|" => parseScalarTail params width fuel (.subSat lhs value) tail
-    | "+" => parseScalarTail params width fuel (.add lhs value) tail
-    | _ => throw s!"unsupported law operator '{op}'"
-  | _, _, _ => .error "expected scalar law expression"
+private def splitTopComma (fuel depth : Nat) : List String → Option (List String × List String)
+  | [] => none
+  | "(" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopComma f (depth + 1) rest).map fun (l, r) => ("(" :: l, r)
+  | ")" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopComma f (depth - 1) rest).map fun (l, r) => (")" :: l, r)
+  | "," :: rest =>
+    if depth == 0 then some ([], rest)
+    else match fuel with
+      | 0 => none
+      | f + 1 => (splitTopComma f depth rest).map fun (l, r) => ("," :: l, r)
+  | tok :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopComma f depth rest).map fun (l, r) => (tok :: l, r)
+
+private def parseScalarFuel (params : List Parameter) (width : Width) :
+    Nat → List String → Except String (Scalar width)
+  | 0, _ => .error "scalar expression exceeds parser budget"
+  | fuel + 1, tokens => do
+    let parseAtomAndRest : List String → Except String (Scalar width × List String)
+      | [] => throw "expected law operand"
+      | "(" :: rest => do
+        let some (inside, after) := findMatchingParen (rest.length + 1) 0 rest |
+          throw "unterminated '(' in scalar expression"
+        let inner ← parseScalarFuel params width fuel inside
+        return (inner, after)
+      | name :: "(" :: rest => do
+        unless name == "min" || name == "max" do
+          throw s!"unknown scalar function '{name}'"
+        let some (inside, after) := findMatchingParen (rest.length + 1) 0 rest |
+          throw s!"unterminated '(' in {name}"
+        let some (lhsTokens, rhsTokens) := splitTopComma (inside.length + 1) 0 inside |
+          throw s!"{name} expects two arguments"
+        let lhs ← parseScalarFuel params width fuel lhsTokens
+        let rhs ← parseScalarFuel params width fuel rhsTokens
+        let val := if name == "min" then Scalar.minVal lhs rhs else Scalar.maxVal lhs rhs
+        return (val, after)
+      | tok :: rest => do
+        if let some (id, actual) := lookupParameter params tok then
+          unless actual == width do throw "law operand width mismatch"
+          return (.local id, rest)
+        if let some value := tok.toNat? then
+          unless value < 2 ^ width.bits do throw "law literal exceeds its scalar width"
+          return (.literal (BitVec.ofNat width.bits value), rest)
+        throw s!"unknown law operand '{tok}'"
+    let rec loop : Nat → Scalar width → List String → Except String (Scalar width)
+      | _, lhs, [] => .ok lhs
+      | 0, _, _ => .error "scalar expression exceeds parser budget"
+      | f + 1, lhs, op :: rest => do
+        let (rhs, tail) ← parseAtomAndRest rest
+        let next ← match op with
+          | "-|" => pure (.subSat lhs rhs)
+          | "-" => pure (.sub lhs rhs)
+          | "+" => pure (.add lhs rhs)
+          | "+|" => pure (.addSat lhs rhs)
+          | _ => throw s!"unsupported law operator '{op}'"
+        loop f next tail
+    let (first, tail) ← parseAtomAndRest tokens
+    loop (tail.length + 1) first tail
 
 def parseScalar (params : List Parameter) (width : Width) (tokens : List String) :
-    Except String (Scalar width) := do
-  let token :: tail := tokens | throw "expected law operand"
-  parseScalarTail params width (tail.length + 1) (← parseAtom params width token) tail
+    Except String (Scalar width) :=
+  let norm := normalizeFieldAndOldTokens params tokens
+  parseScalarFuel params width (norm.length + 1) norm
 
 private def comparisonOperator (token : String) : Bool :=
   ["==", "!=", "<", "<=", ">", ">="].contains token
 
+private def splitTopBinary (op : String) (fuel depth : Nat) :
+    List String → Option (List String × List String)
+  | [] => none
+  | "(" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopBinary op f (depth + 1) rest).map fun (l, r) => ("(" :: l, r)
+  | ")" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopBinary op f (depth - 1) rest).map fun (l, r) => (")" :: l, r)
+  | tok :: rest =>
+    if depth == 0 && tok == op then some ([], rest)
+    else match fuel with
+      | 0 => none
+      | f + 1 => (splitTopBinary op f depth rest).map fun (l, r) => (tok :: l, r)
+
+private def splitTopComparison (fuel depth : Nat) :
+    List String → Option (List String × String × List String)
+  | [] => none
+  | "(" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopComparison f (depth + 1) rest).map fun (l, op, r) => ("(" :: l, op, r)
+  | ")" :: rest =>
+    match fuel with
+    | 0 => none
+    | f + 1 => (splitTopComparison f (depth - 1) rest).map fun (l, op, r) => (")" :: l, op, r)
+  | tok :: rest =>
+    if depth == 0 && comparisonOperator tok then some ([], tok, rest)
+    else match fuel with
+      | 0 => none
+      | f + 1 => (splitTopComparison f depth rest).map fun (l, op, r) => (tok :: l, op, r)
+
+private def parsePredicateFuel (params : List Parameter) :
+    Nat → List String → Except String (LawProp × List LawProp)
+  | 0, _ => .error "predicate exceeds parser budget"
+  | fuel + 1, tokens => do
+    if let some (lhsTokens, rhsTokens) := splitTopBinary "||" (tokens.length + 1) 0 tokens then
+      let (l, lObls) ← parsePredicateFuel params fuel lhsTokens
+      let (r, rObls) ← parsePredicateFuel params fuel rhsTokens
+      return (.or l r, lObls ++ rObls)
+    if let some (lhsTokens, rhsTokens) := splitTopBinary "&&" (tokens.length + 1) 0 tokens then
+      let (l, lObls) ← parsePredicateFuel params fuel lhsTokens
+      let (r, rObls) ← parsePredicateFuel params fuel rhsTokens
+      return (.and l r, lObls ++ rObls)
+    match tokens with
+    | ["true"] => return (.tt, [])
+    | ["false"] => return (.ff, [])
+    | "!" :: rest => do
+      let (inner, obls) ← parsePredicateFuel params fuel rest
+      return (.not inner, obls)
+    | "(" :: rest =>
+      if let some (inside, []) := findMatchingParen (rest.length + 1) 0 rest then
+        if (splitTopComparison (inside.length + 1) 0 inside).isSome ||
+           (splitTopBinary "&&" (inside.length + 1) 0 inside).isSome ||
+           (splitTopBinary "||" (inside.length + 1) 0 inside).isSome ||
+           inside == ["true"] || inside == ["false"] || inside.head? == some "!" then
+          parsePredicateFuel params fuel inside
+        else
+          throw "expected law comparison"
+      else
+        let some (left, op, right) := splitTopComparison (tokens.length + 1) 0 tokens |
+          throw "expected law comparison"
+        let width ← comparisonWidth params tokens
+        let lhs ← parseScalar params width left
+        let rhs ← parseScalar params width right
+        let proposition := match op with
+          | "==" => LawProp.eq lhs.symbolic rhs.symbolic
+          | "!=" => .ne lhs.symbolic rhs.symbolic
+          | "<" => .lt lhs.symbolic rhs.symbolic
+          | "<=" => .le lhs.symbolic rhs.symbolic
+          | ">" => .lt rhs.symbolic lhs.symbolic
+          | _ => .le rhs.symbolic lhs.symbolic
+        return (proposition, lhs.obligations ++ rhs.obligations)
+    | _ =>
+      let some (left, op, right) := splitTopComparison (tokens.length + 1) 0 tokens |
+        throw "expected law comparison"
+      let width ← comparisonWidth params tokens
+      let lhs ← parseScalar params width left
+      let rhs ← parseScalar params width right
+      let proposition := match op with
+        | "==" => LawProp.eq lhs.symbolic rhs.symbolic
+        | "!=" => .ne lhs.symbolic rhs.symbolic
+        | "<" => .lt lhs.symbolic rhs.symbolic
+        | "<=" => .le lhs.symbolic rhs.symbolic
+        | ">" => .lt rhs.symbolic lhs.symbolic
+        | _ => .le rhs.symbolic lhs.symbolic
+      return (proposition, lhs.obligations ++ rhs.obligations)
+
 def parsePredicate (params : List Parameter) (tokens : List String) :
-    Except String (LawProp × List LawProp) := do
-  if tokens == ["true"] then return (.tt, [])
-  if tokens == ["false"] then return (.ff, [])
-  let width ← comparisonWidth params tokens
-  let left := tokens.takeWhile (fun t => !comparisonOperator t)
-  let op :: right := tokens.dropWhile (fun t => !comparisonOperator t) |
-    throw "expected law comparison"
-  let lhs ← parseScalar params width left
-  let rhs ← parseScalar params width right
-  let proposition := match op with
-    | "==" => LawProp.eq lhs.symbolic rhs.symbolic
-    | "!=" => .ne lhs.symbolic rhs.symbolic
-    | "<" => .lt lhs.symbolic rhs.symbolic
-    | "<=" => .le lhs.symbolic rhs.symbolic
-    | ">" => .lt rhs.symbolic lhs.symbolic
-    | _ => .le rhs.symbolic lhs.symbolic
-  return (proposition, lhs.obligations ++ rhs.obligations)
+    Except String (LawProp × List LawProp) :=
+  let norm := normalizeFieldAndOldTokens params tokens
+  parsePredicateFuel params (norm.length + 1) norm
 
 structure ElaboratedLaw where
   parameters : List Parameter
@@ -119,15 +298,61 @@ private def elaborateClauses (params : List Parameter) (typeFacts : List LawProp
       let clause : Declaration := ⟨facts, conclusion⟩
       return clause :: (← elaborateClauses params typeFacts fuel premises rest)
 
-def LawSource.elaborate (source : LawSource) : Except String ElaboratedLaw := do
+private def parseRecordFields : Nat → List String → Except String (List Parameter)
+  | _, [] => .ok []
+  | 0, _ => .error "record field budget exhausted"
+  | fuel + 1, "," :: tail => parseRecordFields fuel tail
+  | fuel + 1, name :: ":" :: ty :: tail => do
+    unless isParameterName name do throw "invalid record field name"
+    let width ← parseWidth ty
+    return ⟨name, width⟩ :: (← parseRecordFields fuel tail)
+  | _, _ => .error "expected record field declaration"
+
+private def collectRecordTypes : Nat → Nat → List String → Except String (List RecordType)
+  | _, _, [] => .ok []
+  | 0, _, _ => .error "record type scan exceeds parser budget"
+  | fuel + 1, 0, "pub" :: "type" :: name :: "{" :: rest => do
+    let fieldsTokens := rest.takeWhile (· != "}")
+    let "}" :: tail := rest.dropWhile (· != "}") | throw "unterminated record type"
+    let fields ← parseRecordFields (fieldsTokens.length + 1) fieldsTokens
+    return ⟨name, fields⟩ :: (← collectRecordTypes fuel 0 tail)
+  | fuel + 1, 0, "type" :: name :: "{" :: rest => do
+    let fieldsTokens := rest.takeWhile (· != "}")
+    let "}" :: tail := rest.dropWhile (· != "}") | throw "unterminated record type"
+    let fields ← parseRecordFields (fieldsTokens.length + 1) fieldsTokens
+    return ⟨name, fields⟩ :: (← collectRecordTypes fuel 0 tail)
+  | fuel + 1, depth, "{" :: rest => collectRecordTypes fuel (depth + 1) rest
+  | fuel + 1, depth, "}" :: rest => collectRecordTypes fuel (depth - 1) rest
+  | fuel + 1, depth, _ :: rest => collectRecordTypes fuel depth rest
+
+def Source.recordTypes (src : Source) : Except String (List RecordType) := do
+  let (_, body) ← src.imports
+  collectRecordTypes (body.length + 1) 0 body
+
+def CheckedSnapshot.visibleRecordTypes (checked : CheckedSnapshot) (moduleKey : String) :
+    Except String (List RecordType) := do
+  let some src := checked.snapshot.find moduleKey | throw s!"unknown module '{moduleKey}'"
+  let (imps, _) ← src.imports
+  let mut acc ← src.recordTypes
+  for imp in imps do
+    let key := match imp with | .qualified k _ => k | .selective k _ => k
+    if let some impSrc := checked.snapshot.find key then
+      acc := acc ++ (← impSrc.recordTypes)
+  return acc
+
+def LawSource.elaborateWithRecords (records : List RecordType) (source : LawSource) :
+    Except String ElaboratedLaw := do
   let "(" :: tail := source.parameters | throw "expected law parameter list"
-  let parameters ← parseParameters (tail.length + 1) tail
+  let parameters ← parseParametersWithRecords records (tail.length + 1) tail
   unless (parameters.map Parameter.name).Nodup do throw "duplicate law parameter"
   let typeFacts := parameters.zipIdx.map fun (p, id) =>
     LawProp.lt (.var id) (.const (2 ^ p.width.bits))
   let clauses ← elaborateClauses parameters typeFacts (source.clauses.length + 1) [] source.clauses
   if clauses.isEmpty then throw "expected at least one law conclusion"
   return ⟨parameters, clauses⟩
+
+def LawSource.elaborate (source : LawSource) : Except String ElaboratedLaw :=
+  source.elaborateWithRecords []
 
 def ElaboratedLaw.check (law : ElaboratedLaw) : Bool :=
   law.clauses.all Declaration.check
@@ -139,17 +364,19 @@ theorem ElaboratedLaw.check_sound (law : ElaboratedLaw) (accepted : law.check = 
 structure CheckedLaw where
   source : LawSource
   law : ElaboratedLaw
-  elaborates : source.elaborate = .ok law
+  records : List RecordType
+  elaborates : source.elaborateWithRecords records = .ok law
   valid : ∀ clause ∈ law.clauses, clause.Valid
 
 def CheckedSnapshot.checkLaw (checked : CheckedSnapshot) (caller : String)
     (qualifier : Option String) (name : String) : Except String CheckedLaw := do
   let source ← checked.resolveLaw caller qualifier name
-  match elaborates : source.elaborate with
+  let records ← checked.visibleRecordTypes source.moduleKey
+  match elaborates : source.elaborateWithRecords records with
   | .error message => throw s!"law '{name}': {message}"
   | .ok law =>
     if accepted : law.check = true then
-      return ⟨source, law, elaborates, law.check_sound accepted⟩
+      return ⟨source, law, records, elaborates, law.check_sound accepted⟩
     else throw s!"unproved declaration '{source.moduleKey}.{name}'"
 
 structure Argument where
@@ -237,7 +464,7 @@ def checkNamed (checked : CheckedSnapshot) (caller : String) (qualifier : Option
 
 private def checksInline (facts : List LawProp) (text : String) : Bool :=
   match checkInline [⟨"hp", .u32⟩, ⟨"dmg", .u32⟩, ⟨"after", .u32⟩]
-      facts (SourceVerification.tokens text) with
+      facts (proofTokens text) with
   | .ok _ => true
   | .error _ => false
 

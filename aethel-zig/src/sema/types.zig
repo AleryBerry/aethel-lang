@@ -89,9 +89,11 @@ pub const Ty = union(enum) {
     map: struct {
         key_ty: *const Ty,
         val_ty: *const Ty,
+        key_dictionary: []const u8 = "",
     },
     set: struct {
         elem_ty: *const Ty,
+        key_dictionary: []const u8 = "",
     },
     deque: struct {
         elem_ty: *const Ty,
@@ -193,8 +195,8 @@ pub const Ty = union(enum) {
             .slice => |sa| sa.mutable == b.slice.mutable and sa.elem.eql(b.slice.elem.*),
             .collection => |ca| ca.elem_ty.eql(b.collection.elem_ty.*),
             .vec => |va| va.elem_ty.eql(b.vec.elem_ty.*),
-            .map => |ma| ma.key_ty.eql(b.map.key_ty.*) and ma.val_ty.eql(b.map.val_ty.*),
-            .set => |sa| sa.elem_ty.eql(b.set.elem_ty.*),
+            .map => |ma| ma.key_ty.eql(b.map.key_ty.*) and ma.val_ty.eql(b.map.val_ty.*) and std.mem.eql(u8, ma.key_dictionary, b.map.key_dictionary),
+            .set => |sa| sa.elem_ty.eql(b.set.elem_ty.*) and std.mem.eql(u8, sa.key_dictionary, b.set.key_dictionary),
             .deque => |da| da.elem_ty.eql(b.deque.elem_ty.*),
             .view => |va| va.mode == b.view.mode and va.target.eql(b.view.target.*),
             .path_borrow => |pa| pa.base.eql(b.path_borrow.base.*),
@@ -565,6 +567,12 @@ pub const ResolvedWitness = union(enum) {
     param: usize,
 };
 
+pub const ContainerDictionary = struct {
+    name: []const u8,
+    key: *const Ty,
+    witness: ResolvedWitness,
+};
+
 pub const CallTraitResolution = struct {
     kind: Kind,
     witnesses: []const ResolvedWitness,
@@ -705,6 +713,7 @@ pub const CheckedModule = struct {
     alias_types: std.StringHashMapUnmanaged(*const Ty) = .empty,
     traits: []const CheckedTrait = &.{},
     instances: []const CheckedInstance = &.{},
+    container_dictionaries: []const ContainerDictionary = &.{},
     foreign_contracts: []const ForeignContract = &.{},
     type_decl_params: std.AutoHashMapUnmanaged(usize, []const []const u8) = .empty,
     call_trait_resolutions: std.AutoHashMapUnmanaged(*const ast.Expr, CallTraitResolution) = .empty,

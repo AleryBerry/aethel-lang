@@ -96,10 +96,46 @@ private def parseImports : Nat → List String → Except String (List Import ×
     return (item :: items, body)
   | _ + 1, body => .ok ([], body)
 
+private def emitProofToken (word : List Char) (rest : List String) : List String :=
+  if word.isEmpty then rest else String.ofList word.reverse :: rest
+
+private def tokenizeProof : List Char → List Char → List String
+  | [], word => emitProofToken word []
+  | '/' :: '/' :: chars, word =>
+    emitProofToken word (tokenizeProof (chars.dropWhile (· != '\n')) [])
+  | '-' :: '>' :: chars, word => emitProofToken word ("->" :: tokenizeProof chars [])
+  | '-' :: '|' :: chars, word => emitProofToken word ("-|" :: tokenizeProof chars [])
+  | '+' :: '|' :: chars, word => emitProofToken word ("+|" :: tokenizeProof chars [])
+  | '-' :: '%' :: chars, word => emitProofToken word ("-%" :: tokenizeProof chars [])
+  | '+' :: '%' :: chars, word => emitProofToken word ("+%" :: tokenizeProof chars [])
+  | '=' :: '=' :: chars, word => emitProofToken word ("==" :: tokenizeProof chars [])
+  | '!' :: '=' :: chars, word => emitProofToken word ("!=" :: tokenizeProof chars [])
+  | '<' :: '=' :: chars, word => emitProofToken word ("<=" :: tokenizeProof chars [])
+  | '>' :: '=' :: chars, word => emitProofToken word (">=" :: tokenizeProof chars [])
+  | '&' :: '&' :: chars, word => emitProofToken word ("&&" :: tokenizeProof chars [])
+  | '|' :: '|' :: chars, word => emitProofToken word ("||" :: tokenizeProof chars [])
+  | '~' :: '>' :: chars, word => emitProofToken word ("~>" :: tokenizeProof chars [])
+  | '=' :: '>' :: chars, word => emitProofToken word ("=>" :: tokenizeProof chars [])
+  | '.' :: '.' :: chars, word => emitProofToken word (".." :: tokenizeProof chars [])
+  | c :: chars, word =>
+    if c.isWhitespace then
+      emitProofToken word (tokenizeProof chars [])
+    else if "{}[]().,:=;<>+-*!".contains c then
+      emitProofToken word (String.singleton c :: tokenizeProof chars [])
+    else
+      tokenizeProof chars (c :: word)
+termination_by chars _ => chars.length
+decreasing_by
+  all_goals simp_wf <;> try omega
+  exact Nat.lt_of_le_of_lt (List.dropWhile_sublist _).length_le (by omega)
+
+def proofTokens (input : String) : List String :=
+  tokenizeProof input.toList []
+
 /-- Derive visibility from the caller's own source. The remaining tokens
     are passed to source elaboration. -/
 def Source.imports (src : Source) : Except String (List Import × List String) :=
-  let input := SourceVerification.tokens src.source
+  let input := proofTokens src.source
   parseImports (input.length + 1) input
 
 def Import.exposes (item : Import) (qualifier : Option String) (member : String) : Option String :=

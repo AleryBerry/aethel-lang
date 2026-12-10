@@ -11,17 +11,46 @@ const Error = std.mem.Allocator.Error || error{ MissingEntryModule, UnsupportedR
 pub fn isRecordSource(source: [:0]const u8, allocator: std.mem.Allocator) std.mem.Allocator.Error!bool {
     var tree = try parser.parse(allocator, source);
     defer tree.deinit();
+    var has_record_shape = false;
+    var fn_count: usize = 0;
     for (tree.module.decls) |decl| {
         switch (decl.kind) {
-            .type_decl => return true,
+            .type_decl => has_record_shape = true,
             .fn_decl => |f| {
-                if (f.body.stmts.len != 0 and f.body.stmts[0] == .let_stmt and
-                    f.body.stmts[0].let_stmt.value.* == .record_lit) return true;
+                fn_count += 1;
+                if (fn_count > 1 or f.params.len != 0 or f.contracts.len != 0 or f.decreases != null) {
+                    return false;
+                }
+                if (f.body.tail) |tail| {
+                    if (tail.* == .if_expr) return false;
+                }
+                for (f.body.stmts) |stmt| {
+                    switch (stmt) {
+                        .let_stmt => |ls| {
+                            if (ls.value.* == .record_lit) {
+                                has_record_shape = true;
+                                for (ls.value.record_lit.fields) |field| {
+                                    const fval = field.value orelse return false;
+                                    if (fval.* != .int_lit) return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        },
+                        .assign_stmt => |asg| {
+                            if (asg.value.* != .int_lit) return false;
+                        },
+                        .proof_stmt => |ps| {
+                            if (ps.body == .unreachable_branch) return false;
+                        },
+                        else => return false,
+                    }
+                }
             },
             else => {},
         }
     }
-    return false;
+    return has_record_shape;
 }
 
 const Site = struct { usize, []const u8, []const u8, []const u8, []const u8, []const u8 };
@@ -210,6 +239,7 @@ pub fn encode(allocator: std.mem.Allocator, loaded: *const loader.LoadedProgram)
                     try sites.append(allocator, try site(source, writes, clauses[0]));
                 },
                 .application => |app| try appendApplication(allocator, loaded, source, original, writes, app.path, app.args, &sites),
+                .unreachable_branch => return error.UnsupportedRecordProof,
             }
         },
         else => return error.UnsupportedRecordProof,

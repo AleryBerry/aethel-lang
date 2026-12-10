@@ -23,6 +23,16 @@ const isPointerType = Emitter.isPointerType;
 const isVoidTy = Emitter.isVoidTy;
 const isSimdCmpOp = Emitter.isSimdCmpOp;
 
+fn emitContainerDictionary(self: *Emitter, name: []const u8, key: *const sema.Ty) Io.Writer.Error!void {
+    for (self.checked.container_dictionaries) |dictionary| {
+        if (std.mem.eql(u8, dictionary.name, name) and dictionary.key.eql(key.*)) {
+            try self.w.writeAll(", ");
+            return self.emitWitnessExpr(dictionary.witness);
+        }
+    }
+    unreachable; // Container dictionary annotations are resolved before code generation.
+}
+
 pub fn emitTy(self: *Emitter, ty: *const sema.Ty) Io.Writer.Error!void {
     switch (ty.*) {
         .int => |it| try self.w.print("{c}{d}", .{ if (it.signed) @as(u8, 'i') else @as(u8, 'u'), it.bits }),
@@ -100,15 +110,17 @@ pub fn emitTy(self: *Emitter, ty: *const sema.Ty) Io.Writer.Error!void {
             try self.w.writeByte(')');
         },
         .map => |m| {
-            try self.w.writeAll("AethelMap(");
+            try self.w.writeAll(if (m.key_dictionary.len == 0) "AethelMap(" else "AethelMapWith(");
             try self.emitTy(m.key_ty);
             try self.w.writeAll(", ");
             try self.emitTy(m.val_ty);
+            if (m.key_dictionary.len != 0) try emitContainerDictionary(self, m.key_dictionary, m.key_ty);
             try self.w.writeByte(')');
         },
         .set => |s| {
-            try self.w.writeAll("AethelSet(");
+            try self.w.writeAll(if (s.key_dictionary.len == 0) "AethelSet(" else "AethelSetWith(");
             try self.emitTy(s.elem_ty);
+            if (s.key_dictionary.len != 0) try emitContainerDictionary(self, s.key_dictionary, s.elem_ty);
             try self.w.writeByte(')');
         },
         .deque => |d| {

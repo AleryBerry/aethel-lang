@@ -2,10 +2,30 @@ import Aethel.Borrow.LinearIndexSolver
 import Aethel.Source.SourceVerification
 import Aethel.Borrow.IndexedBorrow
 import Aethel.Layout.DynamicMemory
+import Aethel.Laws.PointCollections
 
 namespace Aethel.SourceVerification
 
 open Core Functional Structured CacheLayout Lean
+
+/-- A proof about the actual index term and current collection length removes
+    the unreachable arm from the modeled access, for any supported layout. -/
+theorem collectionDispatch_of_provedIndex
+    (collection : ByteCollection) (index : Term ctx .byte)
+    (field : Fin collection.fields) (body : HandleId → Code ctx)
+    {env : Env ctx} {state final : State} {trace : Program}
+    (facts : List LawAutoProver.LawProp) (logical : PointLaws.Env)
+    (indexExpr lengthExpr : LawAutoProver.LawExpr)
+    (indexAgrees : indexExpr.eval logical = (index.eval env : UInt8).toNat)
+    (lengthAgrees : lengthExpr.eval logical = collection.length)
+    (valid : ∀ fact ∈ facts, fact.Holds logical)
+    (accepted : PointLaws.provePoint facts (PointCollections.indexGoal indexExpr lengthExpr) = true) :
+    Executes env state (collection.dispatch index field body) trace final ↔
+      Executes env state (body (collection.cellOffset (index.eval env : UInt8).toNat field)) trace final := by
+  have within := PointCollections.index_sound accepted valid
+  rw [indexAgrees, lengthAgrees] at within
+  rw [collection.dispatch_correct]
+  exact ⟨And.right, fun ran => ⟨within, ran⟩⟩
 
 deriving instance ToJson, FromJson for CollectionLayout
 
@@ -306,6 +326,33 @@ theorem CollectionStorage.dispatch_executes {storage : CollectionStorage} {colle
   · simp only [within, ↓reduceIte] at selected
     cases selected
 
+/-- The storage dispatch used by scalar collection accesses can select
+    the proven in-bounds arm without discarding its handle-location check. -/
+theorem CollectionStorage.dispatch_of_provedIndex {storage : CollectionStorage}
+    {collection : ByteCollection} {field : Fin collection.fields} {index : Term ctx .byte}
+    {action : AccessTarget → Code ctx} {env : Env ctx} {state final : State} {steps : Program}
+    (facts : List LawAutoProver.LawProp) (logical : PointLaws.Env)
+    (indexExpr lengthExpr : LawAutoProver.LawExpr)
+    (indexAgrees : indexExpr.eval logical = (index.eval env : UInt8).toNat)
+    (lengthAgrees : lengthExpr.eval logical = storage.length)
+    (valid : ∀ fact ∈ facts, fact.Holds logical)
+    (accepted : PointLaws.provePoint facts (PointCollections.indexGoal indexExpr lengthExpr) = true) :
+    let offset := collection.cellOffset (index.eval env : UInt8).toNat field
+    let target := AccessTarget.handle (storage.handleBase + offset)
+    Structured.Executes env state (storage.dispatch collection field index action) steps final ↔
+      Structured.Executes env state (.requireLocation target ⟨collection.owner, offset⟩
+        (action target)) steps final := by
+  have within := PointCollections.index_sound accepted valid
+  rw [indexAgrees, lengthAgrees] at within
+  rw [CollectionStorage.dispatch, Code.dispatchByte_correct]
+  let row := (index.eval env : UInt8).toNat
+  let offset := collection.cellOffset row field
+  let target := AccessTarget.handle (storage.handleBase + offset)
+  let code := Code.requireLocation target ⟨collection.owner, offset⟩ (action target)
+  change Structured.Executes env state (if row < storage.length then code else .unreachable)
+      steps final ↔ Structured.Executes env state code steps final
+  rw [ite_eq_left within]
+
 private abbrev CapturedByte (ctx : List Ty) := ByteOperand (Var ctx .byte)
 
 private def CapturedByte.term : CapturedByte ctx → Term ctx .byte
@@ -568,6 +615,34 @@ theorem CollectionSlice.dispatch_executes {slice : CollectionSlice} {collection 
     | requireLocation located continued => exact ⟨within, located, continued⟩
   · simp only [within, ↓reduceIte] at selected
     cases selected
+
+/-- A proved slice-relative bound selects the view arm. The address and
+    live-view requirement remain part of the executable semantics. -/
+theorem CollectionSlice.dispatch_of_provedIndex {slice : CollectionSlice} {collection : ByteCollection}
+    {column : Fin collection.fields} {index : Term ctx .byte} {action : AccessTarget → Code ctx}
+    {env : Env ctx} {state final : State} {steps : Program}
+    (facts : List LawAutoProver.LawProp) (logical : PointLaws.Env)
+    (indexExpr lengthExpr : LawAutoProver.LawExpr)
+    (indexAgrees : indexExpr.eval logical = (index.eval env : UInt8).toNat)
+    (lengthAgrees : lengthExpr.eval logical = slice.length)
+    (valid : ∀ fact ∈ facts, fact.Holds logical)
+    (accepted : PointLaws.provePoint facts (PointCollections.indexGoal indexExpr lengthExpr) = true) :
+    let row := (index.eval env : UInt8).toNat
+    let target := AccessTarget.view (slice.viewId collection.fields row column.val)
+    Structured.Executes env state (slice.dispatch collection column index action) steps final ↔
+      Structured.Executes env state
+        (.requireLocation target ⟨collection.owner, collection.cellOffset (slice.first + row) column⟩
+          (action target)) steps final := by
+  have within := PointCollections.index_sound accepted valid
+  rw [indexAgrees, lengthAgrees] at within
+  rw [CollectionSlice.dispatch, Code.dispatchByte_correct]
+  let row := (index.eval env : UInt8).toNat
+  let target := AccessTarget.view (slice.viewId collection.fields row column.val)
+  let code := Code.requireLocation target
+    ⟨collection.owner, collection.cellOffset (slice.first + row) column⟩ (action target)
+  change Structured.Executes env state (if row < slice.length then code else .unreachable) steps final ↔
+    Structured.Executes env state code steps final
+  rw [ite_eq_left within]
 
 private def CollectionPlace.lower (mir : CollectionMIR) (valid : mir.layout.Valid)
     (storage : CollectionStorage) (scope : CollectionScope ctx)

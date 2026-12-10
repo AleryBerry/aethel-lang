@@ -662,6 +662,54 @@ def check_rust_models(checker: Path, sources: Path) -> None:
     print("Rust model symbol binding, slice bounds, and model admission checks passed")
 
 
+def check_collection_laws(checker, compiler=None):
+    with tempfile.TemporaryDirectory() as work:
+        source = Path(work) / "collection.aethel"
+        laws = Path(work) / "LAWS.aethel"
+        laws.write_text(
+            "law order() { always sorted(value) }\n"
+            "law content() { always perm(value, old(value)) }\n"
+        )
+        body = """type Entry { value: u8, sibling: u8, }
+fn main() -> u8 {
+  let mut rows: Collection(Entry) = [
+    Entry { value: 2, sibling: 9, },
+    Entry { value: 1, sibling: 8, },
+    Entry { value: 3, sibling: 7, },
+  ];
+  let first = rows[0].value;
+  rows[0].value = rows[1].value;
+  rows[1].value = first;
+  rows[0].value
+}
+"""
+        for layout in ("aos", "soa", "aosoa(2)"):
+            for text, expected, message in (
+                (body, 0, "Law content proved"),
+                (body.replace("rows[1].value = first", "rows[1].value = 1"), 1, "Law content is false"),
+                (body.replace("rows[1].value = first", "rows[1].value = 0"), 1, "Law order is false"),
+            ):
+                source.write_text(f"@layout({layout})\n" + text)
+                result = subprocess.run(
+                    [checker, "--source-law", source, laws],
+                    capture_output=True, text=True, check=False,
+                )
+                assert result.returncode == expected and message in result.stdout + result.stderr, result
+                if compiler is not None:
+                    cli = subprocess.run(
+                        [compiler, "verify", "--laws", laws, source],
+                        capture_output=True, text=True, check=False,
+                    )
+                    assert cli.returncode == expected and message in cli.stdout + cli.stderr, cli
+        if compiler is not None:
+            source.write_text("@layout(soa)\n" + body)
+            automatic = subprocess.run([compiler, "verify", source], capture_output=True, text=True, check=False)
+            assert automatic.returncode == 0 and "Law content proved" in automatic.stdout, automatic
+            unchecked = subprocess.run([compiler, "verify", "--no-lean", source], capture_output=True, text=True, check=False)
+            assert unchecked.returncode == 2 and "require Lean verification" in unchecked.stderr, unchecked
+    print("Fixed collection sortedness and permutation laws passed across three layouts")
+
+
 def check_laws(checker: Path, sources: Path) -> None:
     laws = sources.parent / "source-laws"
     cap_source = sources / "law_cap_applies_to_current_source.aethel"
@@ -1151,6 +1199,100 @@ def check_mixed_sources(checker: Path, tests: Path) -> None:
     print("Mixed source returned-view and packed variant invalidation checks passed")
 
 
+def check_trait_comparison(checker: Path, compiler: Path | None = None) -> None:
+    with tempfile.TemporaryDirectory(prefix="aethel-trait-comparison-") as directory:
+        source = Path(directory) / "inherited_equality.aethel"
+        artifact = Path(directory) / "comparison.json"
+        body = "fn same(x: a, y: a) -> bool with Ord(a) { x == y }"
+        source.write_text(body)
+        result = invoke(checker, "--emit-trait-comparison", str(source))
+        if result.returncode or result.stderr:
+            raise SystemExit(f"Could not emit trait comparison: {result.stdout}{result.stderr}")
+        artifact.write_text(result.stdout)
+        args = ("--check-trait-comparison", str(source), str(artifact))
+        accepted = invoke(checker, *args)
+        if (accepted.returncode, accepted.stdout, accepted.stderr) != (
+            0, "trait comparison admitted\n", ""
+        ):
+            raise SystemExit(f"Could not admit trait comparison: {accepted.stdout}{accepted.stderr}")
+        source.write_text(body.replace("x == y", "y != x"))
+        rejected = invoke(checker, *args)
+        if rejected.returncode != 1 or "operation does not agree" not in rejected.stderr:
+            raise SystemExit(f"Stale trait comparison accepted: {rejected.stdout}{rejected.stderr}")
+        if compiler is not None:
+            for constraint, operation in (
+                ("Ord", "x == y"), ("Eq", "x != y"), ("Ord", "y < x"),
+                ("Ord", "x <= y"), ("Ord", "x > y"), ("Ord", "x >= y"),
+            ):
+                source.write_text(
+                    body.replace("Ord(a)", f"{constraint}(a)").replace("x == y", operation)
+                )
+                verified = invoke(compiler, "verify", "--trait-comparison", str(source))
+                if (verified.returncode, verified.stdout, verified.stderr) != (
+                    0, "trait comparison admitted\n", ""
+                ):
+                    raise SystemExit(
+                        f"Zig trait comparison {operation!r} failed: "
+                        f"{verified.stdout}{verified.stderr}"
+                    )
+            source.write_text(body.replace(": a", ": u8").replace("Ord(a)", "Ord(u8)"))
+            rejected = invoke(compiler, "verify", "--trait-comparison", str(source))
+            if rejected.returncode != 1 or "Lean proof checker failed" not in rejected.stderr:
+                raise SystemExit(f"Zig skipped Lean admission: {rejected.stdout}{rejected.stderr}")
+            source.write_text("""type Ordering { Lt Eq Gt }
+trait Eq(a) { fn eq(x: a, y: a) -> bool }
+trait Ord(a) <= Eq(a) { fn compare(x: a, y: a) -> Ordering }
+default instance reversed: Ord(u8) {
+  fn eq(x: u8, y: u8) -> bool { x == y }
+  fn compare(x: u8, y: u8) -> Ordering {
+    if x > y { Lt } else if x == y { Eq } else { Gt }
+  }
+}
+instance all_equal: Eq(u8) {
+  fn eq(x: u8, y: u8) -> bool { true }
+}
+fn ordered(x: a, y: a) -> bool with Ord(a) {
+  x < y && x <= y && y > x && y >= x && x != y
+}
+fn same(x: a, y: a) -> bool with Eq(a) { x == y }
+fn main() -> u8 {
+  let equal = same(9 as u8, 2 as u8) using all_equal
+  if equal && ordered(9 as u8, 2 as u8) { 37 } else { 1 }
+}
+""")
+            fixtures = Path(__file__).resolve().parents[1] / "tests" / "trait-comparison"
+            for program in (source, fixtures / "std_scalar_order.aethel",
+                            fixtures / "std_sum_order.aethel", fixtures / "std_hash.aethel",
+                            fixtures / "map_set_hash_dictionary.aethel",
+                            fixtures / "generic_key_dictionary.aethel",
+                            fixtures / "scoped_key_dictionary.aethel",
+                            fixtures / "named_generic_key_dictionary.aethel"):
+                executable = Path(directory) / program.stem
+                built = invoke(compiler, "build", "--unchecked", str(program), "-o", str(executable))
+                if built.returncode != 0:
+                    raise SystemExit(f"Could not build {program.name}: {built.stdout}{built.stderr}")
+                ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)
+                if ran.returncode != 37:
+                    raise SystemExit(
+                        f"{program.name} exited {ran.returncode}: {ran.stdout}{ran.stderr}"
+                    )
+            source.write_text((fixtures / "map_set_hash_dictionary.aethel").read_text()
+                              .replace("default instance", "instance")
+                              .replace("map.with_capacity(1)", "map.with_capacity(1) using by_group"))
+            scoped = invoke(compiler, "check", str(source))
+            if scoped.returncode != 1 or "scoped Hash selection must match" not in scoped.stderr:
+                raise SystemExit(f"Scoped container Hash was silently ignored: {scoped.stdout}{scoped.stderr}")
+            branded = (fixtures / "scoped_key_dictionary.aethel").read_text()
+            source.write_text(branded.replace("let mut entries = new_entries()",
+                                              "let mut entries: Map(u8, u8) = new_entries()"))
+            mismatched = invoke(compiler, "check", str(source))
+            if mismatched.returncode != 1 or "expression type does not match" not in mismatched.stderr:
+                raise SystemExit(
+                    f"Container dictionary identity was lost: {mismatched.stdout}{mismatched.stderr}"
+                )
+    print("Source trait comparison artifact checks passed")
+
+
 def main(checker: Path, native: Path | None = None, record_mir: Path | None = None,
          source_mir: Path | None = None, validated_native: Path | None = None) -> None:
     checker = checker.resolve()
@@ -1183,8 +1325,10 @@ def main(checker: Path, native: Path | None = None, record_mir: Path | None = No
     check_mir(checker, root, expected)
     check_rust_models(checker, root)
     check_laws(checker, root)
+    check_collection_laws(checker, validated_native.resolve() if validated_native is not None else None)
     check_invariant_packages(checker, root.parent / "invariants")
     check_packed_sources(checker, root.parent)
+    check_trait_comparison(checker, validated_native.resolve() if validated_native else None)
     check_source_chain(checker, root.parent)
     check_mixed_sources(checker, root.parent)
     if native is not None:

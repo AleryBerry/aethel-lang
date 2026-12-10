@@ -1,0 +1,13 @@
+import std/cmp as cmp
+
+fn lower(x: a, y: a) -> bool with cmp.Ord(a) { x < y }
+
+fn main() -> u8 {
+  if lower(false, true) &&
+     lower((-128 as i8), 127 as i8) &&
+     lower((-2 as i32), 0 as i32) &&
+     lower(0 as u32, 4294967295 as u32) &&
+     lower(0 as u64, 18446744073709551615 as u64) &&
+     cmp.minimum(6 as u8, 2 as u8) == 2 &&
+     cmp.maximum(6 as u8, 2 as u8) == 6 { 37 } else { 1 }
+}

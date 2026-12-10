@@ -8,3 +8,7 @@ name = "Aethel"
 [[lean_exe]]
 name = "aethel-check"
 root = "Main"
+
+[[lean_exe]]
+name = "aethel-container-check"
+root = "ContainerCheck"

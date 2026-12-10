@@ -2,6 +2,7 @@
 pub const lexer = @import("frontend/lexer.zig");
 pub const ast = @import("frontend/ast.zig");
 pub const parser = @import("frontend/parser.zig");
+pub const trait_comparison = @import("verify/trait_comparison.zig");
 pub const int_range = @import("sema/int_range.zig");
 pub const layout = @import("sema/layout.zig");
 pub const law_verifier = @import("verify/law_verifier.zig");
@@ -34,6 +35,7 @@ pub const checkWithModules = sema.analyzeWithModules;
 pub const checkWithModulesAndManifest = sema.analyzeWithModulesAndManifest;
 pub const emitMir = mir.emitMir;
 pub const emitZig = codegen_zig.emitZig;
+pub const emitZigWithContainerTrace = @import("codegen/codegen_zig.zig").emitZigWithContainerTrace;
 
 test {
     _ = @import("verify/source_rust.zig");

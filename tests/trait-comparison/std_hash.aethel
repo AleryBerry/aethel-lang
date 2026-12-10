@@ -1,0 +1,16 @@
+import std/cmp.{Hash, hash}
+
+fn digest(x: a) -> u64 with Hash(a) { hash(x) }
+
+fn main() -> u8 {
+  let absent: Option(i32) = None
+  let some_min: Option(i32) = Some(-2147483648 as i32)
+  let duplicate: Option(i32) = Some(-2147483648 as i32)
+  let err: Result(u8, bool) = Err(false)
+  let ok: Result(u8, bool) = Ok(0 as u8)
+  if digest(some_min) == digest(duplicate) && digest(absent) != digest(some_min) &&
+     digest(err) != digest(ok) && digest(false) != digest(true) &&
+     digest(-128 as i8) != digest(127 as i8) &&
+     digest(0 as u32) != digest(4294967295 as u32) &&
+     digest(0 as u64) != digest(18446744073709551615 as u64) { 37 } else { 1 }
+}

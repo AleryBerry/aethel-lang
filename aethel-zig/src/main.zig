@@ -112,6 +112,7 @@ fn runCli(
         const emit_rust = std.mem.eql(u8, args[1], "emit-rust-adapter");
         var explain_layout = false;
         var source_record = false;
+        var container_trace = false;
         var source_mir = false;
         var package_source = false;
         var proof_mir = false;
@@ -125,6 +126,8 @@ fn runCli(
                 source_record = true;
             } else if (emit_mir and std.mem.eql(u8, arg, "--source")) {
                 source_mir = true;
+            } else if (emit_zig and std.mem.eql(u8, arg, "--container-trace")) {
+                container_trace = true;
             } else if (is_check and std.mem.eql(u8, arg, "--explain-layout")) {
                 explain_layout = true;
             } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -254,7 +257,7 @@ fn runCli(
             return 0;
         }
         if (emit_zig) {
-            try aethel.emitZig(&tree, &checked, stdout);
+            try aethel.emitZigWithContainerTrace(&tree, &checked, stdout, container_trace);
             try stdout.flush();
             return 0;
         }
@@ -1068,6 +1071,7 @@ fn emitPointMIR(arena: std.mem.Allocator, loaded: *const aethel.module_loader.Lo
     }
     return aethel.point_mir.encode(arena, loaded) catch |err| switch (err) {
         error.OutOfMemory => return err,
+        error.CollectionProofSource => return error.CollectionProofSource,
         else => {
             try stderr.writeAll("error: source is outside the Zig proof MIR emitter's scalar fragment\n");
             try stderr.flush();
@@ -1092,8 +1096,17 @@ fn lowerPointPackage(
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
     const candidate = if (candidate_path) |path|
         readSourceFile(io, arena, path, stderr) orelse return false
-    else
-        (try emitPointMIR(arena, loaded, stderr)) orelse return false;
+    else blk: {
+        const emitted = emitPointMIR(arena, loaded, stderr) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.CollectionProofSource => {
+                const canonical = (try invokePointChecker(io, arena, &.{ checker, "--emit-proof-mir", snapshot_path }, stderr)) orelse return false;
+                break :blk canonical;
+            },
+            else => return false,
+        };
+        break :blk emitted orelse return false;
+    };
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = mir_path, .data = candidate });
     if (try isPointRecord(arena, loaded)) {
         const admitted = (try invokePointChecker(io, arena, &.{ checker, "--admit-record-proof-mir", snapshot_path, mir_path }, stderr)) orelse return false;
@@ -1164,6 +1177,201 @@ fn verifyPointPackage(
     return 0;
 }
 
+fn hasCollectionSourceLaws(arena: std.mem.Allocator, source: [:0]const u8, laws: [:0]const u8) !bool {
+    var program = try aethel.parse(arena, source);
+    defer program.deinit();
+    if (program.hasErrors()) return false;
+    const collection = for (program.module.decls) |decl| {
+        if (decl.kind != .fn_decl) continue;
+        const function = decl.kind.fn_decl;
+        if (!std.mem.eql(u8, function.name.slice(source), "main")) continue;
+        if (function.body.stmts.len == 0 or function.body.stmts[0] != .let_stmt) break false;
+        const binding = function.body.stmts[0].let_stmt;
+        const ty = binding.ty orelse break false;
+        if (ty.* != .named or ty.named.path.len != 1) break false;
+        break std.mem.eql(u8, ty.named.path[0].slice(source), "Collection");
+    } else false;
+    if (!collection) return false;
+
+    var declarations = try aethel.parse(arena, laws);
+    defer declarations.deinit();
+    if (declarations.hasErrors()) return false;
+    for (declarations.module.decls) |decl| {
+        if (decl.kind != .law_decl or decl.kind.law_decl.params.len != 0) continue;
+        for (decl.kind.law_decl.clauses) |clause| {
+            const predicate = switch (clause) {
+                .always => |value| value.expr,
+                else => continue,
+            };
+            if (predicate.* != .call or predicate.call.callee.* != .ident) continue;
+            const name = predicate.call.callee.ident.slice(laws);
+            if (std.mem.eql(u8, name, "sorted") or std.mem.eql(u8, name, "perm")) return true;
+        }
+    }
+    return false;
+}
+
+fn verifyCollectionSourceLaws(
+    io: Io,
+    arena: std.mem.Allocator,
+    source: []const u8,
+    laws: []const u8,
+    run_lean: bool,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    if (!run_lean) {
+        try stderr.writeAll("error: collection source laws require Lean verification\n");
+        try stderr.flush();
+        return 2;
+    }
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const token = std.fmt.bytesToHex(random, .lower);
+    try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+    const dir = try std.fmt.allocPrint(arena, ".aethel-build/collection-laws-{s}", .{&token});
+    try Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const source_path = try std.fmt.allocPrint(arena, "{s}/source.aethel", .{dir});
+    const laws_path = try std.fmt.allocPrint(arena, "{s}/LAWS.aethel", .{dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = source });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = laws_path, .data = laws });
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    const output = (try invokePointChecker(io, arena, &.{ checker, "--source-law", source_path, laws_path }, stderr)) orelse return 1;
+    try stdout.writeAll(output);
+    try stdout.flush();
+    return 0;
+}
+
+fn verifyTraitComparison(
+    io: Io,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    const source = readSourceFile(io, arena, path, stderr) orelse return 1;
+    var tree = try aethel.parse(arena, source);
+    defer tree.deinit();
+    if (tree.hasErrors()) {
+        for (tree.diagnostics) |diag| {
+            try printCaretDiagnostic(stderr, path, source, diag.span, diag.message);
+        }
+        try stderr.flush();
+        return 1;
+    }
+    const candidate = aethel.trait_comparison.encode(arena, &tree) catch |err| switch (err) {
+        error.UnsupportedTraitComparison => {
+            try stderr.writeAll("error: unsupported trait comparison source\n");
+            try stderr.flush();
+            return 1;
+        },
+        error.OutOfMemory => return err,
+    };
+
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const token = std.fmt.bytesToHex(random, .lower);
+    try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+    const dir = try std.fmt.allocPrint(arena, ".aethel-build/trait-comparison-{s}", .{&token});
+    try Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const snapshot = try std.fmt.allocPrint(arena, "{s}/source.aethel", .{dir});
+    const artifact = try std.fmt.allocPrint(arena, "{s}/comparison.json", .{dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot, .data = source });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = artifact, .data = candidate });
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    const result = (try invokePointChecker(io, arena, &.{ checker, "--check-trait-comparison", snapshot, artifact }, stderr)) orelse return 1;
+    try stdout.writeAll(result);
+    try stdout.flush();
+    return 0;
+}
+
+fn verifyContainerStorage(
+    io: Io,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    const source = readSourceFile(io, arena, path, stderr) orelse return 1;
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const token = std.fmt.bytesToHex(random, .lower);
+    try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+    const dir = try std.fmt.allocPrint(arena, ".aethel-build/container-storage-{s}", .{&token});
+    try Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const snapshot = try std.fmt.allocPrint(arena, "{s}/source.aethel", .{dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot, .data = source });
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-container-check", .{build_options.lean_dir});
+    _ = (try invokePointChecker(io, arena, &.{ checker, "--preflight", snapshot }, stderr)) orelse return 1;
+
+    var loaded = try aethel.module_loader.loadFromMemory(arena, "main", &.{
+        .{ .module_key = "main", .path = path, .source = source },
+    });
+    defer loaded.deinit();
+    if (loaded.hasErrors()) {
+        for (loaded.errors) |err| try printLoadedError(stderr, err);
+        try stderr.flush();
+        return 1;
+    }
+    var tree = try aethel.parse(arena, loaded.combined_source);
+    defer tree.deinit();
+    if (tree.hasErrors()) {
+        for (tree.diagnostics) |err| {
+            try printLocatedCaretDiagnostic(stderr, loaded.slices, path, loaded.combined_source, err.span, err.message);
+        }
+        try stderr.flush();
+        return 1;
+    }
+    const modules = try slicesToModuleInfos(arena, loaded.slices);
+    var checked = try aethel.sema.analyzeWithModules(arena, &tree, modules, loaded.entry_module_id);
+    defer checked.deinit();
+    if (checked.hasErrors()) {
+        for (checked.diagnostics) |err| {
+            try printLocatedCaretDiagnostic(stderr, loaded.slices, path, loaded.combined_source, err.span, err.message);
+        }
+        try stderr.flush();
+        return 1;
+    }
+    var generated = Io.Writer.Allocating.init(arena);
+    defer generated.deinit();
+    try aethel.emitZigWithContainerTrace(&tree, &checked, &generated.writer, true);
+    const zig_path = try std.fmt.allocPrint(arena, "{s}/native.zig", .{dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_path, .data = generated.written() });
+    const executable = try std.fmt.allocPrint(arena, "{s}/native", .{dir});
+    const emit_bin = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{executable});
+    const built = (try runZigBuildExe(io, arena, zig_path, emit_bin, ".aethel-build/cache",
+        .debug, .zig, false, null, &.{}, true, false, stderr)) orelse return 1;
+    if (!built.term.success()) {
+        try stderr.print("error: failed to build the instrumented container program\n{s}", .{built.stderr});
+        try stderr.flush();
+        return 1;
+    }
+    const captured = std.process.run(arena, io, .{
+        .argv = &.{executable},
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    }) catch |err| {
+        try stderr.print("error: failed to capture container storage: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return 1;
+    };
+    if (!captured.term.success() or captured.stderr.len != 0) {
+        try stderr.print("error: instrumented container program failed\n{s}", .{captured.stderr});
+        try stderr.flush();
+        return 1;
+    }
+    const observations = try std.fmt.allocPrint(arena, "{s}/trace.jsonl", .{dir});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = observations, .data = captured.stdout });
+    const result = (try invokePointChecker(io, arena, &.{ checker, "--source", snapshot, observations }, stderr)) orelse return 1;
+    try stdout.writeAll(result);
+    try stdout.flush();
+    return 0;
+}
+
 fn handleVerify(
     io: Io,
     arena: std.mem.Allocator,
@@ -1171,6 +1379,24 @@ fn handleVerify(
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "--container-storage")) {
+        if (rest.len != 2) {
+            try stderr.writeAll("usage: aethel verify --container-storage <file.aethel>\n");
+            try stderr.flush();
+            return 2;
+        }
+        return verifyContainerStorage(io, arena, rest[1], stdout, stderr);
+    }
+
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "--trait-comparison")) {
+        if (rest.len != 2) {
+            try stderr.writeAll("usage: aethel verify --trait-comparison <file.aethel>\n");
+            try stderr.flush();
+            return 2;
+        }
+        return verifyTraitComparison(io, arena, rest[1], stdout, stderr);
+    }
+
     var input_path: ?[]const u8 = null;
     var explicit_laws: ?[]const u8 = null;
     var run_lean = true;
@@ -1232,6 +1458,13 @@ fn handleVerify(
                 } else |_| {}
             }
         }
+    }
+
+    if (companion_path) |laws_path| {
+        const source = readSourceFile(io, arena, path, stderr) orelse return 1;
+        const laws = readSourceFile(io, arena, laws_path, stderr) orelse return 1;
+        if (try hasCollectionSourceLaws(arena, source, laws))
+            return verifyCollectionSourceLaws(io, arena, source, laws, run_lean, stdout, stderr);
     }
 
     var loaded = try aethel.module_loader.loadProgram(arena, io, path, companion_path);
@@ -1481,11 +1714,13 @@ fn printUsage(writer: *Io.Writer) Io.Writer.Error!void {
         \\  aethel parse <file.aethel>
         \\  aethel check [--explain-layout] [<file.aethel|dir>]
         \\  aethel verify [<file.aethel|dir>] [--laws <LAWS.aethel>] [--lean|--no-lean]
+        \\  aethel verify --trait-comparison <file.aethel>
+        \\  aethel verify --container-storage <file.aethel>
         \\  aethel emit-mir [--source-record] [<file.aethel|dir>]
         \\  aethel emit-mir --source <file.aethel>
         \\  aethel emit-mir --proof <file.aethel>
         \\  aethel emit-mir --package-source <file.aethel>
-        \\  aethel emit-zig [<file.aethel|dir>]
+        \\  aethel emit-zig [--container-trace] [<file.aethel|dir>]
         \\  aethel emit-rust-adapter [<file.aethel|dir>]
         \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm] [--release] [--offline] [--keep-zig]
         \\  aethel run [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-O debug|safe|fast|small] [--backend zig|llvm] [--release] [--offline] [--keep-zig]

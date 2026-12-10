@@ -21,6 +21,8 @@ import Aethel.Laws.PointScalars
 import Aethel.Laws.PointPackage
 import Aethel.Laws.PointDeclarations
 import Aethel.Laws.PointFlow
+import Aethel.Laws.PointCollections
+import Aethel.Laws.PointPermutation
 import Aethel.Laws.ExecutionProofs
 import Aethel.Laws.PointRecords
 import Aethel.Laws.PointRecordSource
@@ -46,6 +48,7 @@ import Aethel.Layout.CoBorrowPacking
 import Aethel.Layout.CacheLayout
 import Aethel.Borrow.IndexedBorrow
 import Aethel.Source.SourceCollection
+import Aethel.Source.SourceCollectionLaws
 import Aethel.Layout.ADTLayout
 import Aethel.Layout.PackedMIR
 import Aethel.Layout.PackedMIRSchedule
@@ -64,6 +67,12 @@ import Aethel.RustInterop.RustFFI
 import Aethel.RustInterop.RustBorrowedCall
 import Aethel.Math.IntInference
 import Aethel.Math.CategoricalTraits
+import Aethel.Tests.TraitResolutionTests
+import Aethel.Tests.ComparisonLawsTests
+import Aethel.Tests.TraitArtifactTests
+import Aethel.Tests.SourceTraitComparisonTests
+import Aethel.Tests.ContainerTraceTests
+import Aethel.Tests.SourceContainerTraceTests
 import Aethel.Math.NumericHierarchy
 import Aethel.Math.ComplexModel
 import Aethel.RustInterop.RustBorrowBridge

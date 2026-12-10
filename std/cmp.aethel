@@ -22,6 +22,10 @@ pub trait Ord(a) <= Eq(a) {
 
 pub trait Hash(a) <= Eq(a) {
   fn hash(x: a) -> u64
+  law respects_eq(x: a, y: a) {
+    when eq(x, y)
+    always hash(x) == hash(y)
+  }
 }
 
 pub default instance eq_u32: Eq(u32) {
@@ -34,6 +38,10 @@ pub default instance eq_u8: Eq(u8) {
 
 pub default instance eq_i8: Eq(i8) {
   fn eq(x: i8, y: i8) -> bool { x == y }
+}
+
+pub default instance eq_i32: Eq(i32) {
+  fn eq(x: i32, y: i32) -> bool { x == y }
 }
 
 pub default instance eq_u64: Eq(u64) {
@@ -93,5 +101,189 @@ pub fn compare_i32(a: i32, b: i32) -> Ordering {
     Gt
   } else {
     Eq
+  }
+}
+
+pub default instance ord_u8: Ord(u8) {
+  fn eq(x: u8, y: u8) -> bool { x == y }
+  fn compare(x: u8, y: u8) -> Ordering {
+    compare_u32(x as u32, y as u32)
+  }
+}
+
+pub default instance ord_i8: Ord(i8) {
+  fn eq(x: i8, y: i8) -> bool { x == y }
+  fn compare(x: i8, y: i8) -> Ordering {
+    compare_i32(x as i32, y as i32)
+  }
+}
+
+pub default instance ord_u32: Ord(u32) {
+  fn eq(x: u32, y: u32) -> bool { x == y }
+  fn compare(x: u32, y: u32) -> Ordering { compare_u32(x, y) }
+}
+
+pub default instance ord_i32: Ord(i32) {
+  fn eq(x: i32, y: i32) -> bool { x == y }
+  fn compare(x: i32, y: i32) -> Ordering { compare_i32(x, y) }
+}
+
+pub default instance ord_u64: Ord(u64) {
+  fn eq(x: u64, y: u64) -> bool { x == y }
+  fn compare(x: u64, y: u64) -> Ordering {
+    if x < y {
+      Lt
+    } else if x > y {
+      Gt
+    } else {
+      Eq
+    }
+  }
+}
+
+pub default instance ord_bool: Ord(bool) {
+  fn eq(x: bool, y: bool) -> bool { (x && y) || (!x && !y) }
+  fn compare(x: bool, y: bool) -> Ordering {
+    if !x && y {
+      Lt
+    } else if x && !y {
+      Gt
+    } else {
+      Eq
+    }
+  }
+}
+
+pub fn minimum(x: a, y: a) -> a with Ord(a) {
+  if x <= y { x } else { y }
+}
+
+pub fn maximum(x: a, y: a) -> a with Ord(a) {
+  if x <= y { y } else { x }
+}
+
+fn option_equal(x: Option(a), y: Option(a)) -> bool with Eq(a) {
+  case x {
+    None -> case y {
+      None -> true
+      Some(_) -> false
+    }
+    Some(left) -> case y {
+      None -> false
+      Some(right) -> left == right
+    }
+  }
+}
+
+pub default instance eq_option: Eq(Option(a)) with Eq(a) {
+  fn eq(x: Option(a), y: Option(a)) -> bool { option_equal(x, y) }
+}
+
+pub default instance ord_option: Ord(Option(a)) with Ord(a) {
+  fn eq(x: Option(a), y: Option(a)) -> bool { option_equal(x, y) }
+  fn compare(x: Option(a), y: Option(a)) -> Ordering {
+    case x {
+      None -> case y {
+        None -> Eq
+        Some(_) -> Lt
+      }
+      Some(left) -> case y {
+        None -> Gt
+        Some(right) -> compare(left, right)
+      }
+    }
+  }
+}
+
+fn result_equal(x: Result(a, b), y: Result(a, b)) -> bool with Eq(a), Eq(b) {
+  case x {
+    Err(left) -> case y {
+      Err(right) -> left == right
+      Ok(_) -> false
+    }
+    Ok(left) -> case y {
+      Err(_) -> false
+      Ok(right) -> left == right
+    }
+  }
+}
+
+pub default instance eq_result: Eq(Result(a, b)) with Eq(a), Eq(b) {
+  fn eq(x: Result(a, b), y: Result(a, b)) -> bool { result_equal(x, y) }
+}
+
+pub default instance ord_result: Ord(Result(a, b)) with Ord(a), Ord(b) {
+  fn eq(x: Result(a, b), y: Result(a, b)) -> bool { result_equal(x, y) }
+  fn compare(x: Result(a, b), y: Result(a, b)) -> Ordering {
+    case x {
+      Err(left) -> case y {
+        Err(right) -> compare(left, right)
+        Ok(_) -> Lt
+      }
+      Ok(left) -> case y {
+        Err(_) -> Gt
+        Ok(right) -> compare(left, right)
+      }
+    }
+  }
+}
+
+fn mix_hash(value: u64) -> u64 {
+  value *% 11400714819323198485
+}
+
+pub default instance hash_u8: Hash(u8) {
+  fn eq(x: u8, y: u8) -> bool { x == y }
+  fn hash(x: u8) -> u64 { mix_hash(x as u64) }
+}
+
+pub default instance hash_i8: Hash(i8) {
+  fn eq(x: i8, y: i8) -> bool { x == y }
+  fn hash(x: i8) -> u64 {
+    let key: i32 = (x as i32) + 128
+    mix_hash(key as u64)
+  }
+}
+
+pub default instance hash_u32: Hash(u32) {
+  fn eq(x: u32, y: u32) -> bool { x == y }
+  fn hash(x: u32) -> u64 { mix_hash(x as u64) }
+}
+
+pub default instance hash_i32: Hash(i32) {
+  fn eq(x: i32, y: i32) -> bool { x == y }
+  fn hash(x: i32) -> u64 {
+    let key: i64 = (x as i64) + 2147483648
+    mix_hash(key as u64)
+  }
+}
+
+pub default instance hash_u64: Hash(u64) {
+  fn eq(x: u64, y: u64) -> bool { x == y }
+  fn hash(x: u64) -> u64 { mix_hash(x) }
+}
+
+pub default instance hash_bool: Hash(bool) {
+  fn eq(x: bool, y: bool) -> bool { (x && y) || (!x && !y) }
+  fn hash(x: bool) -> u64 { if x { mix_hash(1) } else { mix_hash(0) } }
+}
+
+pub default instance hash_option: Hash(Option(a)) with Hash(a) {
+  fn eq(x: Option(a), y: Option(a)) -> bool { option_equal(x, y) }
+  fn hash(x: Option(a)) -> u64 {
+    case x {
+      None -> 0
+      Some(value) -> mix_hash(hash(value)) +% 1
+    }
+  }
+}
+
+pub default instance hash_result: Hash(Result(a, b)) with Hash(a), Hash(b) {
+  fn eq(x: Result(a, b), y: Result(a, b)) -> bool { result_equal(x, y) }
+  fn hash(x: Result(a, b)) -> u64 {
+    case x {
+      Err(value) -> mix_hash(hash(value)) +% 1
+      Ok(value) -> mix_hash(hash(value)) +% 2
+    }
   }
 }

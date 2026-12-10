@@ -1,0 +1,13 @@
+import std/set as set;
+import std/cmp as cmp;
+
+fn main() -> u8 {
+  let mut seen: Set(u8) = set.new();
+  let _ = set.insert(seen, 0);
+  let _ = set.insert(seen, 8);
+  let _ = set.insert(seen, 8);
+  let _ = set.remove(seen, 0);
+  let _ = set.contains(seen, 8);
+  let _ = set.contains(seen, 0);
+  0
+}

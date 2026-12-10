@@ -478,6 +478,13 @@ pub const Expr = union(enum) {
         span: Span,
         message: ?*const Expr,
     },
+    forall_expr: struct {
+        var_name: Span,
+        lo: *const Expr,
+        hi: *const Expr,
+        body: *const Expr,
+        span: Span,
+    },
     err: Span,
 
     pub fn getSpan(self: Expr) Span {
@@ -489,6 +496,7 @@ pub const Expr = union(enum) {
             .ident => |s| s,
             .upper_ident => |s| s,
             .placeholder => |s| s,
+            .forall_expr => |v| v.span,
             .unary => |v| v.span,
             .binary => |v| v.span,
             .cast => |v| v.span,
@@ -522,6 +530,7 @@ pub const Stmt = union(enum) {
                 path: []const Span,
                 args: []const *const Expr,
             },
+            unreachable_branch,
         },
     },
     let_stmt: struct {
@@ -550,6 +559,7 @@ pub const Stmt = union(enum) {
     while_stmt: struct {
         span: Span,
         cond: *const Expr,
+        invariants: []const LawClause = &.{},
         decreases: ?*const Expr,
         body: Block,
     },
@@ -557,6 +567,7 @@ pub const Stmt = union(enum) {
         span: Span,
         pattern: *const Pattern,
         iter: *const Expr,
+        invariants: []const LawClause = &.{},
         decreases: ?*const Expr,
         body: Block,
     },
@@ -672,6 +683,7 @@ pub const Decl = struct {
             params: []const Param,
             ret: ?*const TypeExpr,
             decreases: ?*const Expr,
+            contracts: []const LawClause = &.{},
             constraints: []const TraitConstraint = &.{},
             has_body: bool = true,
             body: Block,
@@ -1274,6 +1286,15 @@ pub fn formatExpr(source: []const u8, expr: *const Expr, depth: usize, writer: *
         .ident => |s| try writer.writeAll(s.slice(source)),
         .upper_ident => |s| try writer.writeAll(s.slice(source)),
         .placeholder => try writer.writeByte('_'),
+        .forall_expr => |fe| {
+            try writer.print("(forall {s} ", .{fe.var_name.slice(source)});
+            try formatExpr(source, fe.lo, depth, writer);
+            try writer.writeAll("..");
+            try formatExpr(source, fe.hi, depth, writer);
+            try writer.writeAll(" => ");
+            try formatExpr(source, fe.body, depth, writer);
+            try writer.writeByte(')');
+        },
         .unary => |u| {
             try writer.print("({s} ", .{u.op.symbol()});
             try formatExpr(source, u.operand, depth, writer);

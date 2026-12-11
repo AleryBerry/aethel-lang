@@ -1308,17 +1308,15 @@ def admitCollectionProofSource (package : PointPackage.CheckedSnapshot) :
       match hOut : out with
       | some _ => throw s!"function '{f.name}' may continue without returning"
       | none =>
-        if hNoLoopReturns : f.flow.loopReturnFree = true then
-          have accepted' : ArrAccepted (fun _ => contractPosts) facts f.flow none := by
-            simpa [retEnsures] using (hOut ▸ accepted)
-          certs := certs ++ [⟨f.name, scalarParams.map (·.id),
-            (f.params.filter (·.isArray)).map (·.id), f.arrayParamResults,
-            f.resultId, f.preconditions, contractPosts, facts, f.flow, none,
-            accepted', hNoLoopReturns,
-            fun fuel st hValid => accepted'.safe_and_cont fuel st hValid,
-            fun fuel st st' result hValid hRun =>
-              accepted'.return_posts hNoLoopReturns fuel st st' result hValid hRun⟩]
-        else pure ()
+        have accepted' : ArrAccepted (fun _ => contractPosts) facts f.flow none := by
+          simpa [retEnsures] using (hOut ▸ accepted)
+        certs := certs ++ [⟨f.name, scalarParams.map (·.id),
+          (f.params.filter (·.isArray)).map (·.id), f.arrayParamResults,
+          f.resultId, f.preconditions, contractPosts, facts, f.flow, none,
+          accepted',
+          fun fuel st hValid => accepted'.safe_and_cont fuel st hValid,
+          fun fuel st st' result hValid hRun =>
+            accepted'.return_posts fuel st st' result hValid hRun⟩]
     let mainFn := (fns.find? (·.name == "main")).getD headFn
     return ⟨mainFn, fns⟩
 

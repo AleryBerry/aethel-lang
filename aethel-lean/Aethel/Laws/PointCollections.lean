@@ -1501,17 +1501,6 @@ def ArrFlow.returnExprs : ArrFlow → List ArrExpr
     body.returnExprs ++ next.returnExprs
   | .call _ _ _ _ _ _ _ _ next => next.returnExprs
 
-def ArrFlow.loopReturnFree : ArrFlow → Bool
-  | .ret _ | .cont | .unreachable => true
-  | .bind _ _ next | .obligations _ next | .assert _ next | .arrayInit _ _ next
-  | .arrayRead _ _ _ next | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next
-  | .arrayCopy _ _ next => next.loopReturnFree
-  | .branch _ yes no => yes.loopReturnFree && no.loopReturnFree
-  | .ifJoin _ yes no next => yes.loopReturnFree && no.loopReturnFree && next.loopReturnFree
-  | .whileLoop _ _ _ body _ _ next | .forRange _ _ _ _ body _ _ next =>
-    body.returnExprs.isEmpty && body.loopReturnFree && next.loopReturnFree
-  | .call _ _ _ _ _ _ _ body next => body.loopReturnFree && next.loopReturnFree
-
 def ArrFlow.erase : ArrFlow → ArrFlow
   | .ret v => .ret v
   | .cont => .cont
@@ -1627,6 +1616,55 @@ private theorem runArrFor_noReturn (idx : Nat)
       rcases result with ⟨stBody, bodyResult⟩
       cases bodyResult with
       | some value => exact hBody st stBody value hRun
+      | none =>
+        have hRec : runArrFor idx runBody updates arrUpdates steps
+            (applyArrScalarUpdates ((idx, .add (.var idx) (.const 1)) :: updates) stBody,
+              applyArrEnvUpdates arrUpdates stBody.2) = some (st', some r) := by simpa [hRun] using h
+        exact ih (applyArrScalarUpdates ((idx, .add (.var idx) (.const 1)) :: updates) stBody,
+          applyArrEnvUpdates arrUpdates stBody.2) st' r hRec
+
+private theorem runArrWhile_returns_body (g : ArrProp)
+    (runBody : ArrState → Option (ArrState × Option Nat))
+    (updates : List (Nat × ArrExpr)) (arrUpdates : List (Nat × Nat))
+    (fuel : Nat) (st : ArrState) :
+    ∀ st' r, runArrWhile g runBody updates arrUpdates fuel st = some (st', some r) →
+      ∃ stB, runBody stB = some (st', some r) := by
+  induction fuel generalizing st with
+  | zero => intro st' r h; simp [runArrWhile] at h
+  | succ fuel ih =>
+    intro st' r h
+    by_cases hGuard : g.evalBool st = true
+    · simp only [runArrWhile, hGuard, ↓reduceIte] at h
+      cases hRun : runBody st with
+      | none => simp [hRun] at h
+      | some result =>
+        rcases result with ⟨stBody, bodyResult⟩
+        cases bodyResult with
+        | some value => exact ⟨st, by simpa [hRun] using h⟩
+        | none =>
+          have hRec : runArrWhile g runBody updates arrUpdates fuel
+              (applyArrScalarUpdates updates stBody, applyArrEnvUpdates arrUpdates stBody.2) =
+              some (st', some r) := by simpa [hRun] using h
+          exact ih (applyArrScalarUpdates updates stBody, applyArrEnvUpdates arrUpdates stBody.2) st' r hRec
+    · simp [runArrWhile, hGuard] at h
+
+private theorem runArrFor_returns_body (idx : Nat)
+    (runBody : ArrState → Option (ArrState × Option Nat))
+    (updates : List (Nat × ArrExpr)) (arrUpdates : List (Nat × Nat))
+    (steps : Nat) (st : ArrState) :
+    ∀ st' r, runArrFor idx runBody updates arrUpdates steps st = some (st', some r) →
+      ∃ stB, runBody stB = some (st', some r) := by
+  induction steps generalizing st with
+  | zero => intro st' r h; simp [runArrFor] at h
+  | succ steps ih =>
+    intro st' r h
+    simp only [runArrFor] at h
+    cases hRun : runBody st with
+    | none => simp [hRun] at h
+    | some result =>
+      rcases result with ⟨stBody, bodyResult⟩
+      cases bodyResult with
+      | some value => exact ⟨st, by simpa [hRun] using h⟩
       | none =>
         have hRec : runArrFor idx runBody updates arrUpdates steps
             (applyArrScalarUpdates ((idx, .add (.var idx) (.const 1)) :: updates) stBody,
@@ -1969,7 +2007,7 @@ private def ArrFlow.returnsThroughVar (id : Nat) (flow : ArrFlow) : Bool :=
   flow.returnExprs.all (fun e => e == .var id)
 
 private theorem ArrFlow.runAux_return_through_var {flow : ArrFlow} (id : Nat)
-    (hLoop : flow.loopReturnFree = true) (hReturns : flow.returnsThroughVar id = true)
+    (hReturns : flow.returnsThroughVar id = true)
     (fuel : Nat) (st st' : ArrState) (result : Nat)
     (hRun : flow.runAux fuel st = some (st', some result)) : st'.1 id = result := by
   induction flow generalizing fuel st st' result with
@@ -1983,20 +2021,17 @@ private theorem ArrFlow.runAux_return_through_var {flow : ArrFlow} (id : Nat)
   | cont => simp [ArrFlow.runAux] at hRun
   | unreachable => simp [ArrFlow.runAux] at hRun
   | bind var value next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
-    exact ih hLoop hReturns fuel (updateEnv st.1 var (value.eval st), st.2) st' result
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
+    exact ih hReturns fuel (updateEnv st.1 var (value.eval st), st.2) st' result
       (by simpa [ArrFlow.runAux] using hRun)
   | branch guard yes no ihYes ihNo =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true, ArrFlow.returnsThroughVar,
-      ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hLoop hReturns
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hReturns
     simp only [ArrFlow.runAux] at hRun
     split at hRun
-    · exact ihYes hLoop.1 hReturns.1 fuel st st' result hRun
-    · exact ihNo hLoop.2 hReturns.2 fuel st st' result hRun
+    · exact ihYes hReturns.1 fuel st st' result hRun
+    · exact ihNo hReturns.2 fuel st st' result hRun
   | ifJoin guard yes no next ihYes ihNo ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true, ArrFlow.returnsThroughVar,
-      ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hLoop hReturns
-    rcases hLoop with ⟨⟨hLY, hLN⟩, hLNext⟩
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hReturns
     rcases hReturns with ⟨⟨hRY, hRN⟩, hRNext⟩
     simp only [ArrFlow.runAux] at hRun
     split at hRun
@@ -2009,8 +2044,8 @@ private theorem ArrFlow.runAux_return_through_var {flow : ArrFlow} (id : Nat)
           have hVal : y = result := Option.some.inj (congrArg Prod.snd hEq)
           subst st'
           subst result
-          exact ihYes hLY hRY fuel st stY y hYesRun
-        | none => exact ihNext hLNext hRNext fuel stY st' result (by simpa [hYesRun] using hRun)
+          exact ihYes hRY fuel st stY y hYesRun
+        | none => exact ihNext hRNext fuel stY st' result (by simpa [hYesRun] using hRun)
     · cases hNoRun : no.runAux fuel st with
       | none => simp [hNoRun] at hRun
       | some p => rcases p with ⟨stN, retN⟩; cases retN with
@@ -2020,86 +2055,91 @@ private theorem ArrFlow.runAux_return_through_var {flow : ArrFlow} (id : Nat)
           have hVal : y = result := Option.some.inj (congrArg Prod.snd hEq)
           subst st'
           subst result
-          exact ihNo hLN hRN fuel st stN y hNoRun
-        | none => exact ihNext hLNext hRNext fuel stN st' result (by simpa [hNoRun] using hRun)
+          exact ihNo hRN fuel st stN y hNoRun
+        | none => exact ihNext hRNext fuel stN st' result (by simpa [hNoRun] using hRun)
   | whileLoop guard invs measure body updates arrUpdates next ihBody ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true, ArrFlow.returnsThroughVar,
-      ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hLoop hReturns
-    rcases hLoop with ⟨⟨hNoBody, hLBody⟩, hLNext⟩
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hReturns
     rcases hReturns with ⟨hRBody, hRNext⟩
-    have hBodyNo : body.returnExprs = [] := by
-      cases hRet : body.returnExprs with
-      | nil => rfl
-      | cons hd tl => simp [hRet] at hNoBody
     simp only [ArrFlow.runAux] at hRun
     cases hLoopRun : runArrWhile guard (body.runAux fuel) updates arrUpdates
         (measure.eval st + 1) st with
     | none => simp [hLoopRun] at hRun
     | some p => rcases p with ⟨stLoop, retLoop⟩; cases retLoop with
       | some v =>
-        exact False.elim (runArrWhile_noReturn guard (body.runAux fuel) updates arrUpdates
-          (measure.eval st + 1) st (fun s s' r h => body.noReturnResult hBodyNo fuel s s' r h)
-          stLoop v hLoopRun)
-      | none => exact ihNext hLNext hRNext fuel stLoop st' result (by simpa [hLoopRun] using hRun)
+        have hRetBody : ∃ stB, body.runAux fuel stB = some (stLoop, some v) :=
+          runArrWhile_returns_body guard (body.runAux fuel) updates arrUpdates
+            (measure.eval st + 1) st stLoop v hLoopRun
+        rcases hRetBody with ⟨stB, hBodyRun⟩
+        have hBodyEq : stLoop.1 id = v := ihBody hRBody fuel stB stLoop v hBodyRun
+        have hEq : (stLoop, some v) = (st', some result) := by
+          simpa [hLoopRun, Option.bind] using hRun
+        have hState : stLoop = st' := congrArg Prod.fst hEq
+        have hVal : v = result := Option.some.inj (congrArg Prod.snd hEq)
+        subst st'
+        subst result
+        exact hBodyEq
+      | none => exact ihNext hRNext fuel stLoop st' result (by simpa [hLoopRun] using hRun)
   | forRange idx lo hi invs body updates arrUpdates next ihBody ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true, ArrFlow.returnsThroughVar,
-      ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hLoop hReturns
-    rcases hLoop with ⟨⟨hNoBody, hLBody⟩, hLNext⟩
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs, List.all_append, Bool.and_eq_true] at hReturns
     rcases hReturns with ⟨hRBody, hRNext⟩
-    have hBodyNo : body.returnExprs = [] := by
-      cases hRet : body.returnExprs with
-      | nil => rfl
-      | cons hd tl => simp [hRet] at hNoBody
     simp only [ArrFlow.runAux] at hRun
     cases hLoopRun : runArrFor idx (body.runAux fuel) updates arrUpdates
         (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2) with
     | none => simp [hLoopRun] at hRun
     | some p => rcases p with ⟨stLoop, retLoop⟩; cases retLoop with
       | some v =>
-        exact False.elim (runArrFor_noReturn idx (body.runAux fuel) updates arrUpdates
-          (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2)
-          (fun s s' r h => body.noReturnResult hBodyNo fuel s s' r h) stLoop v hLoopRun)
-      | none => exact ihNext hLNext hRNext fuel stLoop st' result (by simpa [hLoopRun] using hRun)
+        have hRetBody : ∃ stB, body.runAux fuel stB = some (stLoop, some v) :=
+          runArrFor_returns_body idx (body.runAux fuel) updates arrUpdates
+            (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2) stLoop v hLoopRun
+        rcases hRetBody with ⟨stB, hBodyRun⟩
+        have hBodyEq : stLoop.1 id = v := ihBody hRBody fuel stB stLoop v hBodyRun
+        have hEq : (stLoop, some v) = (st', some result) := by
+          simpa [hLoopRun, Option.bind] using hRun
+        have hState : stLoop = st' := congrArg Prod.fst hEq
+        have hVal : v = result := Option.some.inj (congrArg Prod.snd hEq)
+        subst st'
+        subst result
+        exact hBodyEq
+      | none => exact ihNext hRNext fuel stLoop st' result (by simpa [hLoopRun] using hRun)
   | obligations goals next ih | assert goals next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
-    exact ih hLoop hReturns fuel st st' result (by simpa [ArrFlow.runAux] using hRun)
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
+    exact ih hReturns fuel st st' result (by simpa [ArrFlow.runAux] using hRun)
   | arrayInit arrId elems next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
-    exact ih hLoop hReturns fuel (st.1, updateArrEnv st.2 arrId
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
+    exact ih hReturns fuel (st.1, updateArrEnv st.2 arrId
       { len := (elems.map (·.eval st)).length, data := fun k => (elems.map (·.eval st))[k]?.getD 0 })
       st' result (by simpa [ArrFlow.runAux] using hRun)
   | arrayRead dstId arrId idx next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
     simp only [ArrFlow.runAux] at hRun
     split at hRun
-    · exact ih hLoop hReturns fuel (updateEnv st.1 dstId ((st.2 arrId).data (idx.eval st)), st.2) st' result hRun
+    · exact ih hReturns fuel (updateEnv st.1 dstId ((st.2 arrId).data (idx.eval st)), st.2) st' result hRun
     · simp at hRun
   | arrayWrite dstArrId srcArrId idx val next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
     simp only [ArrFlow.runAux] at hRun
     split at hRun
-    · exact ih hLoop hReturns fuel (st.1, updateArrEnv st.2 dstArrId ((st.2 srcArrId).write (idx.eval st) (val.eval st)))
+    · exact ih hReturns fuel (st.1, updateArrEnv st.2 dstArrId ((st.2 srcArrId).write (idx.eval st) (val.eval st)))
         st' result hRun
     · simp at hRun
   | arraySwap dstArrId srcArrId i j next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
     simp only [ArrFlow.runAux] at hRun
     split at hRun
-    · exact ih hLoop hReturns fuel (st.1, updateArrEnv st.2 dstArrId ((st.2 srcArrId).swap (i.eval st) (j.eval st)))
+    · exact ih hReturns fuel (st.1, updateArrEnv st.2 dstArrId ((st.2 srcArrId).swap (i.eval st) (j.eval st)))
         st' result hRun
     · simp at hRun
   | arrayCopy dstArrId srcArrId next ih =>
-    simp only [ArrFlow.loopReturnFree, ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hLoop hReturns
-    exact ih hLoop hReturns fuel (st.1, updateArrEnv st.2 dstArrId (st.2 srcArrId)) st' result
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
+    exact ih hReturns fuel (st.1, updateArrEnv st.2 dstArrId (st.2 srcArrId)) st' result
       (by simpa [ArrFlow.runAux] using hRun)
   | call callee scalarArgs arrayArgs resultId outputs pres posts body next ihBody ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true, ArrFlow.returnsThroughVar,
-      ArrFlow.returnExprs] at hLoop hReturns
+    simp only [ArrFlow.returnsThroughVar, ArrFlow.returnExprs] at hReturns
     rw [ArrFlow.runAux_call] at hRun
     cases hCall : runCallAux fuel st scalarArgs arrayArgs resultId outputs body with
     | none => simp [hCall] at hRun
     | some callSt =>
-      exact ihNext hLoop.2 hReturns fuel callSt st' result (by simpa [hCall, Option.bind] using hRun)
+      exact ihNext hReturns fuel callSt st' result (by simpa [hCall, Option.bind] using hRun)
 
 private theorem runArrWhile_congr (g : ArrProp) (r1 r2 : ArrState → Option (ArrState × Option Nat))
     (hR : ∀ s, r1 s = r2 s) (updates : List (Nat × ArrExpr)) (arrUpdates : List (Nat × Nat))
@@ -3574,7 +3614,6 @@ structure ArrFunctionCertificate where
   flow : ArrFlow
   out : Option (List ArrProp)
   accepted : ArrAccepted (fun _ => postconditions) facts flow out
-  noLoopReturns : flow.loopReturnFree = true
   runSafe : ∀ fuel st, (∀ f ∈ facts, f.Holds st) →
     flow.runAux fuel st ≠ none ∧
       (∀ st', flow.runAux fuel st = some (st', none) →
@@ -4314,7 +4353,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
                                             have hRetPosts := cert.returnPosts fuel input calleeSt result
                                               hInputFacts hBodyRun
                                             have hRetId : calleeSt.1 cert.resultId = result :=
-                                              ArrFlow.runAux_return_through_var cert.resultId cert.noLoopReturns
+                                              ArrFlow.runAux_return_through_var cert.resultId
                                                 hRetB fuel input calleeSt result hBodyRun
                                             have hCallResult : callSt.1 resultId = result := by
                                               simp [callSt, arrCallOutputState, updateEnv]
@@ -4589,6 +4628,261 @@ private theorem joinArrFacts_holds_no {facts : List ArrProp} {yes no : ArrFlow}
           (env1 := st.1) (env2 := st1.1) (aenv := st.2) hValid
           (fun k hk => hVN k (fun h => hk (List.mem_append_right _ h))))
         (fun k hk => hAN k (fun h => hk (List.mem_append_right _ h))) f hFr
+
+theorem runArrWhile_return_inv
+    {facts : List ArrProp} {guard : ArrProp} {invs : List ArrProp} {measure : ArrExpr}
+    {body : ArrFlow} {updates : List (Nat × ArrExpr)} {arrUpdates : List (Nat × Nat)}
+    {outBody : Option (List ArrProp)}
+    {fuel : Nat} {st st' : ArrState} {result : Nat}
+    (hDec : guard.isDecidable = true)
+    (hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
+    (hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
+    (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
+    (hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+    (hPres : ∀ outB, outBody = some outB →
+      (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
+      proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+    (hBodyCont : ∀ (fuel : Nat) (st : ArrState),
+      (∀ f ∈ (guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)), f.Holds st) →
+      body.runAux fuel st ≠ none ∧
+      (∀ st', body.runAux fuel st = some (st', none) →
+        ∃ outFacts, outBody = some outFacts ∧ ∀ f ∈ outFacts, f.Holds st'))
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : runArrWhile guard (body.runAux fuel) updates arrUpdates (measure.eval st + 1) st =
+      some (st', some result)) :
+    ∃ stBody, body.runAux fuel stBody = some (st', some result) ∧
+      (∀ f ∈ (guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)), f.Holds stBody) := by
+  let modVars := body.assignedVars ++ updates.map Prod.fst
+  let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
+  let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
+  have hInit0 : ∀ inv ∈ invs, inv.Holds st := fun inv hInv => proveArrPoint_sound _ _ st (hInit inv hInv) hValid
+  have hFr0 : ∀ f ∈ frameFacts, f.Holds st := fun f hf =>
+    filterArrAvoidsArrs_holds (arrs := modArrs) (env := st.1) (ae1 := st.2) (ae2 := st.2)
+      (filterArrAvoidsVars_holds (vars := modVars) (env1 := st.1) (env2 := st.1) (aenv := st.2) hValid
+        (fun _ _ => rfl)) (fun _ _ => rfl) f hf
+  have hRetWhile : ∀ (steps : Nat) (stCur : ArrState),
+      measure.eval stCur < steps →
+      (∀ inv ∈ invs, inv.Holds stCur) →
+      (∀ f ∈ frameFacts, f.Holds stCur) →
+      runArrWhile guard (body.runAux fuel) updates arrUpdates steps stCur = some (st', some result) →
+      ∃ stBody, body.runAux fuel stBody = some (st', some result) ∧
+        guard.Holds stBody ∧ (∀ inv ∈ invs, inv.Holds stBody) ∧ (∀ f ∈ frameFacts, f.Holds stBody) := by
+    intro steps
+    induction steps with
+    | zero => intro _ hLt; omega
+    | succ s ihS =>
+      intro stCur hLt hInvs hFr hRunStep
+      simp only [runArrWhile] at hRunStep
+      by_cases hG : guard.evalBool stCur = true
+      · simp only [hG, ↓reduceIte] at hRunStep
+        have hG' : guard.Holds stCur := (ArrProp.evalBool_eq_true_iff guard stCur hDec).mp hG
+        have hLoopValid : ∀ f ∈ (guard :: invs ++ frameFacts), f.Holds stCur := by
+          intro f hf
+          rcases List.mem_cons.mp hf with rfl | hf1
+          · exact hG'
+          · rcases List.mem_append.mp hf1 with hI | hF
+            · exact hInvs f hI
+            · exact hFr f hF
+        obtain ⟨hB, hBCont⟩ := hBodyCont fuel stCur hLoopValid
+        cases hRunB : body.runAux fuel stCur with
+        | none => exact False.elim (hB hRunB)
+        | some p =>
+          rcases p with ⟨st1, r1⟩
+          cases r1 with
+          | some v1 => exact ⟨stCur, by simpa [hRunB] using hRunStep, hG', hInvs, hFr⟩
+          | none =>
+            obtain ⟨outB, hOB, hOutB⟩ := hBCont st1 hRunB
+            obtain ⟨hVB, hAB⟩ := ArrFlow.runAux_preserves_unassigned fuel stCur st1 none body hRunB
+            let stNext : ArrState := (applyArrScalarUpdates updates st1, applyArrEnvUpdates arrUpdates st1.2)
+            have hMeas1 : measure.eval st1 = measure.eval stCur :=
+              eval_expr_congr_list hMeasV hMeasA hVB hAB
+            have hPresB := hPres outB hOB
+            have hMeasLt : (substLoopExpr updates arrUpdates measure).eval st1 < measure.eval st1 :=
+              proveArrPoint_sound _ _ st1 hPresB.2 hOutB
+            have hMeasNext : measure.eval stNext < s := by
+              have hEqM : (substLoopExpr updates arrUpdates measure).eval st1 = measure.eval stNext :=
+                substLoopTerm_eval.substLoopExpr_eval updates arrUpdates measure st1
+              omega
+            have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
+              intro inv hInv
+              have hPrv := proveArrPoint_sound _ _ st1 (hPresB.1 inv hInv) hOutB
+              exact (substLoopProp_holds updates arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
+            have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
+              intro f hf
+              have hAvA : (modArrs.all (fun a => f.avoidsArr a)) = true := (List.mem_filter.mp hf).2
+              have hAvV : (modVars.all (fun v => f.avoidsVar v)) = true := (List.mem_filter.mp (List.mem_filter.mp hf).1).2
+              have hEqV : ∀ v, v ∉ modVars → stCur.1 v = stNext.1 v := by
+                intro v hv
+                have hvB : v ∉ body.assignedVars := fun h => hv (List.mem_append_left _ h)
+                have hvU : v ∉ updates.map Prod.fst := fun h => hv (List.mem_append_right _ h)
+                exact (hVB v hvB).trans (applyArrScalarUpdates_eq_of_not_mem updates st1 v hvU).symm
+              have hEqA : ∀ a, a ∉ modArrs → stCur.2 a = stNext.2 a := by
+                intro a ha
+                have haB : a ∉ body.assignedArrs := fun h => ha (List.mem_append_left _ h)
+                have haU : a ∉ arrUpdates.map Prod.fst := fun h => ha (List.mem_append_right _ h)
+                exact (hAB a haB).trans (applyArrEnvUpdates_eq_of_not_mem arrUpdates st1.2 a haU).symm
+              have h1 : f.Holds (stCur.1, stNext.2) :=
+                filterArrAvoidsArrs_holds (facts := [f]) (arrs := modArrs)
+                  (env := stCur.1) (ae1 := stCur.2) (ae2 := stNext.2)
+                  (fun g hg => by simp only [List.mem_singleton] at hg; subst hg; exact hFr _ hf)
+                  hEqA f (by simp only [filterArrAvoidsArrs, List.mem_filter, List.mem_singleton, true_and]; exact hAvA)
+              exact filterArrAvoidsVars_holds (facts := [f]) (vars := modVars)
+                (env1 := stCur.1) (env2 := stNext.1) (aenv := stNext.2)
+                (fun g hg => by simp only [List.mem_singleton] at hg; subst hg; exact h1)
+                hEqV f (by simp only [filterArrAvoidsVars, List.mem_filter, List.mem_singleton, true_and]; exact hAvV)
+            have hRec : runArrWhile guard (body.runAux fuel) updates arrUpdates s stNext = some (st', some result) := by
+              simpa [hRunB] using hRunStep
+            exact ihS stNext hMeasNext hInvsNext hFrNext hRec
+      · simp [runArrWhile, hG] at hRunStep
+  have hFull := hRetWhile (measure.eval st + 1) st (by omega) hInit0 hFr0 hRun
+  rcases hFull with ⟨stBody, hBodyRun, hGuardBody, hInvsBody, hFrBody⟩
+  refine ⟨stBody, hBodyRun, ?_⟩
+  intro f hf
+  rcases List.mem_cons.mp hf with rfl | hf1
+  · exact hGuardBody
+  · rcases List.mem_append.mp hf1 with hI | hF
+    · exact hInvsBody f hI
+    · exact hFrBody f hF
+
+theorem runArrFor_return_inv
+    {facts : List ArrProp} {idx : Nat} {lo hi : ArrExpr} {invs : List ArrProp}
+    {body : ArrFlow} {updates : List (Nat × ArrExpr)} {arrUpdates : List (Nat × Nat)}
+    {outBody : Option (List ArrProp)}
+    {fuel : Nat} {st st' : ArrState} {result : Nat}
+    (hIdxNotIn : idx ∉ body.assignedVars)
+    (hLoV : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), lo.avoidsVar v = true)
+    (hHiV : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), hi.avoidsVar v = true)
+    (hLoA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true)
+    (hHiA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true)
+    (hSafe : ∀ inv ∈ invs, safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
+    (hEntry : proveArrPoint facts (.le lo hi) = true)
+    (hInit : ∀ inv ∈ invs, proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true)
+    (hPres : ∀ outB, outBody = some outB →
+      ∀ inv ∈ invs, proveArrPoint outB (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true)
+    (hBodyCont : ∀ (fuel : Nat) (st : ArrState),
+      (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)), f.Holds st) →
+      body.runAux fuel st ≠ none ∧
+      (∀ st', body.runAux fuel st = some (st', none) →
+        ∃ outFacts, outBody = some outFacts ∧ ∀ f ∈ outFacts, f.Holds st'))
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : runArrFor idx (body.runAux fuel) updates arrUpdates (hi.eval st - lo.eval st)
+      (updateEnv st.1 idx (lo.eval st), st.2) = some (st', some result)) :
+    ∃ stBody, body.runAux fuel stBody = some (st', some result) ∧
+      (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)), f.Holds stBody) := by
+  let upd := (idx, ArrExpr.add (.var idx) (.const 1)) :: updates
+  let modVars := idx :: (body.assignedVars ++ updates.map Prod.fst)
+  let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
+  let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
+  have hLe : lo.eval st ≤ hi.eval st := proveArrPoint_sound _ _ st hEntry hValid
+  have hFrame0 : ∀ f ∈ frameFacts, f.Holds (updateEnv st.1 idx (lo.eval st), st.2) :=
+    fun f hf => filterArrAvoidsArrs_holds (arrs := modArrs)
+      (env := updateEnv st.1 idx (lo.eval st)) (ae1 := st.2) (ae2 := st.2)
+      (filterArrAvoidsVars_holds (vars := modVars)
+        (env1 := st.1) (env2 := updateEnv st.1 idx (lo.eval st)) (aenv := st.2) hValid
+        (fun v hv => by have hNe : v ≠ idx := fun h => hv (by simp [modVars, h]); simp [updateEnv, hNe]))
+      (fun _ _ => rfl) f hf
+  have hLo0 : lo.eval (updateEnv st.1 idx (lo.eval st), st.2) = lo.eval st :=
+    ArrTerm.eval_congr_var.eval_congr_var_expr (hLoV idx (by simp))
+      (fun v hv => by simp [updateEnv, hv])
+  have hHi0 : hi.eval (updateEnv st.1 idx (lo.eval st), st.2) = hi.eval st :=
+    ArrTerm.eval_congr_var.eval_congr_var_expr (hHiV idx (by simp))
+      (fun v hv => by simp [updateEnv, hv])
+  have hInit0 : ∀ inv ∈ invs, inv.Holds (updateEnv st.1 idx (lo.eval st), st.2) := by
+    intro inv hInv
+    apply proveArrPoint_sound _ _ _ (hInit inv hInv)
+    intro f hf
+    rcases List.mem_cons.mp hf with rfl | hF
+    · simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte, hLo0]
+    · exact filterArrAvoidsVars_holds (vars := [idx])
+        (env1 := st.1) (env2 := updateEnv st.1 idx (lo.eval st)) (aenv := st.2) hValid
+        (fun v hv => by have hNe : v ≠ idx := fun h => hv (by simp [h]); simp [updateEnv, hNe]) f hF
+  have hRetFor : ∀ (steps : Nat) (stCur : ArrState),
+      stCur.1 idx + steps = hi.eval st →
+      lo.eval st ≤ stCur.1 idx →
+      lo.eval stCur = lo.eval st →
+      hi.eval stCur = hi.eval st →
+      (∀ inv ∈ invs, inv.Holds stCur) →
+      (∀ f ∈ frameFacts, f.Holds stCur) →
+      runArrFor idx (body.runAux fuel) updates arrUpdates steps stCur = some (st', some result) →
+      ∃ stBody, body.runAux fuel stBody = some (st', some result) ∧
+        (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++ frameFacts), f.Holds stBody) := by
+    intro steps
+    induction steps with
+    | zero => intro _ _ _ _ _ _ _ hRunStep; simp [runArrFor] at hRunStep
+    | succ s ihS =>
+      intro stCur hSum hGeLo hLoCur hHiCur hInvs hFr hRunStep
+      simp only [runArrFor] at hRunStep
+      have hLoopValid : ∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++ frameFacts), f.Holds stCur := by
+        intro f hf
+        rcases List.mem_cons.mp hf with rfl | hf1
+        · simp only [ArrProp.Holds, ArrExpr.eval, hLoCur]; exact hGeLo
+        · rcases List.mem_cons.mp hf1 with rfl | hf2
+          · simp only [ArrProp.Holds, ArrExpr.eval, hHiCur]; omega
+          · rcases List.mem_append.mp hf2 with hI | hF
+            · exact hInvs f hI
+            · exact hFr f hF
+      obtain ⟨hB, hBCont⟩ := hBodyCont fuel stCur hLoopValid
+      cases hRunB : body.runAux fuel stCur with
+      | none => exact False.elim (hB hRunB)
+      | some p =>
+        rcases p with ⟨st1, r1⟩
+        cases r1 with
+        | some v1 => exact ⟨stCur, by simpa [hRunB] using hRunStep, hLoopValid⟩
+        | none =>
+          obtain ⟨outB, hOB, hOutB⟩ := hBCont st1 hRunB
+          obtain ⟨hVB, hAB⟩ := ArrFlow.runAux_preserves_unassigned fuel stCur st1 none body hRunB
+          have hIdx1 : st1.1 idx = stCur.1 idx := (hVB idx hIdxNotIn).symm
+          let stNext : ArrState := (applyArrScalarUpdates upd st1, applyArrEnvUpdates arrUpdates st1.2)
+          have hNextIdx : stNext.1 idx = st1.1 idx + 1 := by
+            simp only [stNext, upd, applyArrScalarUpdates, List.map_cons, List.find?_cons, beq_self_eq_true, ArrExpr.eval]
+          have hEqV : ∀ v, v ∉ modVars → stCur.1 v = stNext.1 v := by
+            intro v hv
+            have hNe : v ≠ idx := fun h => hv (by simp [modVars, h])
+            have hvB : v ∉ body.assignedVars := fun h => hv (by simp [modVars, h])
+            have hvU : v ∉ upd.map Prod.fst := by
+              simp only [upd, List.map_cons, List.mem_cons, not_or]
+              exact ⟨hNe, fun h => hv (by simp [modVars, h])⟩
+            exact (hVB v hvB).trans (applyArrScalarUpdates_eq_of_not_mem upd st1 v hvU).symm
+          have hEqA : ∀ a, a ∉ modArrs → stCur.2 a = stNext.2 a := by
+            intro a ha
+            have haB : a ∉ body.assignedArrs := fun h => ha (List.mem_append_left _ h)
+            have haU : a ∉ arrUpdates.map Prod.fst := fun h => ha (List.mem_append_right _ h)
+            exact (hAB a haB).trans (applyArrEnvUpdates_eq_of_not_mem arrUpdates st1.2 a haU).symm
+          have hLo1 : lo.eval stNext = lo.eval st :=
+            (eval_expr_congr_list hLoV hLoA hEqV hEqA).trans hLoCur
+          have hHi1 : hi.eval stNext = hi.eval st :=
+            (eval_expr_congr_list hHiV hHiA hEqV hEqA).trans hHiCur
+          have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
+            intro inv hInv
+            have hPrv := proveArrPoint_sound _ _ st1 (hPres outB hOB inv hInv) hOutB
+            exact (substLoopProp_holds upd arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
+          have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
+            intro f hf
+            have hAvA := (List.mem_filter.mp hf).2
+            have hAvV := (List.mem_filter.mp (List.mem_filter.mp hf).1).2
+            have h1 : f.Holds (stCur.1, stNext.2) :=
+              filterArrAvoidsArrs_holds (facts := [f]) (arrs := modArrs)
+                (env := stCur.1) (ae1 := stCur.2) (ae2 := stNext.2)
+                (fun g hg => by simp only [List.mem_singleton] at hg; subst hg; exact hFr _ hf)
+                hEqA f (by simp only [filterArrAvoidsArrs, List.mem_filter, List.mem_singleton, true_and]; exact hAvA)
+            exact filterArrAvoidsVars_holds (facts := [f]) (vars := modVars)
+              (env1 := stCur.1) (env2 := stNext.1) (aenv := stNext.2)
+              (fun g hg => by simp only [List.mem_singleton] at hg; subst hg; exact h1)
+              hEqV f (by simp only [filterArrAvoidsVars, List.mem_filter, List.mem_singleton, true_and]; exact hAvV)
+          have hRec : runArrFor idx (body.runAux fuel) updates arrUpdates s stNext = some (st', some result) := by
+            simpa [hRunB] using hRunStep
+          exact ihS stNext (by rw [hNextIdx, hIdx1]; omega) (by rw [hNextIdx, hIdx1]; omega) hLo1 hHi1 hInvsNext hFrNext hRec
+  have hFull := hRetFor (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2)
+    (by simp [updateEnv]; omega) (by simp [updateEnv]) hLo0 hHi0 hInit0 hFrame0 hRun
+  exact hFull
 
 private theorem whileLoop_safe_and_cont
     {facts : List ArrProp} {guard : ArrProp} {invs : List ArrProp} {measure : ArrExpr}
@@ -5195,14 +5489,12 @@ theorem ArrAccepted.return_posts
     {posts : List ArrProp} {facts : List ArrProp} {flow : ArrFlow}
     {out : Option (List ArrProp)}
     (acc : ArrAccepted (fun _ => posts) facts flow out)
-    (hNoLoopReturns : flow.loopReturnFree = true)
     (fuel : Nat) (st st' : ArrState) (result : Nat)
     (hValid : ∀ f ∈ facts, f.Holds st)
     (hRun : flow.runAux fuel st = some (st', some result)) :
     ∀ p ∈ posts, p.Holds st' := by
   induction acc generalizing fuel st st' result with
   | ret hRet =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     simp only [ArrFlow.runAux] at hRun
     cases hRun
     intro p hp
@@ -5210,7 +5502,6 @@ theorem ArrAccepted.return_posts
   | cont => simp [ArrFlow.runAux] at hRun
   | unreachable hRef => exact False.elim (refuteArrFacts_sound _ st hRef hValid)
   | @bind facts id value next out hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     have hNextValid : ∀ f ∈
         (if value.avoidsVar id then [.eq (.var id) value] else []) ++ filterArrAvoidsVars [id] facts,
         f.Holds (updateEnv st.1 id (value.eval st), st.2) := by
@@ -5229,16 +5520,13 @@ theorem ArrAccepted.return_posts
             simp only [updateEnv]; split <;> first | contradiction | rfl) f hFr
     have hRunNext : next.runAux fuel (updateEnv st.1 id (value.eval st), st.2) =
         some (st', some result) := by simpa [ArrFlow.runAux] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel (updateEnv st.1 id (value.eval st), st.2) st' result hNextValid hRunNext
+    exact ih fuel (updateEnv st.1 id (value.eval st), st.2) st' result hNextValid hRunNext
   | @branch facts guard yes no hDec hYes hNo ihY ihN =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true] at hNoLoopReturns
     simp only [ArrFlow.runAux] at hRun
     by_cases hG : guard.evalBool st = true
     · simp only [hG, ↓reduceIte] at hRun
       have hGuard : guard.Holds st := (ArrProp.evalBool_eq_true_iff guard st hDec).mp hG
-      exact ihY (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns.1)
-        fuel st st' result
+      exact ihY fuel st st' result
         (fun f hf => by
           rcases List.mem_cons.mp hf with rfl | hf
           · exact hGuard
@@ -5247,14 +5535,12 @@ theorem ArrAccepted.return_posts
       have hGuard : (ArrProp.not guard).Holds st := by
         intro hH
         exact hG ((ArrProp.evalBool_eq_true_iff guard st hDec).mpr hH)
-      exact ihN (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns.2)
-        fuel st st' result
+      exact ihN fuel st st' result
         (fun f hf => by
           rcases List.mem_cons.mp hf with rfl | hf
           · exact hGuard
           · exact hValid f hf) hRun
   | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext ihY ihN ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true] at hNoLoopReturns
     simp only [ArrFlow.runAux] at hRun
     by_cases hG : guard.evalBool st = true
     · simp only [hG, ↓reduceIte] at hRun
@@ -5276,7 +5562,7 @@ theorem ArrAccepted.return_posts
           have hState : stY = st' := congrArg Prod.fst hEq
           intro p hp
           rw [← hState]
-          exact ihY hNoLoopReturns.1.1 fuel st stY y hYValid hYesRun p hp
+          exact ihY fuel st stY y hYValid hYesRun p hp
         | none =>
           have hSafeY := hYes.safe_and_cont fuel st hYValid
           obtain ⟨factsY, hOY, hFactsY⟩ := hSafeY.2 stY hRunY
@@ -5286,7 +5572,7 @@ theorem ArrAccepted.return_posts
           have hNextValid : ∀ f ∈ joinArrFacts facts yes no outY outN, f.Holds stY :=
             joinArrFacts_holds_yes (outY := outY) (outN := outN) (fy := factsY)
               hOY hValid hFactsY hVarsY hArrsY
-          exact ihNext hNoLoopReturns.2 fuel stY st' result hNextValid hRunNext
+          exact ihNext fuel stY st' result hNextValid hRunNext
     · simp only [hG, Bool.false_eq_true, ↓reduceIte] at hRun
       have hGuard : (ArrProp.not guard).Holds st := by
         intro hH
@@ -5308,7 +5594,7 @@ theorem ArrAccepted.return_posts
           have hState : stN = st' := congrArg Prod.fst hEq
           intro p hp
           rw [← hState]
-          exact ihN hNoLoopReturns.1.2 fuel st stN y hNValid hNoRun p hp
+          exact ihN fuel st stN y hNValid hNoRun p hp
         | none =>
           have hSafeN := hNo.safe_and_cont fuel st hNValid
           obtain ⟨factsN, hON, hFactsN⟩ := hSafeN.2 stN hRunN
@@ -5318,9 +5604,8 @@ theorem ArrAccepted.return_posts
           have hNextValid : ∀ f ∈ joinArrFacts facts yes no outY outN, f.Holds stN :=
             joinArrFacts_holds_no (outY := outY) (outN := outN) (fn_ := factsN)
               hON hValid hFactsN hVarsN hArrsN
-          exact ihNext hNoLoopReturns.2 fuel stN st' result hNextValid hRunNext
+          exact ihNext fuel stN st' result hNextValid hRunNext
   | @obligations facts goals next out hGoals hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     have hNextValid : ∀ f ∈ goals ++ facts, f.Holds st := by
       intro f hf
       rcases List.mem_append.mp hf with hG | hF
@@ -5328,10 +5613,8 @@ theorem ArrAccepted.return_posts
       · exact hValid f hF
     have hRunNext : next.runAux fuel st = some (st', some result) := by
       simpa [ArrFlow.runAux] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel st st' result hNextValid hRunNext
+    exact ih fuel st st' result hNextValid hRunNext
   | @assert facts clauses next out hClauses hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     have hNextValid : ∀ f ∈ clauses ++ facts, f.Holds st := by
       intro f hf
       rcases List.mem_append.mp hf with hC | hF
@@ -5339,10 +5622,8 @@ theorem ArrAccepted.return_posts
       · exact hValid f hF
     have hRunNext : next.runAux fuel st = some (st', some result) := by
       simpa [ArrFlow.runAux] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel st st' result hNextValid hRunNext
+    exact ih fuel st st' result hNextValid hRunNext
   | @arrayInit facts arrId elems next out hAv hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     simp only [ArrFlow.runAux] at hRun
     let vals := elems.map (·.eval st)
     let av : ArrVal := { len := vals.length, data := fun k => vals[k]?.getD 0 }
@@ -5377,10 +5658,8 @@ theorem ArrAccepted.return_posts
               simp [st'Init, updateArrEnv, hNe]) f hFrame
     have hRunNext : next.runAux fuel st'Init = some (st', some result) := by
       simpa [ArrFlow.runAux, st'Init, vals, av] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel st'Init st' result hNextValid hRunNext
+    exact ih fuel st'Init st' result hNextValid hRunNext
   | @arrayRead facts dstId arrId idx next out hBound hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     have hLt : idx.eval st < (st.2 arrId).len := proveArrPoint_sound _ _ st hBound hValid
     simp only [ArrFlow.runAux, hLt, ↓reduceIte] at hRun
     let stRead := (updateEnv st.1 dstId ((st.2 arrId).data (idx.eval st)), st.2)
@@ -5408,20 +5687,16 @@ theorem ArrAccepted.return_posts
             simp [stRead, updateEnv, hNe]) f hRest
     have hRunNext : next.runAux fuel stRead = some (st', some result) := by
       simpa [ArrFlow.runAux, hLt, stRead] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel stRead st' result hNextValid hRunNext
+    exact ih fuel stRead st' result hNextValid hRunNext
   | @arrayWrite facts dstArrId srcArrId idx val next out hNe hAvIdx hAvVal hBound hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     have hLt : idx.eval st < (st.2 srcArrId).len := proveArrPoint_sound _ _ st hBound hValid
     simp only [ArrFlow.runAux, hLt, ↓reduceIte] at hRun
     let stWrite := (st.1, updateArrEnv st.2 dstArrId ((st.2 srcArrId).write (idx.eval st) (val.eval st)))
     have hNextValid := arrayWrite_facts_holds hNe hAvIdx hAvVal hLt hValid
     have hRunNext : next.runAux fuel stWrite = some (st', some result) := by
       simpa [ArrFlow.runAux, hLt, stWrite] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel stWrite st' result hNextValid hRunNext
+    exact ih fuel stWrite st' result hNextValid hRunNext
   | @arraySwap facts dstArrId srcArrId i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     have hLtI : i.eval st < (st.2 srcArrId).len := proveArrPoint_sound _ _ st hBoundI hValid
     have hLtJ : j.eval st < (st.2 srcArrId).len := proveArrPoint_sound _ _ st hBoundJ hValid
     simp only [ArrFlow.runAux, hLtI, hLtJ, Bool.and_self] at hRun
@@ -5429,10 +5704,8 @@ theorem ArrAccepted.return_posts
     have hNextValid := arraySwap_facts_holds hNe hAvI hAvJ hLtI hLtJ hValid
     have hRunNext : next.runAux fuel stSwap = some (st', some result) := by
       simpa [ArrFlow.runAux, hLtI, hLtJ, stSwap] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel stSwap st' result hNextValid hRunNext
+    exact ih fuel stSwap st' result hNextValid hRunNext
   | @arrayCopy facts dstArrId srcArrId next out hNe hNext ih =>
-    simp only [ArrFlow.loopReturnFree] at hNoLoopReturns
     simp only [ArrFlow.runAux] at hRun
     let aenv' := updateArrEnv st.2 dstArrId (st.2 srcArrId)
     let stCopy := (st.1, aenv')
@@ -5462,10 +5735,8 @@ theorem ArrAccepted.return_posts
               (env := st.1) (ae1 := st.2) (ae2 := aenv') hValid hOther f hFr
     have hRunNext : next.runAux fuel stCopy = some (st', some result) := by
       simpa [ArrFlow.runAux, stCopy, aenv'] using hRun
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns)
-      fuel stCopy st' result hNextValid hRunNext
+    exact ih fuel stCopy st' result hNextValid hRunNext
   | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out hCall hNext ih =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true] at hNoLoopReturns
     obtain ⟨callSt, hCallRun, hPost, hFrame⟩ := hCall fuel st hValid
     rw [ArrFlow.runAux_call, hCallRun] at hRun
     have hNextValid : ∀ f ∈ posts ++
@@ -5476,11 +5747,9 @@ theorem ArrAccepted.return_posts
       rcases List.mem_append.mp hf with hPostMem | hFrameMem
       · exact hPost f hPostMem
       · exact hFrame f hFrameMem
-    exact ih (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns.2)
-      fuel callSt st' result hNextValid hRun
+    exact ih fuel callSt st' result hNextValid hRun
   | @whileLoop facts guard invs measure body updates arrUpdates next outBody out
       hDec hMeasV hMeasA hSafe hInit hBody hPres hNext ihB ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true] at hNoLoopReturns
     have hBodySafe : ∀ fuel st,
         (∀ f ∈ (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -5501,11 +5770,6 @@ theorem ArrAccepted.return_posts
       exact hNext.safe_and_cont fuel st hV
     have hLoop := whileLoop_safe_and_cont (fuel := fuel) (st := st)
       hDec hMeasV hMeasA hSafe hInit hPres hBodySafe hNextSafe hValid
-    have hBodyNo : body.returnExprs = [] := by
-      have hEmpty : body.returnExprs.isEmpty = true := hNoLoopReturns.1.1
-      cases hRet : body.returnExprs with
-      | nil => rfl
-      | cons hd tl => simp [List.isEmpty, hRet] at hEmpty
     have hRunWhile : runArrWhile guard (body.runAux fuel) updates arrUpdates (measure.eval st + 1) st =
         some (st', some result) ∨ ∃ stEnd, runArrWhile guard (body.runAux fuel) updates arrUpdates
           (measure.eval st + 1) st = some (stEnd, none) ∧ next.runAux fuel stEnd = some (st', some result) := by
@@ -5518,9 +5782,9 @@ theorem ArrAccepted.return_posts
         | some r => exact Or.inl (by simpa [hW] using hRun)
         | none => exact Or.inr ⟨stEnd, rfl, by simpa [hW] using hRun⟩
     rcases hRunWhile with hRet | ⟨stEnd, hExitRun, hRunNext⟩
-    · exact False.elim (runArrWhile_noReturn guard (body.runAux fuel) updates arrUpdates
-        (measure.eval st + 1) st (fun s s' r h => body.noReturnResult hBodyNo fuel s s' r h)
-        st' result hRet)
+    · rcases runArrWhile_return_inv hDec hMeasV hMeasA hSafe hInit hPres hBodySafe hValid hRet
+        with ⟨stBody, hBodyRun, hBodyValid⟩
+      exact ihB fuel stBody st' result hBodyValid hBodyRun
     · have hExit := hLoop.2.2 stEnd hExitRun
       have hNextValid : ∀ f ∈ .not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -5531,11 +5795,9 @@ theorem ArrAccepted.return_posts
         · rcases List.mem_append.mp hf1 with hI | hF
           · exact hExit.2.1 f hI
           · exact hExit.2.2 f hF
-      exact ihNext (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns.2)
-        fuel stEnd st' result hNextValid hRunNext
+      exact ihNext fuel stEnd st' result hNextValid hRunNext
   | @forRange facts idx lo hi invs body updates arrUpdates next outBody out
       hIdxNotIn hIdxNotUpd hLoV hHiV hLoA hHiA hSafe hEntry hInit hBody hPres hNext ihB ihNext =>
-    simp only [ArrFlow.loopReturnFree, Bool.and_eq_true] at hNoLoopReturns
     have hBodySafe : ∀ fuel st,
         (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -5556,41 +5818,34 @@ theorem ArrAccepted.return_posts
       exact hNext.safe_and_cont fuel st hV
     have hFor := forRange_safe_and_cont (fuel := fuel) (st := st)
       hIdxNotIn hIdxNotUpd hLoV hHiV hLoA hHiA hSafe hEntry hInit hPres hBodySafe hNextSafe hValid
-    have hBodyNo : body.returnExprs = [] := by
-      have hEmpty : body.returnExprs.isEmpty = true := hNoLoopReturns.1.1
-      cases hRet : body.returnExprs with
-      | nil => rfl
-      | cons hd tl => simp [List.isEmpty, hRet] at hEmpty
-    simp only [ArrFlow.runAux] at hRun
-    let loV := lo.eval st
-    let hiV := hi.eval st
-    let stInit := (updateEnv st.1 idx loV, st.2)
-    cases hF : runArrFor idx (body.runAux fuel) updates arrUpdates (hi.eval st - lo.eval st)
-        (updateEnv st.1 idx (lo.eval st), st.2) with
-    | none => simp [hF] at hRun
-    | some p =>
-      rcases p with ⟨stEnd, rEnd⟩
-      cases rEnd with
-      | some r =>
-        have hOuter : runArrFor idx (body.runAux fuel) updates arrUpdates (hiV - loV) stInit =
-            some (stEnd, some r) := hF
-        exact False.elim (runArrFor_noReturn idx (body.runAux fuel) updates arrUpdates (hiV - loV)
-          stInit (fun s s' v h => body.noReturnResult hBodyNo fuel s s' v h) stEnd r hOuter)
-      | none =>
-        have hRunNext : next.runAux fuel stEnd = some (st', some result) := by
-          simpa [hF, loV, hiV, stInit] using hRun
-        have hExit := hFor.2.2 stEnd hF
-        have hNextValid : ∀ f ∈ .eq (.var idx) hi :: invs ++
-            filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
-              (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts), f.Holds stEnd := by
-          intro f hf
-          rcases List.mem_cons.mp hf with rfl | hf1
-          · simp only [ArrProp.Holds, ArrExpr.eval]
-            rw [hExit.1, hExit.2.1]
-          · rcases List.mem_append.mp hf1 with hI | hF
-            · exact hExit.2.2.1 f hI
-            · exact hExit.2.2.2 f hF
-        exact ihNext (by simpa [ArrFlow.loopReturnFree] using hNoLoopReturns.2)
-          fuel stEnd st' result hNextValid hRunNext
+    have hRunFor : runArrFor idx (body.runAux fuel) updates arrUpdates (hi.eval st - lo.eval st)
+        (updateEnv st.1 idx (lo.eval st), st.2) = some (st', some result) ∨
+      ∃ stEnd, runArrFor idx (body.runAux fuel) updates arrUpdates (hi.eval st - lo.eval st)
+        (updateEnv st.1 idx (lo.eval st), st.2) = some (stEnd, none) ∧ next.runAux fuel stEnd = some (st', some result) := by
+      simp only [ArrFlow.runAux] at hRun
+      cases hF : runArrFor idx (body.runAux fuel) updates arrUpdates (hi.eval st - lo.eval st)
+          (updateEnv st.1 idx (lo.eval st), st.2) with
+      | none => simp [hF] at hRun
+      | some p =>
+        rcases p with ⟨stEnd, rEnd⟩
+        cases rEnd with
+        | some r => exact Or.inl (by simpa [hF] using hRun)
+        | none => exact Or.inr ⟨stEnd, rfl, by simpa [hF] using hRun⟩
+    rcases hRunFor with hRet | ⟨stEnd, hExitRun, hRunNext⟩
+    · rcases runArrFor_return_inv hIdxNotIn hLoV hHiV hLoA hHiA hSafe hEntry hInit hPres
+        hBodySafe hValid hRet with ⟨stBody, hBodyRun, hBodyValid⟩
+      exact ihB fuel stBody st' result hBodyValid hBodyRun
+    · have hExit := hFor.2.2 stEnd hExitRun
+      have hNextValid : ∀ f ∈ .eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts), f.Holds stEnd := by
+        intro f hf
+        rcases List.mem_cons.mp hf with rfl | hf1
+        · simp only [ArrProp.Holds, ArrExpr.eval]
+          rw [hExit.1, hExit.2.1]
+        · rcases List.mem_append.mp hf1 with hI | hF
+          · exact hExit.2.2.1 f hI
+          · exact hExit.2.2.2 f hF
+      exact ihNext fuel stEnd st' result hNextValid hRunNext
 
 end Aethel.PointCollections

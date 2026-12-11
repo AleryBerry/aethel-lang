@@ -1378,6 +1378,10 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.PointCollections.refuteArrFacts_sound
 #print axioms Aethel.PointCollections.ArrFlow.erase_preserves_run
 #print axioms Aethel.PointCollections.ArrAccepted.bounds_and_asserts_safe
+#print axioms Aethel.PointCollections.ArrAccepted.safe_and_cont
+#print axioms Aethel.PointCollections.ArrAccepted.return_posts
+#print axioms Aethel.PointCollections.runArrWhile_return_inv
+#print axioms Aethel.PointCollections.runArrFor_return_inv
 #print axioms Aethel.PointCollections.arrBounds_refines_byteCollection
 #print axioms Aethel.PointCollections.ArrVal.swap_perm
 #print axioms Aethel.SourceVerification.CollectionLawKind.check_sound

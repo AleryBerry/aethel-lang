@@ -10,10 +10,10 @@ handle it has ever issued.
 
 The abstract model is deliberately minimal:
 
-  `store = (live : Handle → Option T)` paired with `(issued : Finset Handle)`.
+  `store = (live : Handle → Option T)` paired with `(issued : List Handle)`.
 
 `live h` is `some v` exactly when handle `h` currently addresses value `v`;
-`issued` is the set of every handle the store has ever returned. Four laws
+`issued` is the list recording every handle the store has ever returned. Four laws
 (`spawn_get`, `despawn_kills`, `frame`, `fresh`) are stated as propositions over
 an abstract store-interface, and a concrete reference implementation is shown to
 satisfy all four — every proof is complete, with no holes, no placeholders, and
@@ -42,50 +42,10 @@ inductive Result (α : Type u) (ε : Type v) where
 inductive Full where
   | full
 
-/--
-A finite set of handles, represented as a list. Membership (`∈`) is the set
-relation. The reference implementation only ever inserts *fresh* handles, so the
-underlying list is duplicate-free in practice; the laws only ever test
-membership, so no separate deduplication invariant is required here.
--/
-structure Finset (α : Type u) where
-  entries : List α
-
-namespace Finset
-
-protected def mem (a : α) (s : Finset α) : Prop := a ∈ s.entries
-
-instance : Membership α (Finset α) := ⟨Finset.mem⟩
-
-/-- The empty set. -/
-def empty : Finset α := ⟨[]⟩
-
-theorem mem_empty (a : α) : a ∈ (empty : Finset α) ↔ False := by
-  simp [Membership.mem, Finset.mem, empty]
-
-/-- Insert `a` into `s`. -/
-def insert (a : α) (s : Finset α) : Finset α := ⟨a :: s.entries⟩
-
-theorem mem_insert_self (a : α) (s : Finset α) : a ∈ insert a s := by
-  simp [Membership.mem, Finset.mem, insert]
-
-theorem mem_insert_of_ne {a b : α} (s : Finset α) (hne : a ≠ b) :
-    a ∈ insert b s ↔ a ∈ s := by
-  simp only [Membership.mem, Finset.mem, insert, List.mem_cons]
-  constructor
-  · intro h
-    rcases h with hEq | hMem
-    · exact False.elim (hne hEq)
-    · exact hMem
-  · intro hMem
-    exact Or.inr hMem
-
-end Finset
-
-/-- The abstract entity store: live handles plus the set of every handle ever returned. -/
+/-- The abstract entity store: live handles plus every handle ever returned. -/
 structure Store (T : Type u) where
   live : Handle → Option T
-  issued : Finset Handle
+  issued : List Handle
 
 /--
 Store operations, threading the store explicitly. `S` is the concrete store
@@ -96,7 +56,7 @@ structure EntityStore (S : Type u → Type u) (T : Type u) where
   spawn : S T → T → Result (Entity T × S T) Full
   despawn : S T → Handle → Option T × S T
   get : S T → Handle → Option T
-  issued : S T → Finset Handle
+  issued : S T → List Handle
 
 /-- One step of store evolution. -/
 inductive Step (ops : EntityStore S T) : S T → S T → Prop where
@@ -141,7 +101,7 @@ Two well-formedness invariants are carried structurally so that `fresh` and the
 
 structure RefStore (T : Type u) where
   live : Handle → Option T
-  issued : Finset Handle
+  issued : List Handle
   next : Nat
   wf_index : ∀ h, h ∈ issued → h.index < next
   wf_live : ∀ h v, live h = some v → h ∈ issued
@@ -158,48 +118,45 @@ def despawn (s : RefStore T) (h : Handle) : Option T × RefStore T :=
      wf_index := s.wf_index
      wf_live := by
        intro h' w hLive
-       dsimp at hLive
        by_cases hEq : h' = h
        · exfalso
-         rw [hEq] at hLive
-         rw [if_pos rfl] at hLive
-         cases hLive
-       · rw [if_neg hEq] at hLive
-         exact s.wf_live h' w hLive })
+         subst h'
+         simp at hLive
+       · have hLive' : s.live h' = some w := by
+           simpa [hEq] using hLive
+         exact s.wf_live h' w hLive' })
 
 def spawn (s : RefStore T) (v : T) : Result (Entity T × RefStore T) Full :=
   let h : Handle := ⟨s.next, 0⟩
   .ok (⟨h, v⟩,
-   { live := fun h' => if h' = h then some v else s.live h'
-     issued := Finset.insert h s.issued
-     next := s.next + 1
-     wf_index := by
-       intro h' hMem
-       by_cases hEq : h' = h
-       · rw [hEq]
-         dsimp [Handle.index]
-         omega
-       · have hMem' : h' ∈ s.issued := (Finset.mem_insert_of_ne s.issued hEq).mp hMem
-         have hlt := s.wf_index h' hMem'
-         omega
-     wf_live := by
-       intro h' w hLive
-       dsimp at hLive
-       by_cases hEq : h' = h
-       · rw [hEq]
-         exact Finset.mem_insert_self h s.issued
-       · rw [if_neg hEq] at hLive
-         have hMem : h' ∈ s.issued := s.wf_live h' w hLive
-         exact (Finset.mem_insert_of_ne s.issued hEq).mpr hMem })
+    { live := fun h' => if h' = h then some v else s.live h'
+      issued := h :: s.issued
+      next := s.next + 1
+      wf_index := by
+        intro h' hMem
+        rcases List.mem_cons.mp hMem with hEq | hOld
+        · subst h'
+          change s.next < s.next + 1
+          omega
+        · have hlt := s.wf_index h' hOld
+          omega
+      wf_live := by
+        intro h' w hLive
+        by_cases hEq : h' = h
+        · rw [hEq]
+          exact List.mem_cons_self
+        · have hLive' : s.live h' = some w := by
+            simpa [hEq] using hLive
+          exact List.mem_cons_of_mem _ (s.wf_live h' w hLive') })
 
 /-- The empty reference store. -/
 def empty : RefStore T :=
   { live := fun _ => none
-    issued := Finset.empty
+    issued := []
     next := 0
     wf_index := by
-      intro h hMem
-      exact False.elim ((Finset.mem_empty h).mp hMem)
+      intro _ hMem
+      cases hMem
     wf_live := by
       intro h v hLive
       cases hLive }
@@ -229,16 +186,15 @@ private theorem preserved_step {T : Type u} (h : Handle) {s s' : RefStore T}
     have hNe : h ≠ ⟨s.next, 0⟩ := by
       intro hEq
       rw [hEq] at hlt
-      dsimp [Handle.index] at hlt
       omega
     constructor
     · dsimp [RefStore.get]
       rw [if_neg hNe]
       exact hNone
-    · exact (Finset.mem_insert_of_ne s.issued hNe).mpr hIssued
+    · exact List.mem_cons_of_mem _ hIssued
   | despawn h2 v hDespawn =>
     dsimp [RefStore.despawn] at hDespawn
-    injection hDespawn with hLive hS'
+    injection hDespawn with _hLive hS'
     subst s'
     constructor
     · dsimp [RefStore.get]
@@ -267,8 +223,7 @@ theorem ref_satisfies_spawn_get {T : Type u} : LawSpawnGet (refOps (T := T)) := 
   dsimp [RefStore.spawn] at hSpawn
   injection hSpawn with hPair
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj hPair
-  dsimp [RefStore.get]
-  simp
+  simp [RefStore.get]
 
 theorem ref_satisfies_despawn_kills {T : Type u} : LawDespawnKills (refOps (T := T)) := by
   intro s h v s' hDespawn
@@ -304,7 +259,7 @@ theorem ref_satisfies_frame {T : Type u} : LawFrame (refOps (T := T)) := by
       exact hNe hEq2.symm
   · intro v s' hDespawn
     dsimp [RefStore.despawn] at hDespawn
-    injection hDespawn with hLive hS'
+    injection hDespawn with _hLive hS'
     subst s'
     dsimp [RefStore.get]
     rw [if_neg]
@@ -317,10 +272,9 @@ theorem ref_satisfies_fresh {T : Type u} : LawFresh (refOps (T := T)) := by
   dsimp [RefStore.spawn] at hSpawn
   injection hSpawn with hPair
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj hPair
-  dsimp [refOps, Entity.handle]
+  change (⟨s.next, 0⟩ : Handle) ∉ s.issued
   intro hMem
   have hlt := s.wf_index ⟨s.next, 0⟩ hMem
-  dsimp [Handle.index] at hlt
   omega
 
 end Aethel.Entities

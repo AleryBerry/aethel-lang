@@ -25,7 +25,7 @@ indistinguishable from a newly-issued one. Breaks `fresh`: `spawn` hands out a
 handle that is already in `issued`.
 -/
 
-def staleHandleIssued : Finset Handle := ⟨[⟨0, 0⟩]⟩
+def staleHandleIssued : List Handle := [⟨0, 0⟩]
 
 def staleHandleBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
@@ -54,7 +54,7 @@ def aliasBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, none)
     get := fun s _ => s
-    issued := fun _ => Finset.empty }
+     issued := fun _ => [] }
 
 theorem self_follow_alias : ¬ LawFrame aliasBroken := by
   intro hFrame
@@ -74,7 +74,7 @@ def lazyDespawnBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, s)
     get := fun s _ => s
-    issued := fun _ => Finset.empty }
+     issued := fun _ => [] }
 
 theorem despawn_during_iteration : ¬ LawDespawnKills lazyDespawnBroken := by
   intro hKills
@@ -94,7 +94,7 @@ def compactionBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun _ _ => (none, none)
     get := fun s _ => s
-    issued := fun _ => Finset.empty }
+     issued := fun _ => [] }
 
 theorem compaction_moves_target : ¬ LawFrame compactionBroken := by
   intro hFrame
@@ -113,7 +113,7 @@ def cyclicBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨1, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, s)
     get := fun s h => if h = ⟨0, 0⟩ then s else none
-    issued := fun _ => Finset.empty }
+     issued := fun _ => [] }
 
 theorem cyclic_follow_order_dependence : ¬ LawFrame cyclicBroken := by
   intro hFrame
@@ -129,7 +129,7 @@ generation counter that wraps reuses a handle that is still recorded as issued.
 Breaks `fresh`.
 -/
 
-def saturatedIssued : Finset Handle := ⟨[⟨0, 1⟩]⟩
+def saturatedIssued : List Handle := [⟨0, 1⟩]
 
 def generationBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 1⟩, v⟩, some v)
@@ -157,7 +157,7 @@ def foreignBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 1⟩, v⟩, some v)
     despawn := fun s _ => (s, none)
     get := fun s h => if h.index = 0 then s else none
-    issued := fun _ => Finset.empty }
+     issued := fun _ => [] }
 
 theorem foreign_world_handle : ¬ LawFrame foreignBroken := by
   intro hFrame
@@ -177,7 +177,7 @@ def staleCacheBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, none)
     get := fun s _ => match s with | none => none | some x => some (x + 1)
-    issued := fun _ => Finset.empty }
+     issued := fun _ => [] }
 
 theorem stale_epoch_cache : ¬ LawSpawnGet staleCacheBroken := by
   intro hSpawnGet

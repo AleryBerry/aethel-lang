@@ -1,0 +1,4 @@
+{
+  "$schema": "https://unpkg.com/opencode-swarm@7.207.9/opencode-swarm.schema.json",
+  "guardrails": { "enabled": false }
+}

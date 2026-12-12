@@ -41,6 +41,7 @@ def main():
         run([compiler, "run", source], 7)
 
         artifact = json.loads(mir.read_bytes())
+        assert artifact["flow"][0] == "bind"
         artifact["flow"][0] = "changed"
         mir.write_text(json.dumps(artifact, separators=(",", ":"), sort_keys=True))
         rejected = root / "rejected"
@@ -103,6 +104,7 @@ fn main() -> u8 {
         run([compiler, "verify", source])
         run([compiler, "run", source], 5)
         artifact = json.loads(run([compiler, "emit-mir", "--proof", source]))
+        assert artifact["sites"][0][1] == "le"
         artifact["sites"][0][0] = 0
         mir.write_text(json.dumps(artifact))
         run([compiler, "build", "--validated-mir", mir, "-o", rejected, source],
@@ -459,6 +461,19 @@ law {
         run([binary], 0)
         run([compiler, "run", source], 0)
 
+        read_only_loop_source = """fn main() -> u8 {
+  let data = [1, 2, 3];
+  for i in 0..data.len invariant { always i <= data.len } {
+    if data[i] > 3 { return 1; }
+  }
+  0
+}
+"""
+        source.write_text(read_only_loop_source)
+        run([compiler, "verify", source])
+        run([compiler, "build", "-o", binary, source])
+        run([binary], 0)
+
         collection_while_source = """fn main() -> u8 {
   let data = [1, 2, 3];
   let mut i: u32 = 0;
@@ -530,7 +545,11 @@ fn main() -> u8 {
         snapshot.write_bytes(run([compiler, "emit-mir", "--package-source", source]))
         mir.write_bytes(run([checker, "--emit-proof-mir", snapshot]))
         artifact = json.loads(mir.read_bytes())
-        artifact["flow"][-1] = "tampered"
+        assert artifact["flow"][0:2] == ["call", "array_helper"]
+        main_binding = artifact["flow"][-1]
+        assert main_binding[0] == "bind"
+        assert main_binding[-1][0] == "return"
+        main_binding[-1][0] = "tampered"
         mir.write_text(json.dumps(artifact, separators=(",", ":"), sort_keys=True))
         run([compiler, "build", "--validated-mir", mir, "-o", rejected, source],
             1, b"proof MIR differs")
@@ -738,16 +757,17 @@ law {
 } {
   let mut i: u32 = 0;
   while i < limit invariant { always i <= limit } decreases limit - i {
-    if i + 1 == limit {
-      return i + 1;
-    }
-    i = i + 1;
+    return i;
   }
   0
 }
+fn main() -> u32 { while_return(3) }
 """
         source.write_text(while_return_source)
-        run([compiler, "verify", source], 1, b"unproved")
+        run([compiler, "verify", source])
+
+        source.write_text(while_return_source.replace("return i;", "return i + 1;"))
+        run([compiler, "verify", source], 1, b"unproved function postcondition")
 
         source.write_text(composed.replace("find_index(data, 10)", "find_index(data, 0)"))
         run([compiler, "verify", source], 1, b"unproved call precondition")

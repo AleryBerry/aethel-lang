@@ -4737,7 +4737,7 @@ theorem runArrWhile_return_inv
             have hRec : runArrWhile guard (body.runAux fuel) updates arrUpdates s stNext = some (st', some result) := by
               simpa [hRunB] using hRunStep
             exact ihS stNext hMeasNext hInvsNext hFrNext hRec
-      · simp [runArrWhile, hG] at hRunStep
+      · simp [hG] at hRunStep
   have hFull := hRetWhile (measure.eval st + 1) st (by omega) hInit0 hFr0 hRun
   rcases hFull with ⟨stBody, hBodyRun, hGuardBody, hInvsBody, hFrBody⟩
   refine ⟨stBody, hBodyRun, ?_⟩

@@ -179,21 +179,22 @@ private theorem preserved_step {T : Type u} (h : Handle) {s s' : RefStore T}
   rcases hP with ⟨hNone, hIssued⟩
   cases hStep with
   | spawn v e hSpawn =>
-    dsimp [RefStore.spawn] at hSpawn
+    dsimp only [refOps, RefStore.spawn] at hSpawn
     injection hSpawn with hPair
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj hPair
     have hlt := s.wf_index h hIssued
     have hNe : h ≠ ⟨s.next, 0⟩ := by
       intro hEq
-      rw [hEq] at hlt
+      have hIndexEq : h.index = s.next := congrArg Handle.index hEq
+      rw [hIndexEq] at hlt
       omega
     constructor
     · dsimp [RefStore.get]
-      rw [if_neg hNe]
+      rw [ite_eq_right hNe]
       exact hNone
     · exact List.mem_cons_of_mem _ hIssued
   | despawn h2 v hDespawn =>
-    dsimp [RefStore.despawn] at hDespawn
+    dsimp only [refOps, RefStore.despawn] at hDespawn
     injection hDespawn with _hLive hS'
     subst s'
     constructor
@@ -201,7 +202,7 @@ private theorem preserved_step {T : Type u} (h : Handle) {s s' : RefStore T}
       by_cases hEq : h = h2
       · rw [hEq]
         simp
-      · rw [if_neg hEq]
+      · rw [ite_eq_right hEq]
         exact hNone
     · exact hIssued
 
@@ -220,61 +221,66 @@ private theorem preserved_reachable {T : Type u} (h : Handle) :
 
 theorem ref_satisfies_spawn_get {T : Type u} : LawSpawnGet (refOps (T := T)) := by
   intro v s e s' hSpawn
-  dsimp [RefStore.spawn] at hSpawn
+  dsimp only [refOps, RefStore.spawn] at hSpawn
   injection hSpawn with hPair
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj hPair
-  simp [RefStore.get]
+  simp [refOps, RefStore.get]
 
 theorem ref_satisfies_despawn_kills {T : Type u} : LawDespawnKills (refOps (T := T)) := by
   intro s h v s' hDespawn
-  dsimp [RefStore.despawn] at hDespawn
+  dsimp only [refOps, RefStore.despawn] at hDespawn
   injection hDespawn with hLive hS'
-  subst s'
   constructor
-  · dsimp [RefStore.get]
+  · change RefStore.get s' h = none
+    rw [← hS']
+    dsimp [RefStore.get]
     simp
   · intro s'' hReach
     have hIssued : h ∈ s.issued := s.wf_live h v hLive
     have hP' : RefStore.get s' h = none ∧ h ∈ s'.issued := by
       constructor
-      · dsimp [RefStore.get]
+      · rw [← hS']
+        dsimp [RefStore.get]
         simp
-      · exact hIssued
+      · rw [← hS']
+        exact hIssued
     exact preserved_reachable h hReach hP'.1 hP'.2
 
 theorem ref_satisfies_frame {T : Type u} : LawFrame (refOps (T := T)) := by
   intro s h1 h2 hNe
   constructor
   · intro v e s' hSpawn hEq
-    dsimp [RefStore.spawn] at hSpawn
+    dsimp only [refOps, RefStore.spawn] at hSpawn
     injection hSpawn with hPair
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj hPair
     have hEq' : h1 = ⟨s.next, 0⟩ := by
       simpa using hEq.symm
     subst h1
+    dsimp only [refOps]
+    change RefStore.get _ h2 = RefStore.get s h2
     dsimp [RefStore.get]
-    rw [if_neg]
-    · rfl
-    · intro hEq2
-      exact hNe hEq2.symm
+    rw [ite_eq_right (by
+      intro hEq2
+      exact hNe hEq2.symm)]
   · intro v s' hDespawn
-    dsimp [RefStore.despawn] at hDespawn
+    dsimp only [refOps, RefStore.despawn] at hDespawn
     injection hDespawn with _hLive hS'
-    subst s'
+    change RefStore.get s' h2 = RefStore.get s h2
+    rw [← hS']
     dsimp [RefStore.get]
-    rw [if_neg]
-    · rfl
-    · intro hEq2
-      exact hNe hEq2.symm
+    rw [ite_eq_right (by
+      intro hEq2
+      exact hNe hEq2.symm)]
 
 theorem ref_satisfies_fresh {T : Type u} : LawFresh (refOps (T := T)) := by
   intro v s e s' hSpawn
-  dsimp [RefStore.spawn] at hSpawn
+  dsimp only [refOps, RefStore.spawn] at hSpawn
   injection hSpawn with hPair
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj hPair
   change (⟨s.next, 0⟩ : Handle) ∉ s.issued
   intro hMem
   have hlt := s.wf_index ⟨s.next, 0⟩ hMem
+  change s.next < s.next at hlt
   omega
 
 end Aethel.Entities

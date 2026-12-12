@@ -1,5 +1,149 @@
 {
   "$schema": "https://unpkg.com/opencode-swarm@7.207.9/opencode-swarm.schema.json",
   "guardrails": { "enabled": false },
-  "worktree": { "policy": "disabled" }
+  "worktree": { "policy": "disabled" },
+  "agents": {
+    "coder": {
+      "model": "opencode-go/gpt-6-luna",
+      "fallback_models": [
+        "opencode-go/deepseek-v4-pro"
+      ]
+    },
+    "reviewer": {
+      "model": "opencode/claude-opus-5-5",
+      "fallback_models": [
+        "opencode/claude-sonnet-5-5",
+        "opencode/claude-haiku-5-5"
+      ]
+    },
+    "test_engineer": {
+      "model": "opencode/claude-haiku-5-5",
+      "fallback_models": [
+        "opencode-go/deepseek-v4.1-flash",
+        "opencode/mimo-v2.6-flash-free"
+      ]
+    },
+    "explorer": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/big-pickle"
+      ]
+    },
+    "sme": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/big-pickle"
+      ]
+    },
+    "researcher": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/big-pickle"
+      ]
+    },
+    "critic": {
+      "model": "opencode-go/gpt-6-luna",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "docs": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/big-pickle"
+      ]
+    },
+    "docs_design": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/big-pickle"
+      ]
+    },
+    "designer": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/big-pickle"
+      ]
+    },
+    "critic_sounding_board": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "critic_drift_verifier": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "critic_hallucination_verifier": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "critic_oversight": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "critic_architecture_supervisor": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free"
+      ]
+    },
+    "critic_finding_validator": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free"
+      ]
+    },
+    "curator_init": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "curator_phase": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "curator_postmortem": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "curator_consolidation": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "fallback_models": [
+        "opencode/big-pickle"
+      ]
+    },
+    "skill_improver": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free"
+      ]
+    },
+    "spec_writer": {
+      "model": "opencode/big-pickle",
+      "fallback_models": [
+        "opencode/mimo-v2.6-flash-free"
+      ]
+    }
+  },
+  "max_iterations": 5,
+  "auto_select_architect": true
 }

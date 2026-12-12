@@ -35,9 +35,9 @@ def staleHandleBroken : EntityStore Option Nat :=
 
 theorem stale_handle_reuse_aba : ¬ LawFresh staleHandleBroken := by
   intro hFresh
-  have hNot := hFresh 0 none ⟨⟨0, 0⟩, 0⟩ (some 0) rfl
-  have hIn : (⟨⟨0, 0⟩, 0⟩).handle ∈ staleHandleBroken.issued none := by
-    simp [staleHandleBroken, staleHandleIssued, Entity.handle]
+  have hNot := hFresh 0 none ({ handle := ⟨0, 0⟩, value := 0 } : Entity Nat) (some 0) rfl
+  have hIn : (⟨0, 0⟩ : Handle) ∈ staleHandleBroken.issued none := by
+    simp [staleHandleBroken, staleHandleIssued]
   exact hNot hIn
 
 -- Correct pairing: the generational reference implementation satisfies `fresh`.
@@ -54,12 +54,12 @@ def aliasBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, none)
     get := fun s _ => s
-     issued := fun _ => [] }
+    issued := fun _ => [] }
 
 theorem self_follow_alias : ¬ LawFrame aliasBroken := by
   intro hFrame
   have hC := (hFrame none ⟨0, 0⟩ ⟨1, 0⟩ (by decide)).1 0 ⟨⟨0, 0⟩, 0⟩ (some 0) rfl rfl
-  simpa [aliasBroken] using hC
+  simp [aliasBroken] at hC
 
 example : LawFrame (refOps (T := Nat)) := ref_satisfies_frame
 
@@ -74,12 +74,12 @@ def lazyDespawnBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, s)
     get := fun s _ => s
-     issued := fun _ => [] }
+    issued := fun _ => [] }
 
 theorem despawn_during_iteration : ¬ LawDespawnKills lazyDespawnBroken := by
   intro hKills
   have hC := (hKills (some 0) ⟨0, 0⟩ 0 (some 0) rfl).1
-  simpa [lazyDespawnBroken] using hC
+  simp [lazyDespawnBroken] at hC
 
 example : LawDespawnKills (refOps (T := Nat)) := ref_satisfies_despawn_kills
 
@@ -94,12 +94,12 @@ def compactionBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun _ _ => (none, none)
     get := fun s _ => s
-     issued := fun _ => [] }
+    issued := fun _ => [] }
 
 theorem compaction_moves_target : ¬ LawFrame compactionBroken := by
   intro hFrame
   have hC := (hFrame (some 0) ⟨0, 0⟩ ⟨1, 0⟩ (by decide)).2 none none rfl
-  simpa [compactionBroken] using hC
+  simp [compactionBroken] at hC
 
 example : LawFrame (refOps (T := Nat)) := ref_satisfies_frame
 
@@ -113,12 +113,12 @@ def cyclicBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨1, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, s)
     get := fun s h => if h = ⟨0, 0⟩ then s else none
-     issued := fun _ => [] }
+    issued := fun _ => [] }
 
 theorem cyclic_follow_order_dependence : ¬ LawFrame cyclicBroken := by
   intro hFrame
   have hC := (hFrame none ⟨1, 0⟩ ⟨0, 0⟩ (by decide)).1 0 ⟨⟨1, 0⟩, 0⟩ (some 0) rfl rfl
-  simpa [cyclicBroken] using hC
+  simp [cyclicBroken] at hC
 
 example : LawFrame (refOps (T := Nat)) := ref_satisfies_frame
 
@@ -139,9 +139,9 @@ def generationBroken : EntityStore Option Nat :=
 
 theorem generation_saturation : ¬ LawFresh generationBroken := by
   intro hFresh
-  have hNot := hFresh 0 none ⟨⟨0, 1⟩, 0⟩ (some 0) rfl
-  have hIn : (⟨⟨0, 1⟩, 0⟩).handle ∈ generationBroken.issued none := by
-    simp [generationBroken, saturatedIssued, Entity.handle]
+  have hNot := hFresh 0 none ({ handle := ⟨0, 1⟩, value := 0 } : Entity Nat) (some 0) rfl
+  have hIn : (⟨0, 1⟩ : Handle) ∈ generationBroken.issued none := by
+    simp [generationBroken, saturatedIssued]
   exact hNot hIn
 
 example : LawFresh (refOps (T := Nat)) := ref_satisfies_fresh
@@ -157,12 +157,12 @@ def foreignBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 1⟩, v⟩, some v)
     despawn := fun s _ => (s, none)
     get := fun s h => if h.index = 0 then s else none
-     issued := fun _ => [] }
+    issued := fun _ => [] }
 
 theorem foreign_world_handle : ¬ LawFrame foreignBroken := by
   intro hFrame
   have hC := (hFrame none ⟨0, 1⟩ ⟨0, 0⟩ (by decide)).1 0 ⟨⟨0, 1⟩, 0⟩ (some 0) rfl rfl
-  simpa [foreignBroken] using hC
+  simp [foreignBroken] at hC
 
 example : LawFrame (refOps (T := Nat)) := ref_satisfies_frame
 
@@ -177,12 +177,12 @@ def staleCacheBroken : EntityStore Option Nat :=
   { spawn := fun _ v => .ok (⟨⟨0, 0⟩, v⟩, some v)
     despawn := fun s _ => (s, none)
     get := fun s _ => match s with | none => none | some x => some (x + 1)
-     issued := fun _ => [] }
+    issued := fun _ => [] }
 
 theorem stale_epoch_cache : ¬ LawSpawnGet staleCacheBroken := by
   intro hSpawnGet
   have hC := hSpawnGet 0 none ⟨⟨0, 0⟩, 0⟩ (some 0) rfl
-  simpa [staleCacheBroken] using hC
+  simp [staleCacheBroken] at hC
 
 example : LawSpawnGet (refOps (T := Nat)) := ref_satisfies_spawn_get
 

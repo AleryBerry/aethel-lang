@@ -352,16 +352,34 @@ where
       | .sym ">" :: r2 => let (rhs, r3) ← parseExpr ctx r2; return (.lt rhs lhs, r3)
       | _ => throw "expected comparison operator in proposition"
 
-private partial def skipBalanced (c : String) (depth : Nat) : List Tok → List Tok
+private def skipBalancedAt (c : String) (stopDepth depth : Nat) : List Tok → List Tok
   | [] => []
   | .eof :: r => .eof :: r
-  | .sym "{" :: r => if c == "{" then skipBalanced "{" (depth + 1) r else skipBalanced c depth r
-  | .sym "}" :: r => if c == "}" then if depth == 0 then r else skipBalanced "{" (depth - 1) r else skipBalanced c depth r
-  | .sym "[" :: r => if c == "[" then skipBalanced "[" (depth + 1) r else skipBalanced c depth r
-  | .sym "]" :: r => if c == "]" then if depth == 0 then r else skipBalanced "[" (depth - 1) r else skipBalanced c depth r
-  | .sym "(" :: r => if c == "(" then skipBalanced "(" (depth + 1) r else skipBalanced c depth r
-  | .sym ")" :: r => if c == ")" then if depth == 0 then r else skipBalanced "(" (depth - 1) r else skipBalanced c depth r
-  | _ :: r => skipBalanced c depth r
+  | .sym "{" :: r =>
+    if c == "{" then skipBalancedAt c stopDepth (depth + 1) r
+    else skipBalancedAt c stopDepth depth r
+  | .sym "}" :: r =>
+    if c == "{" then
+      if depth == stopDepth then r else skipBalancedAt c stopDepth (depth - 1) r
+    else skipBalancedAt c stopDepth depth r
+  | .sym "[" :: r =>
+    if c == "[" then skipBalancedAt c stopDepth (depth + 1) r
+    else skipBalancedAt c stopDepth depth r
+  | .sym "]" :: r =>
+    if c == "[" then
+      if depth == stopDepth then r else skipBalancedAt c stopDepth (depth - 1) r
+    else skipBalancedAt c stopDepth depth r
+  | .sym "(" :: r =>
+    if c == "(" then skipBalancedAt c stopDepth (depth + 1) r
+    else skipBalancedAt c stopDepth depth r
+  | .sym ")" :: r =>
+    if c == "(" then
+      if depth == stopDepth then r else skipBalancedAt c stopDepth (depth - 1) r
+    else skipBalancedAt c stopDepth depth r
+  | _ :: r => skipBalancedAt c stopDepth depth r
+
+private def skipBalanced (c : String) (depth : Nat) (toks : List Tok) : List Tok :=
+  skipBalancedAt c depth depth toks
 
 private def exprBounds : ArrExpr → List ArrProp
   | .var _ | .const _ | .arrLen _ => []
@@ -388,6 +406,8 @@ private partial def takeBraceBody (depth : Nat) (acc : List Tok) : List Tok → 
     else takeBraceBody (depth - 1) (.sym "}" :: acc) r
   | t :: r => takeBraceBody depth (t :: acc) r
 
+/- Writes to immutable slices are rejected upstream by aethel-zig/src/sema/borrow.zig,
+   so this elaborator deliberately does not re-check isMut. -/
 private partial def scanMutations (ctx : Ctx) (previous : Option Tok) :
     List Tok → List String × List String
   | [] => ([], [])
@@ -397,9 +417,10 @@ private partial def scanMutations (ctx : Ctx) (previous : Option Tok) :
     let (scalars, arrays) := scanMutations ctx (some (.sym "=")) r
     ((scalarHere ++ scalars).eraseDups, arrays)
   | .ident nm :: .sym "[" :: r =>
-    /* A write occurs only when [ has a matching ] at same depth followed by an assignment.
-       skipBalanced "[" 1 r skips to after the matching ], then we check the next token. */
+    /- A write occurs only when [ has a matching ] at the same depth followed by an
+       assignment. skipBalanced "[" 1 r skips through the matching ]. -/
     let remaining := skipBalanced "[" 1 r
+    let (scalars, arrays) := scanMutations ctx (some (.sym "]")) remaining
     match remaining with
     | .sym "=" :: _ | .sym "+=" :: _ | .sym "-=" :: _ | .sym "*=" :: _ | .sym "/=" :: _ | .sym "%=" :: _ =>
       let arrayHere := if (ctx.lookupArr nm).isSome then [nm] else []
@@ -411,32 +432,41 @@ private partial def scanMutations (ctx : Ctx) (previous : Option Tok) :
     (scalars, (arrayHere ++ arrays).eraseDups)
   | t :: r => scanMutations ctx (some t) r
 
-private def getMutatedArrayNamesFromKwargs (knownFns : List ArrFn) (rawBody : List Tok) : List String :=
-  let kwarg := fun fn p => fn.params.find? (fun p' => p'.name == p.name && p'.isArray && p'.isMut)
-  fun go (toks : List Tok) := match toks with
-  | .ident fnName :: .sym "(" :: r =>
-    let maybeFn := knownFns.find? (·.name == fnName)
-    match maybeFn with
-    | none => go r
-    | some fn =>
-      let mutParams := fn.params.filter (fun p => p.isArray && p.isMut).map fun p => p.name
-      let (found, rest) := goArgs fn.params mutParams r
-      found ++ go rest
-  | _ :: r => go r
-  | [] => []
+private def takeCallArgumentAux (depth : Nat) (acc : List Tok) :
+    List Tok → List Tok × List Tok
+  | [] => (acc.reverse, [])
+  | .sym "(" :: r => takeCallArgumentAux (depth + 1) (.sym "(" :: acc) r
+  | .sym ")" :: r =>
+    if depth == 0 then (acc.reverse, .sym ")" :: r)
+    else takeCallArgumentAux (depth - 1) (.sym ")" :: acc) r
+  | .sym "," :: r =>
+    if depth == 0 then (acc.reverse, r)
+    else takeCallArgumentAux depth (.sym "," :: acc) r
+  | t :: r => takeCallArgumentAux depth (t :: acc) r
 
-and goArgs (params : List ArrParam) (mutParams : List String) (toks : List Tok) : (List String × List Tok) :=
-  match params, mutParams, toks with
-  | [], _, _ => ([], toks)
-  | p :: ps, m :: ms, .ident argName :: r =>
-    if argName == m then
-      (argName :: fst (goArgs ps ms r), r)
-    else
-      goArgs ps ms r
-  | p :: ps, m :: ms, _ :: r => goArgs ps ms r
-  | p :: ps, m :: ms, [] => ([], [])
-  | p :: ps, [], _ => ([], toks)
-  | _, _, _ => ([], toks)
+private def mutatedArrayArguments (params : List ArrParam) (toks : List Tok) :
+    List String :=
+  match params, toks with
+  | [], _ | _, .sym ")" :: _ | _, [] => []
+  | param :: remainingParams, _ =>
+    let (argToks, afterArg) := takeCallArgumentAux 0 [] toks
+    let mutatedName := match param.isArray, param.isMut, argToks with
+      | true, true, .ident name :: _ => [name]
+      | _, _, _ => []
+    let afterComma := match afterArg with
+      | .sym "," :: rest => rest
+      | _ => afterArg
+    mutatedName ++ mutatedArrayArguments remainingParams afterComma
+
+private def getMutatedArrayNamesFromCalls (knownFns : List ArrFn) :
+    List Tok → List String
+  | .ident fnName :: .sym "(" :: args =>
+    let mutatedArgs := match knownFns.find? (·.name == fnName) with
+      | some fn => mutatedArrayArguments fn.params args
+      | none => []
+    mutatedArgs ++ getMutatedArrayNamesFromCalls knownFns args
+  | _ :: rest => getMutatedArrayNamesFromCalls knownFns rest
+  | [] => []
 
 private def allocateLoopCarriers (ctx : Ctx) (scalarNames arrayNames : List String) :
     Ctx × List (String × Nat × Nat) × List (String × Nat × Nat) := Id.run do
@@ -472,6 +502,14 @@ private def loopArrayUpdates (carriers : List (String × Nat × Nat)) (bodyCtx :
     match bodyCtx.lookupArr name with
     | some (bodyId, _) => if bodyId == carrierId then none else some (carrierId, bodyId)
     | none => none
+
+private def loopArrayCarrierMismatches (entryArrays : List (String × Nat × Nat))
+    (carrierCtx bodyCtx : Ctx) (arrayCarriers : List (String × Nat × Nat)) : List String :=
+  let allocatedNames := arrayCarriers.map Prod.fst
+  entryArrays.filterMap fun (name, _, _) =>
+    let bodyDiffers := bodyCtx.lookupArr name != carrierCtx.lookupArr name
+    let hasCarrier := name ∈ allocatedNames
+    if bodyDiffers != hasCarrier then some name else none
 
 private partial def attachAtCont (flow : ArrFlow) (tail : ArrFlow) : ArrFlow :=
   match flow with
@@ -961,9 +999,9 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
         let (rawBody, rAfterBody) := takeBraceBody 0 [] rBody
         let (mutatedScalars, mutatedArrays) := scanMutations ctx none rawBody
         let mutatedScalars := mutatedScalars.filter (· != idxNm)
-        let mutatedArrayNames := getMutatedArrayNamesFromKwargs knownFns rawBody
+        let mutatedArrayNames := getMutatedArrayNamesFromCalls knownFns rawBody
         let (carrierCtx, scalarCarriers, arrayCarriers) :=
-          allocateLoopCarriers ctx mutatedScalars (mutatedArrays ++ mutatedArrayNames)
+          allocateLoopCarriers ctx mutatedScalars (mutatedArrays ++ mutatedArrayNames).eraseDups
         let (idxId, ctxLoop) := carrierCtx.bindScalar idxNm
         let declaredInvs ← match invToks with
           | none => pure []
@@ -972,15 +1010,12 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
           ArrProp.eq (.arrLen carrierId) (.arrLen origId)
         let invs := declaredInvs ++ arrayLengthInvs
         let (bodyFlow, ctxBody, _) ← parseBlock ctxLoop postToks (rawBody ++ [.sym "}"]) knownFns
-        /* Post-parse cross-check: for every array name in the loop-entry scope,
-           the body-scope lookup must differ from the entry-scope lookup iff a carrier
-           was allocated for that name. The loop index variable is excluded. */
+        /- For every array name in the loop-entry scope, the body lookup differs from
+           the carrier-context lookup iff a carrier was allocated. Exclude the loop index. -/
         let entryArrays := carrierCtx.arrays.filter (fun (name, _, _) => name != idxNm)
-        let bodyArrays := ctxBody.arrays.filter (fun (name, _, _) => name != idxNm)
-        let divergingArrays := entryArrays.filter fun (name, _, _) =>
-          (ctxBody.lookupArr name).isSome != carrierCtx.lookupArr name
+        let divergingArrays := loopArrayCarrierMismatches entryArrays carrierCtx ctxBody arrayCarriers
         if !divergingArrays.isEmpty then
-          throw s!"loop writes array(s) {divergingArrays.map fun n => `(name:=${n})`} without carrier allocation - law postcondition cannot be elaborated"
+          throw s!"loop array carrier mismatch for {String.intercalate ", " divergingArrays}"
         let updates := loopScalarUpdates scalarCarriers ctxBody
         let arrUpdates := loopArrayUpdates arrayCarriers ctxBody
         let ctxAfterLoop : Ctx := { carrierCtx with
@@ -1007,9 +1042,9 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
         | .sym "{" :: rBody =>
           let (rawBody, rAfterBody) := takeBraceBody 0 [] rBody
           let (mutatedScalars, mutatedArrays) := scanMutations ctx none rawBody
-          let mutatedArrayNames := getMutatedArrayNamesFromKwargs knownFns rawBody
+          let mutatedArrayNames := getMutatedArrayNamesFromCalls knownFns rawBody
           let (carrierCtx, scalarCarriers, arrayCarriers) :=
-            allocateLoopCarriers ctx mutatedScalars (mutatedArrays ++ mutatedArrayNames)
+            allocateLoopCarriers ctx mutatedScalars (mutatedArrays ++ mutatedArrayNames).eraseDups
           let (guard, guardRest) ← parseProp carrierCtx guardToks
           if !guardRest.isEmpty then throw "invalid while guard"
           let declaredInvs := [← parseInvariant carrierCtx invBody]
@@ -1019,16 +1054,13 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
           let (measure, measureRest) ← parseExpr carrierCtx measureToks
           if !measureRest.isEmpty then throw "invalid while decreases measure"
           let (bodyFlow, ctxBody, _) ← parseBlock carrierCtx postToks (rawBody ++ [.sym "}"]) knownFns
-          /* Post-parse cross-check: for every array name in the loop-entry scope,
-             the body-scope lookup must differ from the entry-scope lookup iff a carrier
-             was allocated for that name. The loop index variable is excluded
-             (for `for`, it is idxNm; for `while`, no variable is excluded). */
+          /- For every array name in the loop-entry scope, the body lookup differs from
+             the carrier-context lookup iff a carrier was allocated. While has no index
+             variable to exclude. -/
           let entryArrays := carrierCtx.arrays
-          let bodyArrays := ctxBody.arrays
-          let divergingArrays := entryArrays.filter fun (name, _, _) =>
-            (ctxBody.lookupArr name).isSome != carrierCtx.lookupArr name
+          let divergingArrays := loopArrayCarrierMismatches entryArrays carrierCtx ctxBody arrayCarriers
           if !divergingArrays.isEmpty then
-            throw s!"loop writes array(s) {divergingArrays.map fun n => `(name:=${n})`} without carrier allocation - law postcondition cannot be elaborated"
+            throw s!"loop array carrier mismatch for {String.intercalate ", " divergingArrays}"
           let updates := loopScalarUpdates scalarCarriers ctxBody
           let arrUpdates := loopArrayUpdates arrayCarriers ctxBody
           let ctxAfterLoop : Ctx := { carrierCtx with
@@ -1260,6 +1292,142 @@ private partial def flowHasProp (target : ArrProp) : ArrFlow → Bool
     flowHasProp target body || flowHasProp target next
   | .obligations goals next | .assert goals next => target ∈ goals || flowHasProp target next
 
+private def callArrayOutputs (callee : String) : ArrFlow → List (Nat × Nat)
+  | .ret _ | .cont | .unreachable => []
+  | .call name _ _ _ outputs _ _ body next =>
+    (if name == callee then outputs else []) ++
+      callArrayOutputs callee body ++ callArrayOutputs callee next
+  | .bind _ _ next | .arrayInit _ _ next | .arrayRead _ _ _ next
+  | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next | .arrayCopy _ _ next
+  | .obligations _ next | .assert _ next => callArrayOutputs callee next
+  | .branch _ yes no => callArrayOutputs callee yes ++ callArrayOutputs callee no
+  | .ifJoin _ yes no next =>
+    callArrayOutputs callee yes ++ callArrayOutputs callee no ++ callArrayOutputs callee next
+  | .whileLoop _ _ _ body _ _ next | .forRange _ _ _ _ body _ _ next =>
+    callArrayOutputs callee body ++ callArrayOutputs callee next
+
+private def flowHasLoopCallCopyBack (isFor : Bool) (callee : String)
+    (finalParamId callerCarrierId : Nat) : ArrFlow → Bool
+  | .ret _ | .cont | .unreachable => false
+  | .whileLoop _ _ _ body _ updates next =>
+    ((!isFor) && (callArrayOutputs callee body).any fun (dst, src) =>
+      src == finalParamId &&
+        updates.any (fun (carrier, updated) => carrier == callerCarrierId && updated == dst)) ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId body ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId next
+  | .forRange _ _ _ _ body _ updates next =>
+    (isFor && (callArrayOutputs callee body).any fun (dst, src) =>
+      src == finalParamId &&
+        updates.any (fun (carrier, updated) => carrier == callerCarrierId && updated == dst)) ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId body ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId next
+  | .bind _ _ next | .arrayInit _ _ next | .arrayRead _ _ _ next
+  | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next | .arrayCopy _ _ next
+  | .obligations _ next | .assert _ next =>
+    flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId next
+  | .call _ _ _ _ _ _ _ body next =>
+    flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId body ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId next
+  | .branch _ yes no =>
+    flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId yes ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId no
+  | .ifJoin _ yes no next =>
+    flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId yes ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId no ||
+      flowHasLoopCallCopyBack isFor callee finalParamId callerCarrierId next
+
+private def flowHasForArrayCarriers (carrierIds : List Nat) : ArrFlow → Bool
+  | .ret _ | .cont | .unreachable => false
+  | .forRange _ _ _ _ body _ updates next =>
+    carrierIds.all (fun carrierId => updates.any (fun (dst, _) => dst == carrierId)) ||
+      flowHasForArrayCarriers carrierIds body ||
+      flowHasForArrayCarriers carrierIds next
+  | .whileLoop _ _ _ body _ _ next =>
+    flowHasForArrayCarriers carrierIds body || flowHasForArrayCarriers carrierIds next
+  | .bind _ _ next | .arrayInit _ _ next | .arrayRead _ _ _ next
+  | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next | .arrayCopy _ _ next
+  | .obligations _ next | .assert _ next =>
+    flowHasForArrayCarriers carrierIds next
+  | .call _ _ _ _ _ _ _ body next =>
+    flowHasForArrayCarriers carrierIds body || flowHasForArrayCarriers carrierIds next
+  | .branch _ yes no =>
+    flowHasForArrayCarriers carrierIds yes || flowHasForArrayCarriers carrierIds no
+  | .ifJoin _ yes no next =>
+    flowHasForArrayCarriers carrierIds yes || flowHasForArrayCarriers carrierIds no ||
+      flowHasForArrayCarriers carrierIds next
+
+private def loopArrayUpdateCount : ArrFlow → Nat
+  | .ret _ | .cont | .unreachable => 0
+  | .whileLoop _ _ _ body _ updates next =>
+    updates.length + loopArrayUpdateCount body + loopArrayUpdateCount next
+  | .forRange _ _ _ _ body _ updates next =>
+    updates.length + loopArrayUpdateCount body + loopArrayUpdateCount next
+  | .bind _ _ next | .arrayInit _ _ next | .arrayRead _ _ _ next
+  | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next | .arrayCopy _ _ next
+  | .obligations _ next | .assert _ next =>
+    loopArrayUpdateCount next
+  | .call _ _ _ _ _ _ _ body next =>
+    loopArrayUpdateCount body + loopArrayUpdateCount next
+  | .branch _ yes no => loopArrayUpdateCount yes + loopArrayUpdateCount no
+  | .ifJoin _ yes no next =>
+    loopArrayUpdateCount yes + loopArrayUpdateCount no + loopArrayUpdateCount next
+
+private def flowHasArrayWriteFrom (arrayId : Nat) : ArrFlow → Bool
+  | .arrayWrite _ src _ _ next =>
+    src == arrayId || flowHasArrayWriteFrom arrayId next
+  | .ret _ | .cont | .unreachable => false
+  | .bind _ _ next | .arrayInit _ _ next | .arrayRead _ _ _ next
+  | .arraySwap _ _ _ _ next | .arrayCopy _ _ next | .obligations _ next | .assert _ next =>
+    flowHasArrayWriteFrom arrayId next
+  | .call _ _ _ _ _ _ _ body next =>
+    flowHasArrayWriteFrom arrayId body || flowHasArrayWriteFrom arrayId next
+  | .branch _ yes no =>
+    flowHasArrayWriteFrom arrayId yes || flowHasArrayWriteFrom arrayId no
+  | .ifJoin _ yes no next =>
+    flowHasArrayWriteFrom arrayId yes || flowHasArrayWriteFrom arrayId no ||
+      flowHasArrayWriteFrom arrayId next
+  | .whileLoop _ _ _ body _ _ next | .forRange _ _ _ _ body _ _ next =>
+    flowHasArrayWriteFrom arrayId body || flowHasArrayWriteFrom arrayId next
+
+private partial def flowHasReturningBranchArrayWriteFrom (arrayId : Nat) : ArrFlow → Bool
+  | .branch _ yes no =>
+    (flowHasArrayWriteFrom arrayId yes && arrFlowAlwaysReturns yes) ||
+      (flowHasArrayWriteFrom arrayId no && arrFlowAlwaysReturns no) ||
+      flowHasReturningBranchArrayWriteFrom arrayId yes ||
+      flowHasReturningBranchArrayWriteFrom arrayId no
+  | .ifJoin _ yes no next =>
+    (flowHasArrayWriteFrom arrayId yes && arrFlowAlwaysReturns yes) ||
+      (flowHasArrayWriteFrom arrayId no && arrFlowAlwaysReturns no) ||
+      flowHasReturningBranchArrayWriteFrom arrayId yes ||
+      flowHasReturningBranchArrayWriteFrom arrayId no ||
+      flowHasReturningBranchArrayWriteFrom arrayId next
+  | .ret _ | .cont | .unreachable => false
+  | .bind _ _ next | .obligations _ next | .assert _ next | .arrayInit _ _ next
+  | .arrayRead _ _ _ next | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next
+  | .arrayCopy _ _ next =>
+    flowHasReturningBranchArrayWriteFrom arrayId next
+  | .call _ _ _ _ _ _ _ body next =>
+    flowHasReturningBranchArrayWriteFrom arrayId body ||
+      flowHasReturningBranchArrayWriteFrom arrayId next
+  | .whileLoop _ _ _ body _ _ next | .forRange _ _ _ _ body _ _ next =>
+    flowHasReturningBranchArrayWriteFrom arrayId body ||
+      flowHasReturningBranchArrayWriteFrom arrayId next
+
+private partial def flowHasArrayCopy (dst src : Nat) : ArrFlow → Bool
+  | .arrayCopy d s next => (d == dst && s == src) || flowHasArrayCopy dst src next
+  | .ret _ | .cont | .unreachable => false
+  | .bind _ _ next | .obligations _ next | .assert _ next | .arrayInit _ _ next
+  | .arrayRead _ _ _ next | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next =>
+    flowHasArrayCopy dst src next
+  | .call _ _ _ _ outputs _ _ body next =>
+    (outputs.any fun (d, s) => d == dst && s == src) ||
+      flowHasArrayCopy dst src body || flowHasArrayCopy dst src next
+  | .branch _ yes no => flowHasArrayCopy dst src yes || flowHasArrayCopy dst src no
+  | .ifJoin _ yes no next =>
+    flowHasArrayCopy dst src yes || flowHasArrayCopy dst src no || flowHasArrayCopy dst src next
+  | .whileLoop _ _ _ body _ _ next | .forRange _ _ _ _ body _ _ next =>
+    flowHasArrayCopy dst src body || flowHasArrayCopy dst src next
+
 #guard match parseFunctions (tokenize
     "fn inc(x: u8) -> u8 law { when x > 0; always result > 0; } { return x; } fn main() -> u8 { let r = inc(1); return r; }") with
   | .ok [_, main] =>
@@ -1281,53 +1449,121 @@ private partial def flowHasProp (target : ArrProp) : ArrFlow → Bool
 
 #guard match parseFunctions (tokenize
     "fn read_only_for(arr: [u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { if arr[i] == 0 { return i; } } arr.len }") with
-  | .ok [fn] => fn.arrayParamResults.isEmpty
+  | .ok [fn] => fn.arrayParamResults.length == 1 &&
+      fn.arrayParamResults.all (fun (paramId, finalId) => paramId == finalId)
   | _ => false
 
 #guard match parseFunctions (tokenize
-    "fn read_only_while(arr: [u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always i <= arr.len } { if arr[i] == 0 { return i; } } arr.len }") with
-  | .ok [fn] => fn.arrayParamResults.isEmpty
+    "fn read_only_while(arr: [u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always 0 <= arr.len } decreases arr.len { if arr[0] == 0 { return 0; } } arr.len }") with
+  | .ok [fn] => fn.arrayParamResults.length == 1 &&
+      fn.arrayParamResults.all (fun (paramId, finalId) => paramId == finalId)
   | _ => false
 
 #guard match parseFunctions (tokenize
     "fn write_for(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { arr[i] = 1; } return 0; }") with
-  | .ok [fn] => fn.arrayParamResults.isSome
+  | .ok [fn] => fn.arrayParamResults.length == 1 &&
+      fn.arrayParamResults.any (fun (paramId, finalId) => paramId != finalId)
   | _ => false
 
 #guard match parseFunctions (tokenize
-    "fn write_while(arr: [mut u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always i <= arr.len } { arr[i] = 1; } return 0; }") with
-  | .ok [fn] => fn.arrayParamResults.isSome
+    "fn write_while(arr: [mut u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always 0 <= arr.len } decreases arr.len { arr[0] = 1; } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.length == 1 &&
+      fn.arrayParamResults.any (fun (paramId, finalId) => paramId != finalId)
   | _ => false
 
 #guard match parseFunctions (tokenize
-    "fn swap_in_for(arr: [mut u8], i: u32, j: u32) -> u32 law { always perm(arr, old(arr)) } { for i in 0..arr.len { swap(arr, i, i + 1); } return 0; }") with
-  | .ok [fn] => fn.arrayParamResults.isSome
+    "fn swap_in_for(arr: [mut u8], i: u32, j: u32) -> u32 law { always perm(arr, old(arr)) } { for k in 0..arr.len { swap(arr, i, j); } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.length == 1 &&
+      fn.arrayParamResults.any (fun (paramId, finalId) => paramId != finalId)
   | _ => false
 
 #guard match parseFunctions (tokenize
-    "fn multi_write(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { arr[i] = i; arr[i] = i + 1; } return 0; }") with
-  | .ok [fn] => fn.arrayParamResults.length == 1
+    "fn multi_write(arr: [mut u8], other: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { arr[i] = i; other[i] = i + 1; } return 0; }") with
+  | .ok [fn] =>
+    fn.arrayParamResults.length == 2 &&
+      fn.arrayParamResults.all (fun (paramId, finalId) => paramId != finalId) &&
+      (fn.arrayParamResults.map Prod.snd).eraseDups.length == 2 &&
+      flowHasForArrayCarriers (fn.arrayParamResults.map Prod.snd) fn.flow
   | _ => false
 
 #guard match parseFunctions (tokenize
     "fn nested_outer(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { for j in 0..i { arr[j] = 0; } } return 0; }") with
-  | .ok [fn] => fn.arrayParamResults.isSome
+  | .ok [fn] => fn.arrayParamResults.length == 1 &&
+      fn.arrayParamResults.any (fun (paramId, finalId) => paramId != finalId)
   | _ => false
 
-private partial def flowHasArrayCopy (dst src : Nat) : ArrFlow → Bool
-  | .arrayCopy d s next => (d == dst && s == src) || flowHasArrayCopy dst src next
-  | .ret _ | .cont | .unreachable => false
-  | .bind _ _ next | .obligations _ next | .assert _ next | .arrayInit _ _ next
-  | .arrayRead _ _ _ next | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next =>
-    flowHasArrayCopy dst src next
-  | .call _ _ _ _ outputs _ _ body next =>
-    (outputs.any fun (d, s) => d == dst && s == src) ||
-      flowHasArrayCopy dst src body || flowHasArrayCopy dst src next
-  | .branch _ yes no => flowHasArrayCopy dst src yes || flowHasArrayCopy dst src no
-  | .ifJoin _ yes no next =>
-    flowHasArrayCopy dst src yes || flowHasArrayCopy dst src no || flowHasArrayCopy dst src next
-  | .whileLoop _ _ _ body _ _ next | .forRange _ _ _ _ body _ _ next =>
-    flowHasArrayCopy dst src body || flowHasArrayCopy dst src next
+#guard match parseFunctions (tokenize
+    "fn set_first(values: [mut u8]) -> u8 { values[0] = 1; return 0; } fn caller(data: [mut u8]) -> u8 { for n in 0..data.len { set_first(data); } return 0; }") with
+  | .ok [helper, caller] =>
+    match helper.arrayParamResults, caller.arrayParamResults with
+    | [(paramId, finalId)], [(callerParamId, carrierId)] =>
+      paramId != finalId && callerParamId != carrierId &&
+        flowHasLoopCallCopyBack true helper.name finalId carrierId caller.flow
+    | _, _ => false
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn set_first(values: [mut u8]) -> u8 { values[0] = 1; return 0; } fn caller(data: [mut u8]) -> u8 { while data.len > 0 invariant { always 0 <= data.len } decreases data.len { set_first(data); } return 0; }") with
+  | .ok [helper, caller] =>
+    match helper.arrayParamResults, caller.arrayParamResults with
+    | [(paramId, finalId)], [(callerParamId, carrierId)] =>
+      paramId != finalId && callerParamId != carrierId &&
+        flowHasLoopCallCopyBack false helper.name finalId carrierId caller.flow
+    | _, _ => false
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn branch_return_write(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { if arr[i] == 0 { arr[i] = 1; return 0; } } return 0; }") with
+  | .ok [fn] =>
+    match fn.arrayParamResults with
+    | [(paramId, carrierId)] =>
+      paramId != carrierId && flowHasReturningBranchArrayWriteFrom carrierId fn.flow
+    | _ => false
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn branch_return_write_while(arr: [mut u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always 0 <= arr.len } decreases arr.len { if arr[0] == 0 { arr[0] = 1; return 0; } } return 0; }") with
+  | .ok [fn] =>
+    match fn.arrayParamResults with
+    | [(paramId, carrierId)] =>
+      paramId != carrierId && flowHasReturningBranchArrayWriteFrom carrierId fn.flow
+    | _ => false
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn set_first(values: [mut u8]) -> u8 { values[0] = 1; return 0; } fn direct_and_helper(data: [mut u8]) -> u8 { for n in 0..data.len { data[n] = 2; set_first(data); } return 0; }") with
+  | .ok [helper, caller] =>
+    match helper.arrayParamResults, caller.arrayParamResults with
+    | [(paramId, finalId)], [(callerParamId, carrierId)] =>
+      paramId != finalId && callerParamId != carrierId &&
+        loopArrayUpdateCount caller.flow == 1 &&
+        flowHasArrayWriteFrom carrierId caller.flow &&
+        flowHasLoopCallCopyBack true helper.name finalId carrierId caller.flow &&
+        flowHasArrayCopy carrierId callerParamId caller.flow
+    | _, _ => false
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn set_first(values: [mut u8]) -> u8 { values[0] = 1; return 0; } fn direct_and_helper_while(data: [mut u8]) -> u8 { while data.len > 0 invariant { always 0 <= data.len } decreases data.len { data[0] = 2; set_first(data); } return 0; }") with
+  | .ok [helper, caller] =>
+    match helper.arrayParamResults, caller.arrayParamResults with
+    | [(paramId, finalId)], [(callerParamId, carrierId)] =>
+      paramId != finalId && callerParamId != carrierId &&
+        loopArrayUpdateCount caller.flow == 1 &&
+        flowHasArrayWriteFrom carrierId caller.flow &&
+        flowHasLoopCallCopyBack false helper.name finalId carrierId caller.flow &&
+        flowHasArrayCopy carrierId callerParamId caller.flow
+    | _, _ => false
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn repeated_write(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { arr[i] = 1; arr[i] = 2; } return 0; }") with
+  | .ok [fn] =>
+    match fn.arrayParamResults with
+    | [(paramId, carrierId)] =>
+      paramId != carrierId && loopArrayUpdateCount fn.flow == 1
+    | _ => false
+  | _ => false
 
 private partial def flowHasArrayRead (dst arr : Nat) : ArrFlow → Bool
   | .arrayRead d a _ next => (d == dst && a == arr) || flowHasArrayRead dst arr next

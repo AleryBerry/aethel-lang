@@ -352,12 +352,16 @@ where
       | .sym ">" :: r2 => let (rhs, r3) ← parseExpr ctx r2; return (.lt rhs lhs, r3)
       | _ => throw "expected comparison operator in proposition"
 
-private partial def skipBalanced (depth : Nat) : List Tok → List Tok
+private partial def skipBalanced (c : String) (depth : Nat) : List Tok → List Tok
   | [] => []
   | .eof :: r => .eof :: r
-  | .sym "{" :: r => skipBalanced (depth + 1) r
-  | .sym "}" :: r => if depth == 0 then r else skipBalanced (depth - 1) r
-  | _ :: r => skipBalanced depth r
+  | .sym "{" :: r => if c == "{" then skipBalanced "{" (depth + 1) r else skipBalanced c depth r
+  | .sym "}" :: r => if c == "}" then if depth == 0 then r else skipBalanced "{" (depth - 1) r else skipBalanced c depth r
+  | .sym "[" :: r => if c == "[" then skipBalanced "[" (depth + 1) r else skipBalanced c depth r
+  | .sym "]" :: r => if c == "]" then if depth == 0 then r else skipBalanced "[" (depth - 1) r else skipBalanced c depth r
+  | .sym "(" :: r => if c == "(" then skipBalanced "(" (depth + 1) r else skipBalanced c depth r
+  | .sym ")" :: r => if c == ")" then if depth == 0 then r else skipBalanced "(" (depth - 1) r else skipBalanced c depth r
+  | _ :: r => skipBalanced c depth r
 
 private def exprBounds : ArrExpr → List ArrProp
   | .var _ | .const _ | .arrLen _ => []
@@ -393,14 +397,46 @@ private partial def scanMutations (ctx : Ctx) (previous : Option Tok) :
     let (scalars, arrays) := scanMutations ctx (some (.sym "=")) r
     ((scalarHere ++ scalars).eraseDups, arrays)
   | .ident nm :: .sym "[" :: r =>
-    let (scalars, arrays) := scanMutations ctx (some (.sym "[")) r
-    let arrayHere := if (ctx.lookupArr nm).isSome then [nm] else []
-    (scalars, (arrayHere ++ arrays).eraseDups)
+    /* A write occurs only when [ has a matching ] at same depth followed by an assignment.
+       skipBalanced "[" 1 r skips to after the matching ], then we check the next token. */
+    let remaining := skipBalanced "[" 1 r
+    match remaining with
+    | .sym "=" :: _ | .sym "+=" :: _ | .sym "-=" :: _ | .sym "*=" :: _ | .sym "/=" :: _ | .sym "%=" :: _ =>
+      let arrayHere := if (ctx.lookupArr nm).isSome then [nm] else []
+      (scalars, (arrayHere ++ arrays).eraseDups)
+    | _ => (scalars, arrays)
   | .ident "swap" :: .sym "(" :: .ident nm :: r =>
     let (scalars, arrays) := scanMutations ctx (some (.ident nm)) r
     let arrayHere := if (ctx.lookupArr nm).isSome then [nm] else []
     (scalars, (arrayHere ++ arrays).eraseDups)
   | t :: r => scanMutations ctx (some t) r
+
+private def getMutatedArrayNamesFromKwargs (knownFns : List ArrFn) (rawBody : List Tok) : List String :=
+  let kwarg := fun fn p => fn.params.find? (fun p' => p'.name == p.name && p'.isArray && p'.isMut)
+  fun go (toks : List Tok) := match toks with
+  | .ident fnName :: .sym "(" :: r =>
+    let maybeFn := knownFns.find? (·.name == fnName)
+    match maybeFn with
+    | none => go r
+    | some fn =>
+      let mutParams := fn.params.filter (fun p => p.isArray && p.isMut).map fun p => p.name
+      let (found, rest) := goArgs fn.params mutParams r
+      found ++ go rest
+  | _ :: r => go r
+  | [] => []
+
+and goArgs (params : List ArrParam) (mutParams : List String) (toks : List Tok) : (List String × List Tok) :=
+  match params, mutParams, toks with
+  | [], _, _ => ([], toks)
+  | p :: ps, m :: ms, .ident argName :: r =>
+    if argName == m then
+      (argName :: fst (goArgs ps ms r), r)
+    else
+      goArgs ps ms r
+  | p :: ps, m :: ms, _ :: r => goArgs ps ms r
+  | p :: ps, m :: ms, [] => ([], [])
+  | p :: ps, [], _ => ([], toks)
+  | _, _, _ => ([], toks)
 
 private def allocateLoopCarriers (ctx : Ctx) (scalarNames arrayNames : List String) :
     Ctx × List (String × Nat × Nat) × List (String × Nat × Nat) := Id.run do
@@ -783,14 +819,14 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
   | .sym "}" :: r => return (.cont, ctx, r)
   | .eof :: _ => return (.cont, ctx, [.eof])
   | .ident "unreachable" :: .sym ";" :: r =>
-    return (.unreachable, ctx, skipBalanced 0 r)
+    return (.unreachable, ctx, skipBalanced "{" 0 r)
   | .ident "unreachable" :: r =>
-    return (.unreachable, ctx, skipBalanced 0 r)
+    return (.unreachable, ctx, skipBalanced "{" 0 r)
   | .ident "return" :: r =>
     let (e, r1) ← parseExpr ctx r
     let r2 := match r1 with | .sym ";" :: r' => r' | _ => r1
     let retFlow ← emitReturn ctx postToks e
-    return (retFlow, ctx, skipBalanced 0 r2)
+    return (retFlow, ctx, skipBalanced "{" 0 r2)
   | .ident "assert" :: .sym "{" :: r =>
     let r1 := match r with | .ident "always" :: r' => r' | _ => r
     let (p, r2) ← parseProp ctx r1
@@ -925,8 +961,9 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
         let (rawBody, rAfterBody) := takeBraceBody 0 [] rBody
         let (mutatedScalars, mutatedArrays) := scanMutations ctx none rawBody
         let mutatedScalars := mutatedScalars.filter (· != idxNm)
+        let mutatedArrayNames := getMutatedArrayNamesFromKwargs knownFns rawBody
         let (carrierCtx, scalarCarriers, arrayCarriers) :=
-          allocateLoopCarriers ctx mutatedScalars mutatedArrays
+          allocateLoopCarriers ctx mutatedScalars (mutatedArrays ++ mutatedArrayNames)
         let (idxId, ctxLoop) := carrierCtx.bindScalar idxNm
         let declaredInvs ← match invToks with
           | none => pure []
@@ -935,6 +972,15 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
           ArrProp.eq (.arrLen carrierId) (.arrLen origId)
         let invs := declaredInvs ++ arrayLengthInvs
         let (bodyFlow, ctxBody, _) ← parseBlock ctxLoop postToks (rawBody ++ [.sym "}"]) knownFns
+        /* Post-parse cross-check: for every array name in the loop-entry scope,
+           the body-scope lookup must differ from the entry-scope lookup iff a carrier
+           was allocated for that name. The loop index variable is excluded. */
+        let entryArrays := carrierCtx.arrays.filter (fun (name, _, _) => name != idxNm)
+        let bodyArrays := ctxBody.arrays.filter (fun (name, _, _) => name != idxNm)
+        let divergingArrays := entryArrays.filter fun (name, _, _) =>
+          (ctxBody.lookupArr name).isSome != carrierCtx.lookupArr name
+        if !divergingArrays.isEmpty then
+          throw s!"loop writes array(s) {divergingArrays.map fun n => `(name:=${n})`} without carrier allocation - law postcondition cannot be elaborated"
         let updates := loopScalarUpdates scalarCarriers ctxBody
         let arrUpdates := loopArrayUpdates arrayCarriers ctxBody
         let ctxAfterLoop : Ctx := { carrierCtx with
@@ -961,8 +1007,9 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
         | .sym "{" :: rBody =>
           let (rawBody, rAfterBody) := takeBraceBody 0 [] rBody
           let (mutatedScalars, mutatedArrays) := scanMutations ctx none rawBody
+          let mutatedArrayNames := getMutatedArrayNamesFromKwargs knownFns rawBody
           let (carrierCtx, scalarCarriers, arrayCarriers) :=
-            allocateLoopCarriers ctx mutatedScalars mutatedArrays
+            allocateLoopCarriers ctx mutatedScalars (mutatedArrays ++ mutatedArrayNames)
           let (guard, guardRest) ← parseProp carrierCtx guardToks
           if !guardRest.isEmpty then throw "invalid while guard"
           let declaredInvs := [← parseInvariant carrierCtx invBody]
@@ -972,6 +1019,16 @@ private partial def parseBlock (ctx : Ctx) (postToks : List (List Tok)) (toks : 
           let (measure, measureRest) ← parseExpr carrierCtx measureToks
           if !measureRest.isEmpty then throw "invalid while decreases measure"
           let (bodyFlow, ctxBody, _) ← parseBlock carrierCtx postToks (rawBody ++ [.sym "}"]) knownFns
+          /* Post-parse cross-check: for every array name in the loop-entry scope,
+             the body-scope lookup must differ from the entry-scope lookup iff a carrier
+             was allocated for that name. The loop index variable is excluded
+             (for `for`, it is idxNm; for `while`, no variable is excluded). */
+          let entryArrays := carrierCtx.arrays
+          let bodyArrays := ctxBody.arrays
+          let divergingArrays := entryArrays.filter fun (name, _, _) =>
+            (ctxBody.lookupArr name).isSome != carrierCtx.lookupArr name
+          if !divergingArrays.isEmpty then
+            throw s!"loop writes array(s) {divergingArrays.map fun n => `(name:=${n})`} without carrier allocation - law postcondition cannot be elaborated"
           let updates := loopScalarUpdates scalarCarriers ctxBody
           let arrUpdates := loopArrayUpdates arrayCarriers ctxBody
           let ctxAfterLoop : Ctx := { carrierCtx with
@@ -1220,6 +1277,41 @@ private partial def flowHasProp (target : ArrProp) : ArrFlow → Bool
     "fn inc(x: u8) -> u8 law { when x > 0; always result > 0; } { return x; } fn main() -> u8 { let r = inc(0); return r; }") with
   | .ok [_, main] =>
     flowHasProp (.lt (.const 0) (.const 0)) main.flow
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn read_only_for(arr: [u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { if arr[i] == 0 { return i; } } arr.len }") with
+  | .ok [fn] => fn.arrayParamResults.isEmpty
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn read_only_while(arr: [u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always i <= arr.len } { if arr[i] == 0 { return i; } } arr.len }") with
+  | .ok [fn] => fn.arrayParamResults.isEmpty
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn write_for(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { arr[i] = 1; } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.isSome
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn write_while(arr: [mut u8]) -> u32 law { always result <= arr.len } { while arr.len > 0 invariant { always i <= arr.len } { arr[i] = 1; } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.isSome
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn swap_in_for(arr: [mut u8], i: u32, j: u32) -> u32 law { always perm(arr, old(arr)) } { for i in 0..arr.len { swap(arr, i, i + 1); } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.isSome
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn multi_write(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { arr[i] = i; arr[i] = i + 1; } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.length == 1
+  | _ => false
+
+#guard match parseFunctions (tokenize
+    "fn nested_outer(arr: [mut u8]) -> u32 law { always result <= arr.len } { for i in 0..arr.len { for j in 0..i { arr[j] = 0; } } return 0; }") with
+  | .ok [fn] => fn.arrayParamResults.isSome
   | _ => false
 
 private partial def flowHasArrayCopy (dst src : Nat) : ArrFlow → Bool

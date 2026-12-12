@@ -699,12 +699,14 @@ fn find_index(arr: [u8], target: u8) -> u32
 law {
   when target > 0
   always result <= arr.len
+  always forall k in 0..result => arr[k] != target
 } {
-  let mut found: u32 = arr.len;
-  for i in 0..arr.len invariant { always found <= arr.len } {
-    if arr[i] == target && found == arr.len { found = i; }
+  for i in 0..arr.len invariant { always forall k in 0..i => arr[k] != target } {
+    if arr[i] == target {
+      return i;
+    }
   }
-  found
+  arr.len
 }
 
 fn main() -> u8 {
@@ -713,12 +715,39 @@ fn main() -> u8 {
   assert { always forall k in 0..data.len => data[k] <= 25 }
   bubble_pass(data);
   let found = find_index(data, 10);
+  assert { always forall k in 0..found => data[k] != 10 }
   if found <= data.len { 0 } else { 1 }
 }
 """
         source.write_text(composed)
         run([compiler, "verify", source])
         run([compiler, "run", source], 0)
+
+        source.write_text(composed.replace(
+            "0..found => data[k] != 10", "0..(found + 1) => data[k] != 10"
+        ))
+        run([compiler, "verify", source], 1, b"unproved")
+
+        source.write_text(composed.replace("return i;", "return i + 1;"))
+        run([compiler, "verify", source], 1, b"unproved")
+
+        while_return_source = """fn while_return(limit: u32) -> u32
+law {
+  when limit > 0
+  always result < limit
+} {
+  let mut i: u32 = 0;
+  while i < limit invariant { always i <= limit } decreases limit - i {
+    if i + 1 == limit {
+      return i + 1;
+    }
+    i = i + 1;
+  }
+  0
+}
+"""
+        source.write_text(while_return_source)
+        run([compiler, "verify", source], 1, b"unproved")
 
         source.write_text(composed.replace("find_index(data, 10)", "find_index(data, 0)"))
         run([compiler, "verify", source], 1, b"unproved call precondition")

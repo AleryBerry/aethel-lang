@@ -13,6 +13,8 @@ lake build Aethel.Native.PointCollectionELF Aethel.Native.PointELF Aethel.Native
   Aethel.Entities.PoolByteRefinement Aethel.Tests.PoolLayoutTests Aethel.Tests.PoolRuntimeImageTests \
   Aethel.Tests.PoolByteCodecTests Aethel.Tests.PoolByteRefinementTests Aethel.Tests.EntityMIRTests \
   Aethel.Native.CollectionTrace Aethel.Native.FixedKernel Aethel.Native.FixedRuntimeArm \
+  Aethel.Native.DynamicELF Aethel.Native.DynamicSlice \
+  Aethel.Native.DynamicTypedExpression \
   Aethel.Source.EntityMIR Aethel.Laws.StrictFloat Aethel.Tests.Fixed64Tests \
   Aethel.Tests.PointPermutationTests Aethel.Tests.ArrFlowEvaluatesTests Aethel.Math.FixedDeterminism
 lake exe aethel-check

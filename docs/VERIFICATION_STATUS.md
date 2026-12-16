@@ -30,7 +30,7 @@ The Lean library contains executable checkers and independent mathematical speci
 - **Language and laws.** Pure expressions, structured operations, selected loops, scoped views, returned origins, and ownership transfers have soundness or execution results for their respective fragments. Law checking includes symbolic and finite checks with explicit coverage limits. The standalone natural-number model in `Aethel.PointLaws` proves that accepted inline assertions and named law applications hold on the executed path and erase without changing the result. It checks application premises in the caller’s context. The scalar model proves that the symbolic interpretation of unsigned saturation, checked addition, and comparisons agrees with fixed-width evaluation for 8, 16, and 32 bits. Production source, imports, and MIR are outside this model.
 - **Recursive logical values and typed declarations.** `Aethel.Laws.TypedValues` defines an independent `HasType` judgment for raw booleans, bounded integers, strict-float encodings, heterogeneous records, options, results, arrays, and slices. The fuel-bounded `validateFuel` checker is sound with respect to that judgment. Successful record, array, and slice projections are in bounds and preserve the declared field or element type. `Source.typedDeclarations` independently reads named record and function declarations into these logical types, including nested `Option`/`Result`, `Array(T)`, and `[T]`/`[mut T]` slice signatures; unknown or unsupported type forms are rejected. This declaration reader is a supported-syntax component, not production source elaboration, and does not establish memory representation or signature/body type checking.
 - **Typed-value byte codec.** `Aethel.Laws.TypedValuesABI` encodes booleans, bounded integers, heterogeneous records, options, and results as recursively concatenated bytes, with integer payloads in little-endian order and zero padding above non-byte-aligned widths. The named regressions cover 128-bit unsigned and 256-bit signed integer round trips, seven-bit padding rejection, and nested records/options. These are codec component checks: strict floats, arrays, slices, physical layout, a platform ABI, and machine-code correspondence are not covered.
-- **Strict floating-point operations.** `Aethel.StrictFloat` specifies arithmetic over Lean's binary32/binary64 models using raw IEEE encodings, with one rounding per operation. Point-flow `floatBin` evaluates through this model, and its environment width invariant is preserved. The proof MIR Zig emitter rejects these operations; native lowering and correspondence are not established by this change.
+- **Strict floating-point operations.** `Aethel.StrictFloat` specifies arithmetic over Lean's binary32/binary64 models using raw IEEE encodings, with one rounding per operation, canonical arithmetic NaNs, and no contraction between operations. Point-flow `floatBin` evaluates through this model, and its environment width invariant is preserved. Point-source admission now recognizes same-width f32/f64 `+`, `-`, `*`, and `/` expressions in local bindings and returns, plus scalar comparisons used in branches; the comparison model distinguishes NaNs and treats signed zeros as numerically equal. Point MIR carries f32/f64 raw-bit operands with an explicit width; cast nodes also retain float-vs-integer width tags. ZigLite lowers all four arithmetic operations through strict-mode helpers that canonicalize NaNs and rejects float width conversions it does not implement. LLVM lowering emits unflagged `fadd`, `fsub`, `fmul`, or `fdiv` instructions and canonicalizes NaN result bits; it rejects float casts instead of treating them as integer truncations. Zig regressions cover source acceptance, emitted IR shape, both widths, canonical NaN constants, safe rejection of mismatched/legacy operands, and runtime vectors for underflow, division, NaN normalization, and separate multiply-subtract rounding. These are source/model and lowering regressions only: the source evaluator's arithmetic has no proved correspondence to native lowering, and linked machine-code float semantics and byte-level floating representation are not established.
 - **Foreign calls.** The Rust bridge models slice permissions, call-scoped borrowing, and restoration under declared contracts. The Rust function body must satisfy its contract.
 
 The source files under `aethel-lean/Aethel/` contain the definitions and theorem statements. `aethel-lean/Audit.lean` lists key declarations checked by the dependency audit. These component results have their own hypotheses and do not by themselves prove the production compiler correct.
@@ -74,18 +74,25 @@ specification for well-formed programs, and `checkOne_piecewise_sound` proves
 the checker establishes a run in the declarative semantics. The checker
 verifies every positive input through a finite bound; malformed tables are
 rejected by certification. This is finite exhaustive verification rather
-than a symbolic affine partition, and it is not yet recognized from source
-Flow.
+than a symbolic affine partition. Source Flow admits a narrower subset:
+ordered residue branches whose individual rows assign `x / c` for literal
+`c >= 2`.
 
-Source admission also recognizes the exact unsigned repeated-division family
-`x := x / m` under `while x != 0`, for literal `m >= 2` and equal input/result
-widths. `DivisionRuns` proves by strong induction that every value in the
-working width reaches zero, and `divisionFlowShape_evaluates` connects that
-argument to `Flow.Evaluates` for the parsed body. `divisionRealizes` supplies
-the resulting return and postcondition witness to checked callers. The
-`PointSource` regression admits a parsed `u8` program dividing by three and
-rejects divisor one. This is a narrow source family, not a general integration
-of residue tables into source Flow. The existing
+Source admission recognizes unsigned loops under `while x != 0` with either
+the repeated-division update `x := x / m` or a finite-depth ordered residue
+dispatch. Each residue arm, including the final fallback row, must assign
+`x / c` for a literal `c >= 2`; the divisors may differ by row. A recursive
+shape witness retains every modular guard, quotient update, and merge
+continuation. Strong induction on the current counter proves every input up
+to the checked width reaches zero, and the body evaluator connects that proof
+to `Flow.Evaluates`. `PointSource` regressions cover distinct divisors at one
+modulus, a three-row ordered dispatch, rejection when any row uses divisor
+one, and affine quotient rows `(a*x+b)/c`. The affine source path derives its
+counter cap from the positive bounded input preconditions and checks the
+coefficient decrease condition plus multiplication and addition intermediates
+against the working width for every row. These are symbolic scalar-slot
+results; byte-level refinement and machine safety remain separate.
+The existing
 parity/affine Flow recognizer no longer has a hard-coded 32-bit input-width
 cap; its finite fuel and arithmetic-bound checks still determine whether a
 certificate is found.
@@ -123,6 +130,57 @@ instructions. The executable returns the specialized byte. The checker
 reconstructs the derivation with a finite search budget. This does not
 establish native execution of dynamic collection operations or the memory
 layout of a general collection library.
+
+## Recursive typed expression source fragment
+
+`TypedValues.HasType` is the independent recursive specification for arbitrary
+integer widths, strict IEEE bit values, heterogeneous records, options,
+results, arrays and slices. `validateFuel_sound` proves the executable
+recursive input validator sound. `TypedExpression.Expr.eval` preserves typing
+evidence for executed expressions, including named record-field projection
+and option/result case expression nodes. The source parser currently admits
+typed scalar literals and parameter reads, checked constant arbitrary-width
+integer addition, boolean negation, `None`, `Some`, `Ok` and `Err`, and named
+field projection from a record parameter. Record and array literals are
+limited to closed field/element expressions; arrays and slices otherwise pass
+through as typed parameters/results. Although option/result case nodes have
+an evaluator and typing proof, source parsing does not yet admit their branch
+syntax. Slice literals, array indexing, record projection from constructed
+expressions, float arithmetic, and general calls are also unsupported.
+
+Source admission reads function signatures and one expression body with an
+attached `always result == expression` clause. It canonicalizes declared
+record fields by name, then requires body and law to parse at the declared
+result type and to be the same indexed expression. Thus the admitted law is
+universal equality of the exact resulting typed expressions, not a general
+prover for semantic equivalence. Strict floats support raw IEEE bit literals
+and moves in the typed value model, but admission rejects `==` laws whose
+result type contains a float at any recursive depth. Source `==` is numeric
+equality, which differs from raw IEEE bit equality for NaNs and signed zero.
+
+This fragment is reachable through `aethel-check --verify-typed-proof-source`
+for proof-package JSON and is exercised by named positive and negative source
+guards. Its results are recursive logical typing and exact-expression law
+admission. They do not establish byte-level refinement, machine safety or
+general compiler assurance.
+
+### Exact dynamic identity source bridge
+
+`Aethel.NativeDynamicX86.TypedSource` consumes a real `.aethel` module through
+`Source.typedDeclarations`. It admits only a single function with the guarded
+`u32 identity(value)` signature and exact `always result == value` law; the
+regression's external fixture and a mismatched `u64` fixture exercise both
+paths. `identitySignature_admitted_exactly` connects the admitted function to
+the exact typed identity expression, and `U32IdentitySource.run` proves its
+execution returns the matching logical `TypedValues` value.
+`U32IdentitySource.run_encodes` proves that this evaluated value's
+`TypedValuesABI` encoding is exactly the four little-endian bytes of the
+independent scalar specification. `Accepted.correspondence_with_typed_source`
+combines that source-to-byte result with the checked ELF symbol's native
+`(u32, *u32) -> u8` correspondence. This bridge is exact for the one guarded
+identity signature and the enumerated Zig/Clang machine-code shapes. It does
+not establish a general recursive-value codec refinement for other source
+bodies or arbitrary dynamic functions.
 
 ## Entity pool verification
 
@@ -260,6 +318,41 @@ checker restricts the layout, values and operation sequence to this example.
 The native tests reject a changed store or missing load even when the binary
 still exits with 10.
 
+## Dynamic x86-64 Linux libraries
+
+`Aethel.NativeDynamicX86` admits exported ELF64 little-endian AMD64 `ET_DYN`
+symbols for a `u32` identity operation with C ABI `(u32, *u32) -> u8`.
+`Accepted.correspondence` checks the complete symbol bytes and proves the
+machine-step relation and separate scalar specification agree for every
+`u32` value and every valid aligned four-byte output buffer. It accepts the
+observed Zig 0.17.0 ReleaseFast and Clang 17 leaf sequences. The implementation
+requires a dynamic symbol table, a file-backed executable load segment, and
+4 KiB load-segment alignment/congruence.
+
+`Aethel.NativeDynamicX86.Slice` checks a one-byte slice write with C ABI
+`(u8*, usize, u8) -> u8`. Its independent machine-step proof covers both
+length-zero return-without-write and positive-length write/status-zero paths,
+for the observed Zig and Clang code shapes. These are native function-byte
+correspondence results under loader and call assumptions: Linux has mapped
+the PT_LOAD segments with one valid load bias, resolved the requested symbol
+to exactly the dynamic-symbol value checked by Lean, and made the mapped bytes
+there agree with the checked file-backed bytes. Linux also initialized the
+SysV integer argument registers and provided the call stack.
+The caller supplies the valid pointer and memory extent. The profiles contain
+no calls or address-dependent relocations. They do not prove the dynamic
+loader, foreign code outside these exact byte sequences, arbitrary ELF
+relocations, or general compiler correctness.
+
+Reproduce the library generation, direct calls, Lean admissions, runtime
+argument proofs, and first-instruction tampering rejections with:
+
+```sh
+python3 scripts/test_dynamic_native.py
+```
+
+This focused native coverage is separate from the full-language source litmus
+count and does not establish arbitrary dynamic call-graph safety.
+
 ## Full-language source litmus gate
 
 The source regression gate passes with 322 standalone scenarios in 12 domains
@@ -350,6 +443,19 @@ correspondence, byte refinement, or linked machine safety.
   - Symbolic `ArrVal` / `ArrTerm` / `ArrExpr` / `ArrProp` model with McCarthy read-over-write simplification (`simplifyArrProp_holds`), congruence-preserving scalar abstraction (`proveArrScalar_sound`), bounded range quantifier instantiation & extension (`instantiateForalls_sound`, `proveForallRange_sound`), and permutation closure (`provePerm_sound`, `ArrVal.swap_perm`).
   - Proof-carrying `ArrFlow` / `ArrAccepted` enforces mandatory `idx < arr.len` bounds on every read, write, and `swap`, frames disjoint writes/swaps (`disjointWriteFacts_holds`, `disjointSwapFacts_holds`), and refines to physical byte collections (`arrBounds_refines_byteCollection`, `ArrAccepted.bounds_and_asserts_safe`).
   - `admitCollectionProofSource` and unified `PointMIR.lean` entrypoints verify slice/array programs, `forall k in lo..hi => ...`, `swap(arr, i, j)`, and `perm(arr, old(arr))`.
+
+Collection source admission now accepts evidence for loop companions as well as
+return postconditions. Its goal collector enumerates `while` invariant entry,
+back-edge preservation and measure decrease obligations, and `for` range,
+invariant entry and back-edge preservation obligations. The evidence checker
+requires each fact to follow from the corresponding symbolic context; after a
+loop it checks following statements and return clauses under the derived exit
+facts (`¬guard` for `while`, `idx = hi` for `for`) and preserved invariants.
+Named source regressions exercise both loop forms, and the while regression
+passes supplied evidence through `admitCollectionProofSourceWithEvidence`.
+These are collection symbolic-slot admission results. The existing separate
+byte-collection refinement and safety theorems remain; loop companion evidence
+does not establish native collection lowering or machine safety.
 
 ## Deterministic Q32.32 scalar
 

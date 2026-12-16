@@ -7,6 +7,9 @@ import Aethel.Native.PointELF
 import Aethel.Laws.ArrAdequacy
 import Aethel.Math.FixedDeterminism
 import Aethel.Native.FixedExit
+import Aethel.Native.DynamicELF
+import Aethel.Native.DynamicSlice
+import Aethel.Native.DynamicTypedExpression
 import Aethel.Math.Fix64
 import Aethel.Laws.StrictFloat
 import Aethel.Entities.PoolRuntime
@@ -1551,6 +1554,13 @@ import Aethel.Tests.TypedValuesABITests
 #print axioms Aethel.Fixed64.root_unique
 #print axioms Aethel.FixedProgram.evaluate_sound
 #print axioms Aethel.FixedProgram.Accepted.correspondence
+#print axioms Aethel.NativeDynamicX86.Accepted.correspondence
+#print axioms Aethel.NativeDynamicX86.Slice.Accepted.correspondence
+#print axioms Aethel.NativeDynamicX86.Slice.machine_correct
+#print axioms Aethel.NativeDynamicX86.Slice.machine_correct_clang
+#print axioms Aethel.NativeDynamicX86.TypedSource.identitySignature_admitted_exactly
+#print axioms Aethel.NativeDynamicX86.TypedSource.U32IdentitySource.run_encodes
+#print axioms Aethel.NativeDynamicX86.TypedSource.Accepted.correspondence_with_typed_source
 #print axioms Aethel.FixedProgram.Accepted.same_status
 #print axioms Aethel.FixedMotion.integrate_correct
 #print axioms Aethel.FixedMotion.step_correct
@@ -1603,6 +1613,12 @@ import Aethel.Tests.TypedValuesABITests
 #print axioms Aethel.Descent.division_range_sound
 #print axioms Aethel.Descent.recognizeDivisionFlow_shape
 #print axioms Aethel.Descent.divisionFlowShape_evaluates
+#print axioms Aethel.Descent.QuotientRow.validb_sound
+#print axioms Aethel.Descent.QuotientRow.valid_value_lt
+#print axioms Aethel.Descent.ResidueDivisionTree.evaluates
+#print axioms Aethel.Descent.ResidueDivisionTree.rowsValidb_sound
+#print axioms Aethel.Descent.ResidueDivisionTree.rowFor_valid
+#print axioms Aethel.Descent.residueDivisionFlow_evaluates
 #print axioms Aethel.PointCollections.ArrFlow.Evaluates.deterministic
 #print axioms Aethel.PointCollections.ArrFlow.runAux_preserves_wellTyped
 #print axioms Aethel.PointELF.correspondence

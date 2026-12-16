@@ -1,0 +1,1 @@
+fn identity(value: u32) -> u32 law { always result == value } { value }

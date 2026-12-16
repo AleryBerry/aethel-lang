@@ -313,7 +313,8 @@ theorem task3_runArrWhile_preserves
       simp at hInv
     · simp only [Option.some.injEq] at hOB
       subst outB
-      decide
+      intro st hFacts
+      exact (hFacts .ff (by simp)).elim
   · intro fuel' s s' r hValid hTypedStep hBodyRun
     simp only [ArrFlow.runAux, Option.some.injEq, Prod.mk.injEq] at hBodyRun
     obtain ⟨rfl, -⟩ := hBodyRun
@@ -359,7 +360,9 @@ theorem task3_runArrFor_preserves
     rfl
   · intro inv hInv
     simp at hInv
-  · decide
+  · intro st _
+    change 0 ≤ 2
+    omega
   · intro inv hInv
     simp at hInv
   · intro outB _hOB inv hInv
@@ -395,7 +398,7 @@ theorem task3_forRange_preserves
   refine ArrFlow.runAux_preserves_wellTyped (retEnsures := fun _ => [])
     (ArrAccepted.forRange (by simp [ArrFlow.assignedVars]) (by simp)
       (fun v _ => rfl) (fun v _ => rfl) (fun a _ => rfl) (fun a _ => rfl)
-      (fun inv hInv => by simp at hInv) (by decide)
+      (fun inv hInv => by simp at hInv) (by intro st _; change 0 ≤ 2; omega)
       (fun inv hInv => by simp at hInv)
       (ArrAccepted.bind ArrAccepted.cont)
       (fun _ _ inv hInv => by simp at hInv)
@@ -443,7 +446,8 @@ theorem task3_whileLoop_preserves
       ArrAccepted.cont
       (fun outB hOB => ⟨fun inv hInv => by simp at hInv, by
         cases hOB
-        decide⟩)
+        intro st hFacts
+        exact (hFacts .ff (by simp)).elim⟩)
       ArrAccepted.cont) ?_ fuel st st' result hTyped hValid hRun
   intro retEnsures out h
   cases h with
@@ -659,7 +663,8 @@ theorem task3_findIndexBounded_preserves
       (fun v _ => rfl) (fun v _ => rfl)
       (fun a ha => by simp [ArrFlow.assignedArrs] at ha)
       (fun a ha => by simp [ArrFlow.assignedArrs] at ha)
-      (fun inv hInv => by simp at hInv) (by decide)
+      (fun inv hInv => by simp at hInv)
+      (by intro st _; change 0 ≤ (st.2 0).len; omega)
       (fun inv hInv => by simp at hInv)
       (ArrAccepted.ifJoin rfl
         (ArrAccepted.bind (ArrAccepted.ret fun g hg => by simp at hg))
@@ -843,7 +848,8 @@ theorem task3_combined_preserves
       (fun v _ => rfl) (fun v _ => rfl)
       (fun a ha => by simp [ArrFlow.assignedArrs] at ha)
       (fun a ha => by simp [ArrFlow.assignedArrs] at ha)
-      (fun inv hInv => by simp at hInv) (by decide)
+      (fun inv hInv => by simp at hInv)
+      (by intro st _; change 0 ≤ 2; omega)
       (fun inv hInv => by simp at hInv)
       (ArrAccepted.call hCallLoop ArrAccepted.cont)
       (fun _ _ inv hInv => by simp at hInv)

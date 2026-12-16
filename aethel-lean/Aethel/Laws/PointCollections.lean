@@ -3021,6 +3021,23 @@ private def collectArrReturnEvidence (provider : ArrEvidenceProvider)
         · exact hGoals.entails g hTail⟩
     | _, _ => none
 
+private def collectMappedArrEvidence (provider : ArrEvidenceProvider)
+    (facts : List ArrProp) {α : Type} (items : List α) (goal : α → ArrProp) :
+    Option (PLift (∀ item ∈ items, ArrFactsEntails facts (goal item))) :=
+  match items with
+  | [] => some ⟨by intro item hItem; simp at hItem⟩
+  | item :: rest =>
+      match collectArrReturnEvidence provider facts [goal item],
+          collectMappedArrEvidence provider facts rest goal with
+      | some head, some tail =>
+          some ⟨by
+            intro candidate hMem
+            rcases List.mem_cons.mp hMem with hHead | hTail
+            · cases hHead
+              exact head.entails (goal item) (by simp)
+            · exact tail.down candidate hTail⟩
+      | _, _ => none
+
 def ArrProp.isDecidable : ArrProp → Bool
   | .tt | .ff | .eq _ _ | .ne _ _ | .le _ _ | .lt _ _ => true
   | .not a => a.isDecidable
@@ -4352,15 +4369,15 @@ inductive ArrAccepted (retEnsures : ArrExpr → List ArrProp) :
       (hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
       (hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
       (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
-      (hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+      (hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv)
       (hBody : ArrAccepted retEnsures
         (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts))
         body outBody)
       (hPres : ∀ outB, outBody = some outB →
-        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+        (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+        ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure))
       (hNext : ArrAccepted retEnsures
         (.not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -4377,15 +4394,17 @@ inductive ArrAccepted (retEnsures : ArrExpr → List ArrProp) :
       (hLoAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true)
       (hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true)
       (hSafeInvs : ∀ inv ∈ invs, safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
-      (hEntry : proveArrPoint facts (.le lo hi) = true)
-      (hInit : ∀ inv ∈ invs, proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true)
+      (hEntry : ArrFactsEntails facts (.le lo hi))
+      (hInit : ∀ inv ∈ invs, ArrFactsEntails
+        (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv)
       (hBody : ArrAccepted retEnsures
         (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
         body outBody)
       (hPres : ∀ outB, outBody = some outB →
-        ∀ inv ∈ invs, proveArrPoint outB (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true)
+        ∀ inv ∈ invs, ArrFactsEntails outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv))
       (hNext : ArrAccepted retEnsures
         (.eq (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -4525,14 +4544,14 @@ inductive ArrAccepted.LocalWidthContracts (widths : ArrWidthCtx) :
       {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
       {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
       {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
-      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv}
       {hBody : ArrAccepted retEnsures
         (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+        (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+        ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure)}
       {hNext : ArrAccepted retEnsures
         (.not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -4553,17 +4572,17 @@ inductive ArrAccepted.LocalWidthContracts (widths : ArrWidthCtx) :
       {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
       {hSafeInvs : ∀ inv ∈ invs,
         safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
-      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hEntry : ArrFactsEntails facts (.le lo hi)}
       {hInit : ∀ inv ∈ invs,
-        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+        ArrFactsEntails (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv}
       {hBody : ArrAccepted retEnsures
         (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
         body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        ∀ inv ∈ invs, proveArrPoint outB
-          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+        ∀ inv ∈ invs, ArrFactsEntails outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv)}
       {hNext : ArrAccepted retEnsures
         (.eq (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -4749,14 +4768,14 @@ inductive ArrAccepted.WidthMetadata (widths : ArrWidthCtx) :
       {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
       {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
       {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
-      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv}
       {hBody : ArrAccepted retEnsures
         (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+        (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+        ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure)}
       {hNext : ArrAccepted retEnsures
         (.not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -4781,17 +4800,17 @@ inductive ArrAccepted.WidthMetadata (widths : ArrWidthCtx) :
       {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
       {hSafeInvs : ∀ inv ∈ invs,
         safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
-      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hEntry : ArrFactsEntails facts (.le lo hi)}
       {hInit : ∀ inv ∈ invs,
-        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+        ArrFactsEntails (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv}
       {hBody : ArrAccepted retEnsures
         (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
         body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        ∀ inv ∈ invs, proveArrPoint outB
-          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+        ∀ inv ∈ invs, ArrFactsEntails outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv)}
       {hNext : ArrAccepted retEnsures
         (.eq (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -5224,31 +5243,38 @@ def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
       if hMeasV : body.assignedVars.all (fun v => measure.avoidsVar v) = true then
         if hMeasA : body.assignedArrs.all (fun a => measure.avoidsArr a) = true then
           if hSafe : invs.all (safeLoopSubst updates) = true then
-            if hInit : invs.all (proveArrPoint facts) = true then do
+            let initEvidence := collectMappedArrEvidence retEvidence facts invs id
+            if hInitEvidence : initEvidence.isSome then do
+              let hInit := (initEvidence.get hInitEvidence).down
               let modVars := body.assignedVars ++ updates.map Prod.fst
               let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
               let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
               let loopFacts := guard :: invs ++ frameFacts
               let ⟨outBody, evBody⟩ ← body.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence loopFacts
               let checkPres : Except String (PLift (∀ outB, outBody = some outB →
-                  (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-                  proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)) :=
+                  (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+                  ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure))) :=
                 match hOB : outBody with
                 | none => pure ⟨fun _ h => by simp at h⟩
                 | some outB =>
-                  if hP : invs.all (fun inv => proveArrPoint outB (substLoopProp updates arrUpdates inv)) = true then
-                    if hM : proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true then
-                      pure ⟨fun _ hEq => by
-                        cases hEq
-                        exact ⟨fun inv hInv => List.all_eq_true.mp hP inv hInv, hM⟩⟩
-                    else
+                  match collectMappedArrEvidence retEvidence outB invs
+                      (substLoopProp updates arrUpdates) with
+                  | none =>
+                    let failed := invs.find? (fun inv =>
+                      (collectArrReturnEvidence retEvidence outB [substLoopProp updates arrUpdates inv]).isNone) |>.getD .tt
+                    throw ("unproved while loop invariant preservation" ++
+                      findArrCounterexample paramNames paramWidths outB (substLoopProp updates arrUpdates failed))
+                  | some hInvs =>
+                    match collectArrReturnEvidence retEvidence outB
+                        [.lt (substLoopExpr updates arrUpdates measure) measure] with
+                    | none =>
                       throw ("unproved while loop measure decrease" ++
                         findArrCounterexample paramNames paramWidths outB
                           (.lt (substLoopExpr updates arrUpdates measure) measure))
-                  else
-                    let failed := invs.find? (fun inv => !proveArrPoint outB (substLoopProp updates arrUpdates inv)) |>.getD .tt
-                    throw ("unproved while loop invariant preservation" ++
-                      findArrCounterexample paramNames paramWidths outB (substLoopProp updates arrUpdates failed))
+                    | some hMeasure =>
+                      pure ⟨fun _ hEq => by
+                        cases hEq
+                        exact ⟨hInvs.down, hMeasure.entails _ (by simp)⟩⟩
               let ⟨hPres⟩ ← checkPres
               let postFacts := .not guard :: invs ++ frameFacts
               let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence postFacts
@@ -5256,10 +5282,11 @@ def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
                 (fun v hv => List.all_eq_true.mp hMeasV v hv)
                 (fun a ha => List.all_eq_true.mp hMeasA a ha)
                 (fun inv hInv => List.all_eq_true.mp hSafe inv hInv)
-                (fun inv hInv => List.all_eq_true.mp hInit inv hInv)
+                (fun inv hInv => hInit inv hInv)
                 evBody hPres evNext⟩
             else
-              let failed := invs.find? (fun inv => !proveArrPoint facts inv) |>.getD .tt
+              let failed := invs.find? (fun inv =>
+                (collectArrReturnEvidence retEvidence facts [inv]).isNone) |>.getD .tt
               throw ("unproved while loop invariant entry" ++ findArrCounterexample paramNames paramWidths facts failed)
           else throw "while loop invariant uses unsupported quantifier variable capture"
         else throw "while loop measure modified by body"
@@ -5278,23 +5305,28 @@ def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
             if hLoA : modArrs.all (fun a => lo.avoidsArr a) = true then
               if hHiA : modArrs.all (fun a => hi.avoidsArr a) = true then
                 if hSafe : invs.all (safeLoopSubst upd) = true then
-                  if hEntry : proveArrPoint facts (.le lo hi) = true then
+                  let entryEvidence := collectArrReturnEvidence retEvidence facts [.le lo hi]
+                  if hEntryEvidence : entryEvidence.isSome then
+                    let hEntry := (entryEvidence.get hEntryEvidence).entails _ (by simp)
                     let initFacts := .eq (.var idx) lo :: filterArrAvoidsVars [idx] facts
-                    if hInit : invs.all (proveArrPoint initFacts) = true then do
+                    let initEvidence := collectMappedArrEvidence retEvidence initFacts invs id
+                    if hInitEvidence : initEvidence.isSome then do
+                      let hInit := (initEvidence.get hInitEvidence).down
                       let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
                       let loopFacts := .le lo (.var idx) :: .lt (.var idx) hi :: invs ++ frameFacts
                       let ⟨outBody, evBody⟩ ← body.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence loopFacts
                       let checkPres : Except String (PLift (∀ outB, outBody = some outB →
-                          ∀ inv ∈ invs, proveArrPoint outB (substLoopProp upd arrUpdates inv) = true)) :=
+                          ∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp upd arrUpdates inv))) :=
                         match hOB : outBody with
                         | none => pure ⟨fun _ h => by simp at h⟩
                         | some outB =>
-                          if hP : invs.all (fun inv => proveArrPoint outB (substLoopProp upd arrUpdates inv)) = true then
-                            pure ⟨fun _ hEq inv hInv => by
-                              cases hEq
-                              exact List.all_eq_true.mp hP inv hInv⟩
-                          else
-                            let failed := invs.find? (fun inv => !proveArrPoint outB (substLoopProp upd arrUpdates inv)) |>.getD .tt
+                          match collectMappedArrEvidence retEvidence outB invs
+                              (substLoopProp upd arrUpdates) with
+                          | some hInvs =>
+                            pure ⟨fun _ hEq inv hInv => by cases hEq; exact hInvs.down inv hInv⟩
+                          | none =>
+                            let failed := invs.find? (fun inv =>
+                              (collectArrReturnEvidence retEvidence outB [substLoopProp upd arrUpdates inv]).isNone) |>.getD .tt
                             throw ("unproved for loop invariant preservation" ++
                               findArrCounterexample paramNames paramWidths outB (substLoopProp upd arrUpdates failed))
                       let ⟨hPres⟩ ← checkPres
@@ -5307,10 +5339,11 @@ def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
                         (fun a ha => List.all_eq_true.mp hHiA a ha)
                         (fun inv hInv => List.all_eq_true.mp hSafe inv hInv)
                         hEntry
-                        (fun inv hInv => List.all_eq_true.mp hInit inv hInv)
+                        (fun inv hInv => hInit inv hInv)
                         evBody hPres evNext⟩
                     else
-                      let failed := invs.find? (fun inv => !proveArrPoint initFacts inv) |>.getD .tt
+                      let failed := invs.find? (fun inv =>
+                        (collectArrReturnEvidence retEvidence initFacts [inv]).isNone) |>.getD .tt
                       throw ("unproved for loop invariant entry" ++ findArrCounterexample paramNames paramWidths initFacts failed)
                   else
                     throw ("unproved for loop range" ++ findArrCounterexample paramNames paramWidths facts (.le lo hi))
@@ -5331,7 +5364,7 @@ def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
       let failed := goals.find? (fun g =>
         !(proveArrPoint facts g || (next.isReturnTail && (retEvidence facts g).isSome))) |>.getD .tt
       throw (s!"unproved obligation: {debugArrProp failed}" ++
-        findArrCounterexample paramNames paramWidths facts failed)
+                findArrCounterexample paramNames paramWidths facts failed)
   | .assert clauses next =>
     if hClauses : clauses.all (proveArrPoint facts) = true then do
       let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (clauses ++ facts)
@@ -5897,10 +5930,10 @@ theorem runArrWhile_return_inv
     (hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
     (hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
-    (hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+    (hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv)
     (hPres : ∀ outB, outBody = some outB →
-      (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-      proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+      (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+      ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure))
     (hBodyCont : ∀ (fuel : Nat) (st : ArrState),
       (∀ f ∈ (guard :: invs ++
         filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -5918,7 +5951,7 @@ theorem runArrWhile_return_inv
   let modVars := body.assignedVars ++ updates.map Prod.fst
   let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
   let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
-  have hInit0 : ∀ inv ∈ invs, inv.Holds st := fun inv hInv => proveArrPoint_sound _ _ st (hInit inv hInv) hValid
+  have hInit0 : ∀ inv ∈ invs, inv.Holds st := fun inv hInv => hInit inv hInv st hValid
   have hFr0 : ∀ f ∈ frameFacts, f.Holds st := fun f hf =>
     filterArrAvoidsArrs_holds (arrs := modArrs) (env := st.1) (ae1 := st.2) (ae2 := st.2)
       (filterArrAvoidsVars_holds (vars := modVars) (env1 := st.1) (env2 := st.1) (aenv := st.2) hValid
@@ -5961,14 +5994,14 @@ theorem runArrWhile_return_inv
               eval_expr_congr_list hMeasV hMeasA hVB hAB
             have hPresB := hPres outB hOB
             have hMeasLt : (substLoopExpr updates arrUpdates measure).eval st1 < measure.eval st1 :=
-              proveArrPoint_sound _ _ st1 hPresB.2 hOutB
+              hPresB.2 st1 hOutB
             have hMeasNext : measure.eval stNext < s := by
               have hEqM : (substLoopExpr updates arrUpdates measure).eval st1 = measure.eval stNext :=
                 substLoopTerm_eval.substLoopExpr_eval updates arrUpdates measure st1
               omega
             have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
               intro inv hInv
-              have hPrv := proveArrPoint_sound _ _ st1 (hPresB.1 inv hInv) hOutB
+              have hPrv := hPresB.1 inv hInv st1 hOutB
               exact (substLoopProp_holds updates arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
             have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
               intro f hf
@@ -6018,10 +6051,12 @@ theorem runArrFor_return_inv
     (hLoA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true)
     (hHiA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs, safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
-    (hEntry : proveArrPoint facts (.le lo hi) = true)
-    (hInit : ∀ inv ∈ invs, proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true)
+    (hEntry : ArrFactsEntails facts (.le lo hi))
+    (hInit : ∀ inv ∈ invs, ArrFactsEntails
+      (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv)
     (hPres : ∀ outB, outBody = some outB →
-      ∀ inv ∈ invs, proveArrPoint outB (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true)
+      ∀ inv ∈ invs, ArrFactsEntails outB
+        (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv))
     (hBodyCont : ∀ (fuel : Nat) (st : ArrState),
       (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
         filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -6040,7 +6075,7 @@ theorem runArrFor_return_inv
   let modVars := idx :: (body.assignedVars ++ updates.map Prod.fst)
   let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
   let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
-  have hLe : lo.eval st ≤ hi.eval st := proveArrPoint_sound _ _ st hEntry hValid
+  have hLe : lo.eval st ≤ hi.eval st := hEntry st hValid
   have hFrame0 : ∀ f ∈ frameFacts, f.Holds (updateEnv st.1 idx (lo.eval st), st.2) :=
     fun f hf => filterArrAvoidsArrs_holds (arrs := modArrs)
       (env := updateEnv st.1 idx (lo.eval st)) (ae1 := st.2) (ae2 := st.2)
@@ -6056,7 +6091,7 @@ theorem runArrFor_return_inv
       (fun v hv => by simp [updateEnv, hv])
   have hInit0 : ∀ inv ∈ invs, inv.Holds (updateEnv st.1 idx (lo.eval st), st.2) := by
     intro inv hInv
-    apply proveArrPoint_sound _ _ _ (hInit inv hInv)
+    apply hInit inv hInv
     intro f hf
     rcases List.mem_cons.mp hf with rfl | hF
     · simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte, hLo0]
@@ -6121,7 +6156,7 @@ theorem runArrFor_return_inv
             (eval_expr_congr_list hHiV hHiA hEqV hEqA).trans hHiCur
           have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
             intro inv hInv
-            have hPrv := proveArrPoint_sound _ _ st1 (hPres outB hOB inv hInv) hOutB
+            have hPrv := hPres outB hOB inv hInv st1 hOutB
             exact (substLoopProp_holds upd arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
           have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
             intro f hf
@@ -6152,10 +6187,10 @@ private theorem whileLoop_safe_and_cont
     (hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
     (hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
-    (hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+    (hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv)
     (hPres : ∀ outB, outBody = some outB →
-      (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-      proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+      (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+      ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure))
     (ihB : ∀ (fuel : Nat) (st : ArrState),
       (∀ f ∈ (guard :: invs ++
         filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -6182,7 +6217,7 @@ private theorem whileLoop_safe_and_cont
   let modVars := body.assignedVars ++ updates.map Prod.fst
   let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
   let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
-  have hInit0 : ∀ inv ∈ invs, inv.Holds st := fun inv hInv => proveArrPoint_sound _ _ st (hInit inv hInv) hValid
+  have hInit0 : ∀ inv ∈ invs, inv.Holds st := fun inv hInv => hInit inv hInv st hValid
   have hFr0 : ∀ f ∈ frameFacts, f.Holds st := fun f hf =>
     filterArrAvoidsArrs_holds (arrs := modArrs) (env := st.1) (ae1 := st.2) (ae2 := st.2)
       (filterArrAvoidsVars_holds (vars := modVars) (env1 := st.1) (env2 := st.1) (aenv := st.2) hValid
@@ -6227,14 +6262,14 @@ private theorem whileLoop_safe_and_cont
               eval_expr_congr_list hMeasV hMeasA hVB hAB
             have hPresB := hPres outB hOB
             have hMeasLt : (substLoopExpr updates arrUpdates measure).eval st1 < measure.eval st1 :=
-              proveArrPoint_sound _ _ st1 hPresB.2 hOutB
+              hPresB.2 st1 hOutB
             have hMeasNext : measure.eval stNext < s := by
               have hEqM : (substLoopExpr updates arrUpdates measure).eval st1 = measure.eval stNext :=
                 substLoopTerm_eval.substLoopExpr_eval updates arrUpdates measure st1
               omega
             have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
               intro inv hInv
-              have hPrv := proveArrPoint_sound _ _ st1 (hPresB.1 inv hInv) hOutB
+              have hPrv := hPresB.1 inv hInv st1 hOutB
               exact (substLoopProp_holds updates arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
             have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
               intro f hf
@@ -6298,10 +6333,12 @@ private theorem forRange_safe_and_cont
     (hLoA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true)
     (hHiA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs, safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
-    (hEntry : proveArrPoint facts (.le lo hi) = true)
-    (hInit : ∀ inv ∈ invs, proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true)
+    (hEntry : ArrFactsEntails facts (.le lo hi))
+    (hInit : ∀ inv ∈ invs, ArrFactsEntails
+      (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv)
     (hPres : ∀ outB, outBody = some outB →
-      ∀ inv ∈ invs, proveArrPoint outB (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true)
+      ∀ inv ∈ invs, ArrFactsEntails outB
+        (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv))
     (ihB : ∀ (fuel : Nat) (st : ArrState),
       (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
         filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -6330,7 +6367,7 @@ private theorem forRange_safe_and_cont
   let modVars := idx :: (body.assignedVars ++ updates.map Prod.fst)
   let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
   let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
-  have hLe : lo.eval st ≤ hi.eval st := proveArrPoint_sound _ _ st hEntry hValid
+  have hLe : lo.eval st ≤ hi.eval st := hEntry st hValid
   have hFrame0 : ∀ f ∈ frameFacts, f.Holds (updateEnv st.1 idx (lo.eval st), st.2) :=
     fun f hf => filterArrAvoidsArrs_holds (arrs := modArrs)
       (env := updateEnv st.1 idx (lo.eval st)) (ae1 := st.2) (ae2 := st.2)
@@ -6346,7 +6383,7 @@ private theorem forRange_safe_and_cont
       (fun v hv => by simp [updateEnv, hv])
   have hInit0 : ∀ inv ∈ invs, inv.Holds (updateEnv st.1 idx (lo.eval st), st.2) := by
     intro inv hInv
-    apply proveArrPoint_sound _ _ _ (hInit inv hInv)
+    apply hInit inv hInv
     intro f hf
     rcases List.mem_cons.mp hf with rfl | hF
     · simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte, hLo0]
@@ -6417,7 +6454,7 @@ private theorem forRange_safe_and_cont
             (eval_expr_congr_list hHiV hHiA hEqV hEqA).trans hHiCur
           have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
             intro inv hInv
-            have hPrv := proveArrPoint_sound _ _ st1 (hPres outB hOB inv hInv) hOutB
+            have hPrv := hPres outB hOB inv hInv st1 hOutB
             exact (substLoopProp_holds upd arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
           have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
             intro f hf
@@ -7291,10 +7328,10 @@ theorem runArrWhile_preserves_wellTyped {widths : ArrWidthCtx} {facts : List Arr
     (_hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
     (_hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
-    (hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+    (hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv)
     (hPres : ∀ outB, outBody = some outB →
-      (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-      proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+      (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+      ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure))
     (hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (r : Option Nat),
       (∀ f ∈ (guard :: invs ++
         filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -7327,7 +7364,7 @@ theorem runArrWhile_preserves_wellTyped {widths : ArrWidthCtx} {facts : List Arr
   let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
   let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
   have hInit0 : ∀ inv ∈ invs, inv.Holds st :=
-    fun inv hInv => proveArrPoint_sound _ _ st (hInit inv hInv) hValid
+    fun inv hInv => hInit inv hInv st hValid
   have hFr0 : ∀ f ∈ frameFacts, f.Holds st := fun f hf =>
     filterArrAvoidsArrs_holds (arrs := modArrs) (env := st.1) (ae1 := st.2) (ae2 := st.2)
       (filterArrAvoidsVars_holds (vars := modVars) (env1 := st.1) (env2 := st.1)
@@ -7392,7 +7429,7 @@ theorem runArrWhile_preserves_wellTyped {widths : ArrWidthCtx} {facts : List Arr
               exact ⟨h1.1, h2.2⟩
             have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
               intro inv hInv
-              have hPrv := proveArrPoint_sound _ _ st1 ((hPres outB hOB).1 inv hInv) hOutB
+              have hPrv := (hPres outB hOB).1 inv hInv st1 hOutB
               exact (substLoopProp_holds updates arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
             have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
               intro f hf
@@ -7464,12 +7501,12 @@ theorem runArrFor_preserves_wellTyped {widths : ArrWidthCtx} {facts : List ArrPr
       hi.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs,
       safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
-    (hEntry : proveArrPoint facts (.le lo hi) = true)
+    (hEntry : ArrFactsEntails facts (.le lo hi))
     (hInit : ∀ inv ∈ invs,
-      proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true)
+      ArrFactsEntails (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv)
     (hPres : ∀ outB, outBody = some outB →
-      ∀ inv ∈ invs, proveArrPoint outB
-        (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true)
+      ∀ inv ∈ invs, ArrFactsEntails outB
+        (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv))
     (hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (r : Option Nat),
       (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
         filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -7506,7 +7543,7 @@ theorem runArrFor_preserves_wellTyped {widths : ArrWidthCtx} {facts : List ArrPr
   let modVars := idx :: (body.assignedVars ++ updates.map Prod.fst)
   let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
   let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
-  have hLe : lo.eval st ≤ hi.eval st := proveArrPoint_sound _ _ st hEntry hValid
+  have hLe : lo.eval st ≤ hi.eval st := hEntry st hValid
   have hFrame0 : ∀ f ∈ frameFacts, f.Holds (updateEnv st.1 idx (lo.eval st), st.2) :=
     fun f hf => filterArrAvoidsArrs_holds (arrs := modArrs)
       (env := updateEnv st.1 idx (lo.eval st)) (ae1 := st.2) (ae2 := st.2)
@@ -7524,7 +7561,7 @@ theorem runArrFor_preserves_wellTyped {widths : ArrWidthCtx} {facts : List ArrPr
       (fun v hv => by simp [updateEnv, hv])
   have hInit0 : ∀ inv ∈ invs, inv.Holds (updateEnv st.1 idx (lo.eval st), st.2) := by
     intro inv hInv
-    apply proveArrPoint_sound _ _ _ (hInit inv hInv)
+    apply hInit inv hInv
     intro f hf
     rcases List.mem_cons.mp hf with rfl | hF
     · simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte, hLo0]
@@ -7623,7 +7660,7 @@ theorem runArrFor_preserves_wellTyped {widths : ArrWidthCtx} {facts : List ArrPr
             (eval_expr_congr_list hHiV hHiA hEqV hEqA).trans hHiCur
           have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
             intro inv hInv
-            have hPrv := proveArrPoint_sound _ _ st1 (hPres outB hOB inv hInv) hOutB
+            have hPrv := hPres outB hOB inv hInv st1 hOutB
             exact (substLoopProp_holds upd arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
           have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
             intro f hf
@@ -7788,14 +7825,14 @@ inductive ArrAccepted.WidthContracts (widths : ArrWidthCtx) :
       {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
       {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
       {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
-      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv}
       {hBody : ArrAccepted retEnsures
         (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+        (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+        ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure)}
       {hNext : ArrAccepted retEnsures
         (.not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -7821,17 +7858,17 @@ inductive ArrAccepted.WidthContracts (widths : ArrWidthCtx) :
       {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
       {hSafeInvs : ∀ inv ∈ invs,
         safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
-      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hEntry : ArrFactsEntails facts (.le lo hi)}
       {hInit : ∀ inv ∈ invs,
-        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+        ArrFactsEntails (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv}
       {hBody : ArrAccepted retEnsures
         (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
         body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        ∀ inv ∈ invs, proveArrPoint outB
-          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+        ∀ inv ∈ invs, ArrFactsEntails outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv)}
       {hNext : ArrAccepted retEnsures
         (.eq (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)

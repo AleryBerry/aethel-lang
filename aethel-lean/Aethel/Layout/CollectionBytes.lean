@@ -2826,10 +2826,10 @@ theorem whileLoop_byte_trace {allocOf : Nat → Option CollectionArrayAlloc}
     (hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
     (hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
     (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
-    (_hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+    (_hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv)
     (hPres : ∀ outB, outBody = some outB →
-      (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-      proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+      (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+      ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure))
     (hScalarFit : ∀ st, WellTypedArrState widths st →
       (∀ outB, outBody = some outB → ∀ f ∈ outB, f.Holds st) →
       (∃ outB, outBody = some outB) →
@@ -2933,8 +2933,7 @@ theorem whileLoop_byte_trace {allocOf : Nat → Option CollectionArrayAlloc}
               (applyArrScalarUpdates updates stBody,
                 applyArrEnvUpdates arrUpdates stBody.2) := by
             intro inv hInv
-            have hPrv := proveArrPoint_sound outB _ stBody
-              ((hPres outB hOB).1 inv hInv) hOutB
+            have hPrv := (hPres outB hOB).1 inv hInv stBody hOutB
             exact (substLoopProp_holds updates arrUpdates inv stBody
               (hSafe inv hInv)).mp hPrv
           have hFrNext : ∀ f ∈ filterArrAvoidsArrs
@@ -3005,7 +3004,7 @@ theorem whileLoop_byte_trace {allocOf : Nat → Option CollectionArrayAlloc}
                 applyArrEnvUpdates arrUpdates stBody.2) < steps := by
             have hlt : (substLoopExpr updates arrUpdates measure).eval stBody <
                 measure.eval stBody :=
-              proveArrPoint_sound outB _ stBody (hPres outB hOB).2 hOutB
+              (hPres outB hOB).2 stBody hOutB
             rw [substLoopExpr_eval] at hlt
             omega
           obtain ⟨sNext, traceU, hrunsU, hrepNext, hreadyNext⟩ :=
@@ -3066,9 +3065,9 @@ theorem forRange_byte_trace {allocOf : Nat → Option CollectionArrayAlloc}
     (hSafeInvs : ∀ inv ∈ invs,
       safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
     (hPres : ∀ outB, outBody = some outB →
-      ∀ inv ∈ invs, proveArrPoint outB
+      ∀ inv ∈ invs, ArrFactsEntails outB
         (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates
-          inv) = true)
+          inv))
     (hScalarFit : ∀ st, WellTypedArrState widths st →
       (∀ outB, outBody = some outB → ∀ f ∈ outB, f.Holds st) →
       (∃ outB, outBody = some outB) →
@@ -3184,8 +3183,7 @@ theorem forRange_byte_trace {allocOf : Nat → Option CollectionArrayAlloc}
               ((idx, .add (.var idx) (.const 1)) :: updates) stBody,
               applyArrEnvUpdates arrUpdates stBody.2) := by
           intro inv hInv
-          have hPrv := proveArrPoint_sound outB _ stBody
-            (hPres outB hOB inv hInv) hOutB
+          have hPrv := hPres outB hOB inv hInv stBody hOutB
           exact (substLoopProp_holds
             ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv stBody
             (hSafeInvs inv hInv)).mp hPrv
@@ -3525,14 +3523,14 @@ inductive ByteContracts (allocOf : Nat → Option CollectionArrayAlloc)
       {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
       {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
       {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
-      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv}
       {hBody : ArrAccepted retEnsures
         (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+        (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+        ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure)}
       {hNext : ArrAccepted retEnsures
         (.not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -3562,17 +3560,17 @@ inductive ByteContracts (allocOf : Nat → Option CollectionArrayAlloc)
       {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
       {hSafeInvs : ∀ inv ∈ invs,
         safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
-      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hEntry : ArrFactsEntails facts (.le lo hi)}
       {hInit : ∀ inv ∈ invs,
-        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+        ArrFactsEntails (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv}
       {hBody : ArrAccepted retEnsures
         (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
         body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        ∀ inv ∈ invs, proveArrPoint outB
-          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+        ∀ inv ∈ invs, ArrFactsEntails outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv)}
       {hNext : ArrAccepted retEnsures
         (.eq (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -4323,7 +4321,7 @@ theorem byteContracts_preserves {allocOf : Nat → Option CollectionArrayAlloc}
       simp only [ArrFlow.runAux] at hrun
       obtain ⟨⟨st1, r1⟩, hW2, hCont⟩ := Option.bind_eq_some_iff.mp hrun
       have hInvs0 : ∀ inv ∈ invs, inv.Holds st :=
-        fun inv hinv => proveArrPoint_sound facts inv st (hInit inv hinv) hvalid
+        fun inv hinv => hInit inv hinv st hvalid
       have hFr0 : ∀ f ∈ filterArrAvoidsArrs
           (body.assignedArrs ++ arrUpdates.map Prod.fst)
           (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts),
@@ -4387,7 +4385,7 @@ theorem byteContracts_preserves {allocOf : Nat → Option CollectionArrayAlloc}
             ∃ outB, outBody = some outB ∧ ∀ f ∈ outB, f.Holds st') :=
         fun stC hv => hBody.safe_and_cont fuel stC hv
       have hEntryLe : lo.eval st ≤ hi.eval st :=
-        proveArrPoint_sound facts _ st hEntry hvalid
+        hEntry st hvalid
       have htyped0 : WellTypedArrState widths
           (updateEnv st.1 idx (lo.eval st), st.2) :=
         updateEnv_preserves_wellTyped widths st idx _ htyped
@@ -4419,8 +4417,7 @@ theorem byteContracts_preserves {allocOf : Nat → Option CollectionArrayAlloc}
             simp [updateEnv, hNe]) f hf
       have hInvs0 : ∀ inv ∈ invs,
           inv.Holds (updateEnv st.1 idx (lo.eval st), st.2) :=
-        fun inv hinv => proveArrPoint_sound _ inv _
-          (hInit inv hinv) hvalid0
+        fun inv hinv => hInit inv hinv _ hvalid0
       have hFr0 : ∀ f ∈ filterArrAvoidsArrs
           (body.assignedArrs ++ arrUpdates.map Prod.fst)
           (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst))

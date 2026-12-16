@@ -520,14 +520,14 @@ inductive ByteEvidence (bound : Nat) (certs : List ArrFunctionCertificate)
       {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
       {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
       {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
-      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hInit : ∀ inv ∈ invs, ArrFactsEntails facts inv}
       {hBody : ArrAccepted retEnsures
         (guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
-        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+        (∀ inv ∈ invs, ArrFactsEntails outB (substLoopProp updates arrUpdates inv)) ∧
+        ArrFactsEntails outB (.lt (substLoopExpr updates arrUpdates measure) measure)}
       {hNext : ArrAccepted retEnsures
         (.not guard :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
@@ -547,17 +547,17 @@ inductive ByteEvidence (bound : Nat) (certs : List ArrFunctionCertificate)
       {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
       {hSafeInvs : ∀ inv ∈ invs,
         safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
-      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hEntry : ArrFactsEntails facts (.le lo hi)}
       {hInit : ∀ inv ∈ invs,
-        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+        ArrFactsEntails (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv}
       {hBody : ArrAccepted retEnsures
         (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
             (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
         body outBody}
       {hPres : ∀ outB, outBody = some outB →
-        ∀ inv ∈ invs, proveArrPoint outB
-          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+        ∀ inv ∈ invs, ArrFactsEntails outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv)}
       {hNext : ArrAccepted retEnsures
         (.eq (.var idx) hi :: invs ++
           filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)

@@ -622,7 +622,7 @@ fn handleBuildOrRun(
         try stderr.flush();
         return 2;
     }
-    const needs_proof_admission = !fixed and (lib_mode or proof_options.proofs != null or hasNamedLaw(&tree) or for (checked.diagnostics) |diag| {
+    const needs_proof_admission = !fixed and (lib_mode or proof_options.proofs != null or hasNamedLaw(&tree) or (direct_llvm and hasStrictFloatFunction(&checked)) or for (checked.diagnostics) |diag| {
         if (diag.kind == .proof_admission_required) break true;
     } else false);
     if (needs_proof_admission and !validated) {
@@ -1336,6 +1336,16 @@ fn emitPointMIR(arena: std.mem.Allocator, loaded: *const aethel.module_loader.Lo
 fn hasNamedLaw(tree: anytype) bool {
     for (tree.module.decls) |decl| {
         if (decl.kind == .law_decl and decl.kind.law_decl.params.len != 0) return true;
+    }
+    return false;
+}
+
+fn hasStrictFloatFunction(checked: *const aethel.CheckedModule) bool {
+    for (checked.functions) |function| {
+        if (function.ret_type.* == .f32 or function.ret_type.* == .f64) return true;
+        for (function.param_types) |param_ty| {
+            if (param_ty.* == .f32 or param_ty.* == .f64) return true;
+        }
     }
     return false;
 }

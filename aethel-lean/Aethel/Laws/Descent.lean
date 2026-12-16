@@ -1004,24 +1004,206 @@ theorem ResidueDivisionContinuation.evaluates {inputSlot outputSlot : Nat} {flow
         (Flow.Evaluates.cont (fnEnv := fnEnv) (env := env'))
     · simp [env', update, hValue]
 
+/-! Quotient rows retain the affine numerator so the transition checker can
+prove both strict descent and the width of every intermediate operation. -/
+structure QuotientRow where
+  scale : Nat
+  offset : Nat
+  divisor : Nat
+  deriving DecidableEq, Repr
+
+def QuotientRow.value (row : QuotientRow) (x : Nat) : Nat :=
+  (row.scale * x + row.offset) / row.divisor
+
+def QuotientRow.Valid (row : QuotientRow) (cap bits : Nat) : Prop :=
+  0 < row.divisor ∧ row.scale + row.offset < row.divisor ∧
+    row.scale * cap + row.offset < 2 ^ bits
+
+def QuotientRow.validb (row : QuotientRow) (cap bits : Nat) : Bool :=
+  decide (0 < row.divisor) && decide (row.scale + row.offset < row.divisor) &&
+    decide (row.scale * cap + row.offset < 2 ^ bits)
+
+theorem QuotientRow.validb_sound (row : QuotientRow) {cap bits : Nat}
+    (h : row.validb cap bits = true) : row.Valid cap bits := by
+  simp only [validb, Bool.and_eq_true, decide_eq_true_eq, Valid] at h ⊢
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+theorem QuotientRow.valid_value_lt (row : QuotientRow) {cap bits x : Nat}
+    (hValid : row.Valid cap bits) (hx : 0 < x) (hCap : x ≤ cap) :
+    row.value x < x ∧ row.scale * x < 2 ^ bits ∧
+      row.scale * x + row.offset < 2 ^ bits := by
+  rcases hValid with ⟨hDiv, hCoeff, hSafe⟩
+  have hMul : row.scale * x ≤ row.scale * cap := Nat.mul_le_mul_left _ hCap
+  have hSmall : (row.scale + row.offset) * x < row.divisor * x :=
+    Nat.mul_lt_mul_of_pos_right hCoeff hx
+  have hOffset : row.offset ≤ row.offset * x := Nat.le_mul_of_pos_right _ hx
+  have hNumerator : row.scale * x + row.offset < row.divisor * x := by
+    rw [Nat.add_mul] at hSmall
+    omega
+  have hBelow : row.value x < x := by
+    unfold QuotientRow.value
+    apply (Nat.div_lt_iff_lt_mul hDiv).2
+    simpa [Nat.mul_comm] using hNumerator
+  refine ⟨hBelow, ?_, ?_⟩ <;> omega
+
+private def matchQuotientExpr (xSlot : Nat) : LawExpr → Option QuotientRow
+  | .div (.var x) (.const divisor) =>
+      if x == xSlot && 0 < divisor then some ⟨1, 0, divisor⟩ else none
+  | .div (.add (.mul (.const scale) (.var x)) (.const offset)) (.const divisor) =>
+      if x == xSlot && 0 < divisor then some ⟨scale, offset, divisor⟩ else none
+  | .div (.add (.mul (.var x) (.const scale)) (.const offset)) (.const divisor) =>
+      if x == xSlot && 0 < divisor then some ⟨scale, offset, divisor⟩ else none
+  | _ => none
+
+private def extractQuotientStep (xSlot : Nat) (f : Flow) : Option (Nat × QuotientRow) :=
+  match stripObligations f with
+  | .bind dst rhs next =>
+    match matchQuotientExpr xSlot rhs with
+    | some row =>
+      match stripObligations next with
+      | .cont => some (dst, row)
+      | .bind merge (.var dst') next2 =>
+        if dst == dst' then
+          match stripObligations next2 with
+          | .cont => some (merge, row)
+          | _ => none
+        else none
+      | _ => none
+    | none => none
+  | _ => none
+
+private theorem matchQuotientExpr_eval (xSlot : Nat) (row : QuotientRow) (expr : LawExpr)
+    (hMatch : matchQuotientExpr xSlot expr = some row) (env : Env) :
+    expr.eval env = row.value (env xSlot) := by
+  unfold matchQuotientExpr at hMatch
+  cases expr with
+  | div numerator denominator =>
+    cases numerator with
+    | var x =>
+      cases denominator with
+      | const divisor =>
+        by_cases hx : x == xSlot
+        · simp [hx] at hMatch
+          rcases hMatch with ⟨_, hRow⟩
+          subst row
+          simp [LawExpr.eval, QuotientRow.value, beq_iff_eq.mp hx]
+        · simp [hx] at hMatch
+      | _ => simp at hMatch
+    | add lhs rhs =>
+      cases lhs with
+      | mul a b =>
+        cases rhs with
+        | const offset =>
+          cases a with
+          | const scale =>
+            cases b with
+            | var x =>
+              cases denominator with
+              | const divisor =>
+                by_cases hx : x == xSlot
+                · simp [hx] at hMatch
+                  rcases hMatch with ⟨_, hRow⟩
+                  subst row
+                  simp [LawExpr.eval, QuotientRow.value, beq_iff_eq.mp hx]
+                · simp [hx] at hMatch
+              | _ => simp at hMatch
+            | _ => simp at hMatch
+          | var x =>
+            cases b with
+            | const scale =>
+              cases denominator with
+              | const divisor =>
+                by_cases hx : x == xSlot
+                · simp [hx] at hMatch
+                  rcases hMatch with ⟨_, hRow⟩
+                  subst row
+                  simp [LawExpr.eval, QuotientRow.value, beq_iff_eq.mp hx, Nat.mul_comm]
+                · simp [hx] at hMatch
+              | _ => simp at hMatch
+            | _ => simp at hMatch
+          | _ => simp at hMatch
+        | _ => simp at hMatch
+      | _ => simp at hMatch
+    | _ => simp at hMatch
+  | _ => simp at hMatch
+
+private theorem extractQuotientStep_evaluates (fnEnv : FnEnv) (xSlot : Nat) (f : Flow)
+    {outSlot : Nat} {row : QuotientRow}
+    (hExtract : extractQuotientStep xSlot f = some (outSlot, row)) (env : Env) :
+    ∃ env', Flow.Evaluates fnEnv f env (.cont env') ∧
+      env' outSlot = row.value (env xSlot) := by
+  suffices h : ∃ env', Flow.Evaluates fnEnv (stripObligations f) env (.cont env') ∧
+      env' outSlot = row.value (env xSlot) by
+    obtain ⟨env', hEv, hVal⟩ := h
+    exact ⟨env', stripObligations_evaluates fnEnv f env (.cont env') hEv, hVal⟩
+  unfold extractQuotientStep at hExtract
+  cases hF : stripObligations f with
+  | bind dst rhs next =>
+    simp only [hF] at hExtract
+    cases hM : matchQuotientExpr xSlot rhs with
+    | none => simp [hM] at hExtract
+    | some found =>
+      simp only [hM] at hExtract
+      have hRhs := matchQuotientExpr_eval xSlot found rhs hM env
+      cases hN : stripObligations next with
+      | cont =>
+        simp only [hN] at hExtract
+        simp at hExtract
+        obtain ⟨rfl, rfl⟩ := hExtract
+        refine ⟨update env dst (rhs.eval env), .bind ?_, ?_⟩
+        · apply stripObligations_evaluates fnEnv next _ _
+          simp only [hN]
+          simpa [LawExpr.eval, hRhs] using
+            (Flow.Evaluates.cont (fnEnv := fnEnv)
+              (env := update env dst (rhs.eval env)))
+        · simp [update, hRhs]
+      | bind merge rhs2 next2 =>
+        simp only [hN] at hExtract
+        cases rhs2 with
+        | var dst' =>
+          by_cases hd : dst == dst'
+          · simp only [hd, ↓reduceIte] at hExtract
+            cases hN2 : stripObligations next2 with
+            | cont =>
+              simp only [hN2] at hExtract
+              simp at hExtract
+              have hdEq : dst = dst' := beq_iff_eq.mp hd
+              obtain ⟨rfl, rfl⟩ := hExtract
+              let env1 := update env dst (rhs.eval env)
+              refine ⟨update env1 merge (env1 dst'), .bind ?_, ?_⟩
+              · apply stripObligations_evaluates fnEnv next _ _
+                simp only [hN]
+                apply Flow.Evaluates.bind
+                apply stripObligations_evaluates fnEnv next2 _ _
+                simp only [hN2]
+                simpa [env1, update, LawExpr.eval, hdEq] using
+                  (Flow.Evaluates.cont (fnEnv := fnEnv)
+                    (env := update env1 merge (env1 dst')))
+              · simp [env1, update, hdEq, hRhs]
+            | _ => simp [hN2] at hExtract
+          · simp [hd] at hExtract
+        | _ => simp at hExtract
+      | _ => simp [hN] at hExtract
+  | _ => simp [hF] at hExtract
+
 inductive ResidueDivisionTree (xSlot modulus : Nat) : Flow → Nat → Type where
-  | leaf {flow outSlot divisor}
-      (extract : extractDivisionStep xSlot flow = some (outSlot, divisor)) :
+  | leaf {flow outSlot row}
+      (extract : extractQuotientStep xSlot flow = some (outSlot, row)) :
       ResidueDivisionTree xSlot modulus flow outSlot
-  | branch {flow guard yes no next residue armSlot outSlot divisor}
+  | branch {flow guard yes no next residue armSlot outSlot row}
       (dispatch : stripObligations flow = .ifJoin guard yes no next)
       (guardEq : guard = .eq (.mod (.var xSlot) (.const modulus)) (.const residue))
       (residueLt : residue < modulus)
-      (yesStep : extractDivisionStep xSlot yes = some (armSlot, divisor))
+      (yesStep : extractQuotientStep xSlot yes = some (armSlot, row))
       (noTree : ResidueDivisionTree xSlot modulus no armSlot)
       (continuation : ResidueDivisionContinuation armSlot next outSlot) :
       ResidueDivisionTree xSlot modulus flow outSlot
 
-def ResidueDivisionTree.divisorFor {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat} :
-    ResidueDivisionTree xSlot modulus flow outSlot → Nat → Nat
-  | @leaf _ _ _ _ divisor _ => fun _ => divisor
-  | @branch _ _ _ _ _ _ _ residue _ _ divisor _ _ _ _ noTree _ => fun x =>
-      if x % modulus = residue then divisor else noTree.divisorFor x
+def ResidueDivisionTree.rowFor {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat} :
+    ResidueDivisionTree xSlot modulus flow outSlot → Nat → QuotientRow
+  | @leaf _ _ _ _ row _ => fun _ => row
+  | @branch _ _ _ _ _ _ _ residue _ _ row _ _ _ _ noTree _ => fun x =>
+      if x % modulus = residue then row else noTree.rowFor x
 
 private theorem stripObligations_evaluates_back (fnEnv : FnEnv) (flow : Flow) (env : Env)
     (result : ExecResult Env) (h : Flow.Evaluates fnEnv flow env result) :
@@ -1035,21 +1217,21 @@ private theorem stripObligations_evaluates_back (fnEnv : FnEnv) (flow : Flow) (e
 theorem ResidueDivisionTree.evaluates {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat}
     (tree : ResidueDivisionTree xSlot modulus flow outSlot) (fnEnv : FnEnv) (env : Env) :
     ∃ env', Flow.Evaluates fnEnv flow env (.cont env') ∧
-      env' outSlot = env xSlot / tree.divisorFor (env xSlot) := by
+      env' outSlot = (tree.rowFor (env xSlot)).value (env xSlot) := by
   suffices hStrip : ∃ env', Flow.Evaluates fnEnv (stripObligations flow) env (.cont env') ∧
-      env' outSlot = env xSlot / tree.divisorFor (env xSlot) by
+      env' outSlot = (tree.rowFor (env xSlot)).value (env xSlot) by
     obtain ⟨env', hEv, hVal⟩ := hStrip
     exact ⟨env', stripObligations_evaluates fnEnv flow env (.cont env') hEv, hVal⟩
   induction tree with
   | leaf hExtract =>
-    obtain ⟨env', hEv, hVal⟩ := extractDivisionStep_evaluates fnEnv xSlot _ hExtract env
+    obtain ⟨env', hEv, hVal⟩ := extractQuotientStep_evaluates fnEnv xSlot _ hExtract env
     exact ⟨env', stripObligations_evaluates_back fnEnv _ env (.cont env') hEv,
-      by simpa [ResidueDivisionTree.divisorFor] using hVal⟩
-  | @branch flow guard yes no next residue armSlot outSlot divisor hDispatch hGuard hResidue
+      by simpa [ResidueDivisionTree.rowFor] using hVal⟩
+  | @branch flow guard yes no next residue armSlot outSlot row hDispatch hGuard hResidue
       hYes noTree continuation hNoEval =>
     rw [hDispatch]
     obtain ⟨yesEnv, hYesEv, hYesValue⟩ :=
-      extractDivisionStep_evaluates fnEnv xSlot yes hYes env
+      extractQuotientStep_evaluates fnEnv xSlot yes hYes env
     obtain ⟨noEnv, hNoEv, hNoValue⟩ := hNoEval
     have hNoEvFull := stripObligations_evaluates fnEnv no env (.cont noEnv) hNoEv
     have hGuardEval : guard.evalBool env = decide (env xSlot % modulus = residue) := by
@@ -1059,27 +1241,27 @@ theorem ResidueDivisionTree.evaluates {xSlot modulus : Nat} {flow : Flow} {outSl
     by_cases hMatches : env xSlot % modulus = residue
     · have hGuardTrue : guard.evalBool env = true := by simp [hGuardEval, hMatches]
       have hYesCont : ∃ env', Flow.Evaluates fnEnv next yesEnv (.cont env') ∧
-          env' outSlot = env xSlot / divisor := by
+          env' outSlot = row.value (env xSlot) := by
         apply ResidueDivisionContinuation.evaluates continuation fnEnv yesEnv
-          (env xSlot / divisor) hYesValue
+          (row.value (env xSlot)) hYesValue
       obtain ⟨env', hNextEv, hOut⟩ := hYesCont
       refine ⟨env', .ifJoin_true_cont hGuardTrue hYesEv hNextEv, ?_⟩
-      simpa [ResidueDivisionTree.divisorFor, hMatches] using hOut
+      simpa [ResidueDivisionTree.rowFor, hMatches] using hOut
     · have hGuardFalse : guard.evalBool env = false := by
         rw [hGuardEval]
         simp [hMatches]
       have hNoCont : ∃ env', Flow.Evaluates fnEnv next noEnv (.cont env') ∧
-          env' outSlot = env xSlot / noTree.divisorFor (env xSlot) := by
+          env' outSlot = (noTree.rowFor (env xSlot)).value (env xSlot) := by
         apply ResidueDivisionContinuation.evaluates continuation fnEnv noEnv
-          (env xSlot / noTree.divisorFor (env xSlot)) hNoValue
+          ((noTree.rowFor (env xSlot)).value (env xSlot)) hNoValue
       obtain ⟨env', hNextEv, hOut⟩ := hNoCont
       refine ⟨env', .ifJoin_false_cont hGuardFalse hNoEvFull hNextEv, ?_⟩
-      simpa [ResidueDivisionTree.divisorFor, hMatches] using hOut
+      simpa [ResidueDivisionTree.rowFor, hMatches] using hOut
 
 def ResidueDivisionTree.firstResidue {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat} :
     ResidueDivisionTree xSlot modulus flow outSlot → Option Nat
   | .leaf _ => none
-  | @ResidueDivisionTree.branch _ _ _ _ _ _ _ _ _ _ residue _ _ _ _ _ _ => some residue
+  | @ResidueDivisionTree.branch _ _ _ _ _ _ _ residue _ _ _ _ _ _ _ _ _ => some residue
 
 private def recognizeResidueContinuation (inputSlot : Nat) (flow : Flow) :
     Option (Σ outSlot, ResidueDivisionContinuation inputSlot flow outSlot) :=
@@ -1098,8 +1280,9 @@ private def recognizeResidueContinuation (inputSlot : Nat) (flow : Flow) :
   | _ => none
 
 /-- Bounded structural recognizer for ordered residue `if / else if` trees.
-Each explicit arm must be a quotient division; the final `else` is the
-fallback row. The tree proof retains every guard and merge continuation. -/
+Each explicit arm and final fallback may assign `x / c` or
+`(a*x+b) / c` with literal natural coefficients. The tree proof retains
+every guard and merge continuation. -/
 private def flowDepth : Flow → Nat
   | .ret _ | .cont | .unreachable _ => 1
   | .bind _ _ next | .castWidth _ _ _ _ next | .floatBin _ _ _ _ _ next
@@ -1122,8 +1305,8 @@ def recognizeResidueDivisionTree (fuel xSlot modulus : Nat) (flow : Flow) :
         if hSlot : guardSlot == xSlot then
           if hModulus : guardModulus == modulus then
             if hResidue : residue < modulus then
-              match hYes : extractDivisionStep xSlot yes with
-              | some (armSlot, divisor) =>
+              match hYes : extractQuotientStep xSlot yes with
+              | some (armSlot, row) =>
                 match recognizeResidueDivisionTree fuel xSlot modulus no with
                 | some ⟨noOut, noTree⟩ =>
                   if hOut : noOut == armSlot then
@@ -1147,7 +1330,7 @@ def recognizeResidueDivisionTree (fuel xSlot modulus : Nat) (flow : Flow) :
         else none
       | _ => none
     | _ =>
-      match hStep : extractDivisionStep xSlot flow with
+      match hStep : extractQuotientStep xSlot flow with
       | some (outSlot, _) => some ⟨outSlot, .leaf hStep⟩
       | none => none
 
@@ -1156,20 +1339,45 @@ private def residueTestModulus? (flow : Flow) : Option Nat :=
   | .ifJoin (.eq (.mod (.var _) (.const modulus)) (.const _)) _ _ _ => some modulus
   | _ => none
 
-theorem ResidueDivisionTree.divisorFor_ge_two {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat}
-    (tree : ResidueDivisionTree xSlot modulus flow outSlot) :
-    ∀ x, 2 ≤ tree.divisorFor x := by
+def ResidueDivisionTree.RowsValid {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat}
+    (tree : ResidueDivisionTree xSlot modulus flow outSlot) (cap bits : Nat) : Prop :=
+  match tree with
+  | @leaf _ _ _ _ row _ => row.Valid cap bits
+  | @branch _ _ _ _ _ _ _ _ _ _ row _ _ _ _ noTree _ =>
+      row.Valid cap bits ∧ noTree.RowsValid cap bits
+
+def ResidueDivisionTree.rowsValidb {xSlot modulus : Nat} {flow : Flow} {outSlot : Nat}
+    (tree : ResidueDivisionTree xSlot modulus flow outSlot) (cap bits : Nat) : Bool :=
+  match tree with
+  | @leaf _ _ _ _ row _ => row.validb cap bits
+  | @branch _ _ _ _ _ _ _ _ _ _ row _ _ _ _ noTree _ =>
+      row.validb cap bits && noTree.rowsValidb cap bits
+
+theorem ResidueDivisionTree.rowsValidb_sound {xSlot modulus : Nat} {flow : Flow} {outSlot cap bits : Nat}
+    (tree : ResidueDivisionTree xSlot modulus flow outSlot)
+    (h : tree.rowsValidb cap bits = true) : tree.RowsValid cap bits := by
+  induction tree with
+  | @leaf flow outSlot row hExtract =>
+    simpa [rowsValidb, RowsValid] using QuotientRow.validb_sound row h
+  | @branch flow guard yes no next residue armSlot outSlot row hDispatch hGuard hResidue
+      hYes noTree continuation ih =>
+    simp only [rowsValidb, Bool.and_eq_true, RowsValid] at h ⊢
+    exact ⟨QuotientRow.validb_sound row h.1, ih h.2⟩
+
+theorem ResidueDivisionTree.rowFor_valid {xSlot modulus : Nat} {flow : Flow} {outSlot cap bits : Nat}
+    (tree : ResidueDivisionTree xSlot modulus flow outSlot) (hRows : tree.RowsValid cap bits) :
+    ∀ x, (tree.rowFor x).Valid cap bits := by
   induction tree with
   | leaf hExtract =>
     intro x
-    exact extractDivisionStep_divisor_ge_two hExtract
-  | @branch flow guard yes no next residue armSlot outSlot divisor hDispatch hGuard hResidue
+    simpa [RowsValid, rowFor] using hRows
+  | @branch flow guard yes no next residue armSlot outSlot row hDispatch hGuard hResidue
       hYes noTree continuation ih =>
     intro x
-    simp only [ResidueDivisionTree.divisorFor]
+    simp only [RowsValid, rowFor] at hRows ⊢
     split
-    · exact extractDivisionStep_divisor_ge_two hYes
-    · exact ih x
+    · exact hRows.1
+    · exact ih hRows.2 x
 
 structure ResidueDivisionFlowShape (flow : Flow) (modulus xSlot residue outSlot : Nat) : Type where
   loopFlow : Flow
@@ -1250,12 +1458,12 @@ def recognizeResidueDivisionFlow (flow : Flow) :
     | _ => exact none
   | _ => exact none
 
-private theorem whileUnmeasured_choice_division (fnEnv : FnEnv)
-    (xSlot outSlot limit : Nat) (chooseDivisor : Nat → Nat)
+private theorem whileUnmeasured_choice_quotient (fnEnv : FnEnv)
+    (xSlot outSlot limit bits : Nat) (chooseRow : Nat → QuotientRow)
     (modified : List Nat) (invariants : List LawProp) (body next : Flow)
-    (hDivisor : ∀ x, 2 ≤ chooseDivisor x)
+    (hRows : ∀ x, 0 < x → x ≤ limit → (chooseRow x).Valid limit bits)
     (hBody : ∀ env, ∃ env', Flow.Evaluates fnEnv body env (.cont env') ∧
-      env' outSlot = env xSlot / chooseDivisor (env xSlot))
+      env' outSlot = (chooseRow (env xSlot)).value (env xSlot))
     (hNext : ∀ env, env xSlot = 0 → Flow.Evaluates fnEnv next env (.ret 0)) :
     ∀ x, x ≤ limit → ∀ env, env xSlot = x →
       Flow.Evaluates fnEnv (.whileUnmeasured (.ne (.var xSlot) (.const 0)) modified
@@ -1271,34 +1479,36 @@ private theorem whileUnmeasured_choice_division (fnEnv : FnEnv)
       exact .whileUnmeasured_false hGuard (hNext env hZero)
     · have hGuard : (LawProp.ne (.var xSlot) (.const 0)).evalBool env = true := by
         simp [LawProp.evalBool, LawExpr.eval, hSlot, hZero]
-      have hQuotientLt : x / chooseDivisor x < x := by
-        have hd := hDivisor x
-        exact Nat.div_lt_self (by omega) (by omega)
+      have hRow := hRows x (by omega) (by omega)
+      have hQuotientLt : (chooseRow x).value x < x :=
+        (QuotientRow.valid_value_lt (chooseRow x) hRow (by omega) (by omega)).1
       obtain ⟨env1, hBodyEv, hValue⟩ := hBody env
       have hUpdate : applyUpdates [(xSlot, .var outSlot)] env1 xSlot =
-          x / chooseDivisor x := by
+          (chooseRow x).value x := by
         simp [applyUpdates, argumentsEnv, updatesSubst, LawExpr.eval, hSlot, hValue]
       exact .whileUnmeasured_step_cont hGuard hBodyEv
-        (ih (x / chooseDivisor x) hQuotientLt (by omega)
+        (ih ((chooseRow x).value x) hQuotientLt (by omega)
           (applyUpdates [(xSlot, .var outSlot)] env1) hUpdate)
 
 theorem residueDivisionFlow_evaluates {flow : Flow} {modulus xSlot residue outSlot : Nat}
     (shape : ResidueDivisionFlowShape flow modulus xSlot residue outSlot)
-    (bits : Nat) (fnEnv : FnEnv) (env : Env) (bound : env 0 < 2 ^ bits) :
+    (bits workBits : Nat) (hRows : shape.bodyShape.RowsValid (2 ^ bits - 1) workBits)
+    (fnEnv : FnEnv) (env : Env) (bound : env 0 < 2 ^ bits) :
     Flow.Evaluates fnEnv flow env (.ret 0) := by
   obtain ⟨loopFlow, modified, invariants, body, updates, next, bodyShape, rootResidue,
       hOuter, hLoop, hUpdates, hNext⟩ := shape
   let envStart := update env xSlot (env 0)
   have hStart : envStart xSlot = env 0 := by simp [envStart, update]
-  let chooseDivisor := bodyShape.divisorFor
-  have hDivisor : ∀ x, 2 ≤ chooseDivisor x := by
+  let chooseRow := bodyShape.rowFor
+  have hRowsFor : ∀ x, 0 < x → x ≤ 2 ^ bits - 1 → (chooseRow x).Valid (2 ^ bits - 1) workBits := by
     intro x
-    exact bodyShape.divisorFor_ge_two x
+    intro hx hxcap
+    exact bodyShape.rowFor_valid hRows x
   have hBody : ∀ e, ∃ e', Flow.Evaluates fnEnv body e (.cont e') ∧
-      e' outSlot = e xSlot / chooseDivisor (e xSlot) := by
+      e' outSlot = (chooseRow (e xSlot)).value (e xSlot) := by
     intro e
     obtain ⟨e', hEv, hValue⟩ := bodyShape.evaluates fnEnv e
-    exact ⟨e', hEv, by simpa [chooseDivisor] using hValue⟩
+    exact ⟨e', hEv, by simpa [chooseRow] using hValue⟩
   have hNextEv : ∀ e, e xSlot = 0 → Flow.Evaluates fnEnv next e (.ret 0) := by
     intro e hz
     apply stripObligations_evaluates
@@ -1308,8 +1518,8 @@ theorem residueDivisionFlow_evaluates {flow : Flow} {modulus xSlot residue outSl
   have hLoopEv : Flow.Evaluates fnEnv loopFlow envStart (.ret 0) := by
     apply stripObligations_evaluates
     rw [hLoop, hUpdates]
-    exact whileUnmeasured_choice_division fnEnv xSlot outSlot (2 ^ bits - 1)
-      chooseDivisor modified invariants body next hDivisor hBody hNextEv
+    exact whileUnmeasured_choice_quotient fnEnv xSlot outSlot (2 ^ bits - 1) workBits
+      chooseRow modified invariants body next hRowsFor hBody hNextEv
       (env 0) (by omega) envStart hStart
   apply stripObligations_evaluates
   rw [hOuter]

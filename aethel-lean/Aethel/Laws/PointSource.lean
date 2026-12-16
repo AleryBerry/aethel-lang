@@ -858,6 +858,7 @@ private theorem divisionRealizes {f : VerifiedFn} {param : Parameter}
 private theorem residueDivisionRealizes {f : VerifiedFn} {param : Parameter}
     (hParams : f.params = [param]) {modulus xSlot residue outSlot : Nat}
     (shape : Descent.ResidueDivisionFlowShape f.flow modulus xSlot residue outSlot)
+    (hRows : shape.bodyShape.RowsValid (2 ^ param.width.bits - 1) f.resultWidth.bits)
     (hGt0 : provePoint f.preconditions (.lt (.const 0) (.var 0)) = true)
     (hBoundPre : provePoint f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits))) = true)
     (hPosts : (fnRetEnsures 1 f.resultWidth f.postconditions (.const 0)).all
@@ -874,7 +875,8 @@ private theorem residueDivisionRealizes {f : VerifiedFn} {param : Parameter}
       (fun i => args[i]?.getD 0) hBoundPre hPre
     simpa [LawProp.Holds, LawExpr.eval] using this
   have hRun : Flow.Evaluates base f.flow (fun i => args[i]?.getD 0) (.ret 0) := by
-    exact Descent.residueDivisionFlow_evaluates shape param.width.bits base _ hBound
+    exact Descent.residueDivisionFlow_evaluates shape param.width.bits f.resultWidth.bits
+      hRows base _ hBound
   refine ⟨hRun, ?_, ?_⟩
   · exact Nat.pow_pos (by decide : 0 < (2 : Nat))
   · intro q hq
@@ -957,18 +959,21 @@ private def checkVerifiedFunctionsAux (package : CheckedSnapshot) (proofs : Scal
                 if hBoundPre : provePoint f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits))) = true then
                   if let some ⟨modulus, xSlot, residue, outSlot, shape⟩ :=
                       Descent.recognizeResidueDivisionFlow f.flow then
-                    if param.width.bits == f.resultWidth.bits then
+                    let cap := 2 ^ param.width.bits - 1
+                    if hRows : shape.bodyShape.rowsValidb cap f.resultWidth.bits = true then
+                      have rowsValid : shape.bodyShape.RowsValid cap f.resultWidth.bits :=
+                        shape.bodyShape.rowsValidb_sound hRows
                       let ensures := fnRetEnsures 1 f.resultWidth f.postconditions (.const 0)
                       if hPosts : ensures.all (DomainVerify.provePost f.preconditions param.width.bits) = true then
                         have valid : Realizes f (fun _ _ => 0) :=
-                          residueDivisionRealizes hParams shape hGt0 hBoundPre hPosts
+                          residueDivisionRealizes hParams shape rowsValid hGt0 hBoundPre hPosts
                         let nextFnEnv : FnEnv := fun name args => if name = f.name then 0 else baseFnEnv name args
                         have hFitsNext := valid.extend hPrior hDup
                         let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs
                           (f.summary :: prior) nextFnEnv hFitsNext rest
                         return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
-                      else throw s!"[UNPROVED] '{f.name}': modular division descent postcondition could not be established"
-                    else throw s!"[UNSUPPORTED] '{f.name}': modular division descent requires identical input and result widths"
+                      else throw s!"[UNPROVED] '{f.name}': modular quotient descent postcondition could not be established"
+                    else throw s!"[UNPROVED] '{f.name}': affine quotient row fails strict descent or intermediate-width bounds"
                   else match hDivRec : Descent.recognizeDivisionFlow f.flow with
                   | some (divisor, xSlot) =>
                     if param.width.bits == f.resultWidth.bits then
@@ -1154,6 +1159,17 @@ private def nestedResidueDivisionLoopSource (lastDivisor : String) : String :=
    }
    fn main() -> u8 { let y = descend(255); assert { always y == 0 } 0 }"
 
+private def affineResidueQuotientLoopSource (workType row : String) : String :=
+  "fn descend(n: u8) -> " ++ workType ++ " law { when n > 0 always result == 0 } {
+     let mut x = n;
+     while x != 0 {
+       if x % 3 == 1 { x = (0 * x + 1) / 2; }
+       else { x = " ++ row ++ "; }
+     }
+     x
+   }
+   fn main() -> u8 { let y = descend(255); assert { always y == 0 } 0 }"
+
 #guard !admitsSingleModule "fn narrow(n: u16) -> u8 { n as u8 }"
 #guard admitsSingleModule "fn narrow(n: u16) -> u8 law { when n < 256 always result == 0 } { let x = n as u8; 0 }"
 #guard admitsSingleModule "fn id(n: u8) -> u8 law { always result == n } { n }"
@@ -1167,6 +1183,8 @@ private def nestedResidueDivisionLoopSource (lastDivisor : String) : String :=
 #guard !admitsSingleModule (residueDivisionLoopSource "1")
 #guard admitsSingleModule (nestedResidueDivisionLoopSource "4")
 #guard !admitsSingleModule (nestedResidueDivisionLoopSource "1")
+#guard admitsSingleModule (affineResidueQuotientLoopSource "u8" "(1 * x + 0) / 2")
+#guard !admitsSingleModule (affineResidueQuotientLoopSource "u8" "(1 * x + 1) / 3")
 #guard !admitsSingleModule "fn descend(n: u8) -> u8 law { always result == 0 } { let mut x = n; while x != 0 { x = x / 3; } x } fn main() -> u8 { 0 }"
 #guard !admitsSingleModule "fn descend(n: i8) -> i8 law { when n > 0 always result == 0 } { let mut x = n; while x != 0 { x = x / 3; } x } fn main() -> u8 { 0 }"
 #guard !admitsSingleModule "fn descend(n: u8) -> u8 law { when n > 0 always result == 0 } { let mut x = n; while x > 0 { x = x / 3; } x } fn main() -> u8 { 0 }"

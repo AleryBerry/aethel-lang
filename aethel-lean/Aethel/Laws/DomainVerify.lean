@@ -1,4 +1,5 @@
 import Aethel.Laws.Descent
+import Aethel.Laws.ModularDescent
 
 /-! Domain checks for the parity/affine fragment recognized on elaborated Flow.
 Fuel exhaustion is inconclusive. An overflow diagnostic requires an actual
@@ -6,6 +7,21 @@ finite path from an input satisfying every precondition. -/
 namespace Aethel.DomainVerify
 
 open Descent PointPackage LawAutoProver PointLaws
+
+/-- Arbitrary positive moduli are checked over a complete finite input domain.
+The returned certificate carries both the table shape obligation and the
+semantic run proof. -/
+def certifyModular (program : ModularDescent.Program) (limit fuel bound : Nat) :=
+  ModularDescent.certify program limit fuel bound
+
+theorem certifyModular_sound {program : ModularDescent.Program} {limit fuel bound : Nat}
+    {certificate : ModularDescent.Certificate program limit fuel bound}
+    (_accepted : certifyModular program limit fuel bound = some certificate) :
+    program.WellFormed ∧ ∀ n, 0 < n → n ≤ bound →
+      ModularDescent.Runs program limit n := by
+  have hwf := certificate.wellFormed
+  have hproof := certificate.proof
+  exact ⟨hwf, hproof⟩
 
 inductive Overflow (a b limit : Nat) : Nat → Prop where
   | exceeds {x} : limit < x → Overflow a b limit x

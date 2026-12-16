@@ -37,6 +37,15 @@ def decode (k : Kind) : Bits k → UnpackedFloat := .unpack k.format
 def eval (k : Kind) (op : BinOp) (x y : Bits k) : Bits k :=
   (arithmetic k op (decode k x) (decode k y)).pack k.format
 
+/-- Nat-valued bridge used by the point-flow environment. Inputs and outputs are
+    raw IEEE encodings, so no host floating-point operation is involved. -/
+def evalNat (k : Kind) (op : BinOp) (x y : Nat) : Nat :=
+  (eval k op (BitVec.ofNat k.format.numBits x) (BitVec.ofNat k.format.numBits y)).toNat
+
+theorem evalNat_lt (k : Kind) (op : BinOp) (x y : Nat) :
+    evalNat k op x y < 2 ^ k.format.numBits := by
+  exact BitVec.isLt _
+
 /-- Unordered is distinct from equality, including when both operands are NaN. -/
 def cmp (k : Kind) (x y : Bits k) : Option Ordering :=
   (decode k x).compare (decode k y)

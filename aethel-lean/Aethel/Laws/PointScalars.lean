@@ -567,6 +567,10 @@ def castWidthChecked? (src dst : Width) (val : Nat) : Option Nat :=
 def castWidthValue (src dst : Width) (val : Nat) : Nat :=
   (castWidthChecked? src dst val).getD 0
 
+theorem castWidthValue_of_checked (src dst : Width) (val result : Nat)
+    (h : castWidthChecked? src dst val = some result) : castWidthValue src dst val = result := by
+  simp [castWidthValue, h]
+
 theorem castWidthValue_lt (src dst : Width) (val : Nat) :
     castWidthValue src dst val < 2 ^ dst.bits := by
   unfold castWidthValue castWidthChecked?
@@ -582,13 +586,25 @@ theorem castWidthValue_lt (src dst : Width) (val : Nat) :
 
 def floatBinValue (kind : Aethel.StrictFloat.Kind) (op : Aethel.StrictFloat.BinOp)
     (lhs rhs : Nat) : Nat :=
-  (Aethel.StrictFloat.eval kind op
-    (BitVec.ofNat kind.format.numBits lhs)
-    (BitVec.ofNat kind.format.numBits rhs)).toNat
+  Aethel.StrictFloat.evalNat kind op lhs rhs
 
 theorem floatBinValue_lt (kind : Aethel.StrictFloat.Kind) (op : Aethel.StrictFloat.BinOp)
     (lhs rhs : Nat) :
     floatBinValue kind op lhs rhs < 2 ^ (Width.float kind).bits := by
-  exact BitVec.isLt _
+  exact Aethel.StrictFloat.evalNat_lt kind op lhs rhs
+
+theorem floatBinValue_spec (kind : Aethel.StrictFloat.Kind) (op : Aethel.StrictFloat.BinOp)
+    (lhs rhs : Nat) :
+    floatBinValue kind op lhs rhs =
+      (Aethel.StrictFloat.eval kind op
+        (BitVec.ofNat kind.format.numBits lhs)
+        (BitVec.ofNat kind.format.numBits rhs)).toNat := rfl
+
+/-- Failed float-to-integer conversions remain explicit at the checked boundary. -/
+example : castWidthChecked? .f32 .u8 0x43800000 = none := by decide
+example : castWidthChecked? .f32 .u8 0x7fc00000 = none := by decide
+example : castWidthChecked? .f32 .u8 0x7f800000 = none := by decide
+example : castWidthChecked? .f32 .u8 0xbf800000 = none := by decide
+example : castWidthChecked? .f32 .u8 0x80000000 = some 0 := by decide
 
 end Aethel.PointLaws

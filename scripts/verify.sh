@@ -5,7 +5,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 python3 scripts/audit_proofs.py
 cd aethel-lean
 lake build Aethel.Native.PointCollectionELF Aethel.Native.PointELF Aethel.Native.PointRecordELF Aethel.Laws.ArrAdequacy Aethel.Laws.ZigArrCorrect \
-  Aethel.Tests.FunctionCompanionTests Aethel.Tests.DomainVerifyTests Aethel.Tests.CompanionEvidenceTests \
+  Aethel.Tests.FunctionCompanionTests Aethel.Tests.DomainVerifyTests Aethel.Tests.ModularDescentTests Aethel.Tests.TypedValuesTests Aethel.Tests.CompanionEvidenceTests \
   Aethel aethel-check Aethel.Tests.EntityTests \
   Aethel.Entities.PoolVerified Aethel.Entities.PoolRuntime Aethel.Entities.PoolAllocation \
   Aethel.Entities.PoolLayout Aethel.Entities.PoolRuntimeImage Aethel.Entities.PoolByteCodecs \

@@ -192,6 +192,7 @@ private def zigProp : LawProp → Except String String
 private def collectBindIds : Code → List Nat
   | .ret _ | .cont | .unreachable => []
   | .bind id _ next | .callBind id _ _ next => id :: collectBindIds next
+  | .floatBin id _ _ _ _ next => id :: collectBindIds next
   | .branch _ yes no => collectBindIds yes ++ collectBindIds no
   | .ifJoin _ yes no next => collectBindIds yes ++ collectBindIds no ++ collectBindIds next
   | .whileLoop _ _ _ body updates next =>
@@ -208,6 +209,7 @@ private def zigCode (castU8 : Bool) (indent : String) : Code → Except String S
   | .unreachable => .ok s!"{indent}unreachable;\n"
   | .bind id value next =>
     return s!"{indent}local_{id} = {← zigExpr value};\n{← zigCode castU8 indent next}"
+  | .floatBin _ _ _ _ _ _ => .error "strict float operations are unsupported in proof MIR Zig lowering"
   | .callBind id callee args next => do
     let argStrs ← args.mapM zigExpr
     return s!"{indent}local_{id} = fn_{callee}({String.intercalate ", " argStrs});\n{← zigCode castU8 indent next}"
@@ -266,6 +268,7 @@ private def collectUsedIds : Code → List Nat
   | .ret v => collectExprVars v
   | .cont | .unreachable => []
   | .bind _ v next => collectExprVars v ++ collectUsedIds next
+  | .floatBin _ _ _ lhs rhs next => collectExprVars lhs ++ collectExprVars rhs ++ collectUsedIds next
   | .callBind _ _ args next => (args.map collectExprVars).flatten ++ collectUsedIds next
   | .branch g yes no => collectPropVars g ++ collectUsedIds yes ++ collectUsedIds no
   | .ifJoin g yes no next => collectPropVars g ++ collectUsedIds yes ++ collectUsedIds no ++ collectUsedIds next

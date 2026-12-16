@@ -1,4 +1,5 @@
 import Aethel.Laws.LawAutoProver
+import Aethel.Laws.StrictFloat
 
 namespace Aethel.PointLaws
 open LawAutoProver
@@ -452,6 +453,8 @@ inductive Code where
   | cont
   | unreachable
   | bind (id : Nat) (value : LawExpr) (next : Code)
+  | floatBin (id : Nat) (kind : Aethel.StrictFloat.Kind) (op : Aethel.StrictFloat.BinOp)
+      (lhs rhs : LawExpr) (next : Code)
   | callBind (id : Nat) (callee : String) (args : List LawExpr) (next : Code)
   | branch (guard : LawProp) (yes no : Code)
   | ifJoin (guard : LawProp) (yes no next : Code)
@@ -741,6 +744,8 @@ def Code.runAuxWith (fnEnv : String → List Nat → Nat) (env : Env) : Code →
   | .cont => .cont env
   | .unreachable => .ret 0
   | .bind id value next => next.runAuxWith fnEnv (update env id (value.eval env))
+  | .floatBin id kind op lhs rhs next =>
+    next.runAuxWith fnEnv (update env id (Aethel.StrictFloat.evalNat kind op (lhs.eval env) (rhs.eval env)))
   | .callBind id callee args next =>
     next.runAuxWith fnEnv (update env id (fnEnv callee (args.map (·.eval env))))
   | .branch guard yes no =>
@@ -774,6 +779,8 @@ def Code.Safe (env : Env) : Code → Prop
   | .ret _ | .cont => True
   | .unreachable => False
   | .bind id value next => next.Safe (update env id (value.eval env))
+  | .floatBin id kind op lhs rhs next =>
+    next.Safe (update env id (Aethel.StrictFloat.evalNat kind op (lhs.eval env) (rhs.eval env)))
   | .callBind id _ _ next => ∀ v, next.Safe (update env id v)
   | .branch guard yes no =>
     (guard.Holds env → yes.Safe env) ∧ (¬ guard.Holds env → no.Safe env)
@@ -792,6 +799,8 @@ def Code.checkBlock (facts : List LawProp) : Code → Option (Option (List LawPr
   | .unreachable => if provePoint facts .ff then some none else none
   | .bind id value next =>
     next.checkBlock (bindingFacts id value ++ facts.map (filterAvoids id))
+  | .floatBin id kind _op _lhs _rhs next =>
+    next.checkBlock (.lt (.var id) (.const (2 ^ kind.format.numBits)) :: facts.map (filterAvoids id))
   | .callBind id _ _ next =>
     next.checkBlock (facts.map (filterAvoids id))
   | .branch guard yes no =>
@@ -848,6 +857,21 @@ theorem Code.checkBlock_sound (code : Code) (facts : List LawProp) (out : Option
         · exact bindingFacts_sound env id value p fresh
         · obtain ⟨old, hOld, rfl⟩ := List.mem_map.mp retained
           exact filterAvoids_sound id old env (value.eval env) (valid old hOld))
+  | floatBin id kind op lhs rhs next ih =>
+    have hFacts : ∀ p ∈ (.lt (.var id) (.const (2 ^ kind.format.numBits)) ::
+        facts.map (filterAvoids id)), p.Holds
+        (update env id (Aethel.StrictFloat.evalNat kind op (lhs.eval env) (rhs.eval env))) := by
+      intro p hp
+      rcases List.mem_cons.mp hp with heq | hretained
+      · subst p
+        simp only [LawProp.Holds, LawExpr.eval, update, ↓reduceIte]
+        exact Aethel.StrictFloat.evalNat_lt kind op _ _
+      · obtain ⟨old, hOld, rfl⟩ := List.mem_map.mp hretained
+        exact filterAvoids_sound id old env _ (valid old hOld)
+    have hNext := ih _ out _ accepted hFacts
+    constructor
+    · simpa [Code.Safe, Code.runAuxWith] using hNext.1
+    · simpa [Code.runAux, Code.runAuxWith] using hNext.2
   | callBind id callee args next ih =>
     constructor
     · intro v
@@ -1020,6 +1044,7 @@ def Code.erase : Code → Code
   | .cont => .cont
   | .unreachable => .unreachable
   | .bind id value next => .bind id value next.erase
+  | .floatBin id kind op lhs rhs next => .floatBin id kind op lhs rhs next.erase
   | .callBind id callee args next => .callBind id callee args next.erase
   | .branch guard yes no => .branch guard yes.erase no.erase
   | .ifJoin guard yes no next => .ifJoin guard yes.erase no.erase next.erase
@@ -1032,6 +1057,7 @@ theorem Code.erase_preserves_runAuxWith (fnEnv : String → List Nat → Nat) (c
   induction code generalizing env with
   | ret | cont | unreachable => rfl
   | bind id value next ih => exact ih _
+  | floatBin id kind op lhs rhs next ih => exact ih _
   | callBind id callee args next ih => exact ih _
   | branch guard yes no ihYes ihNo =>
     simp [Code.erase, Code.runAuxWith, ihYes, ihNo]

@@ -1584,6 +1584,9 @@ import Aethel.Native.FixedRuntimeArm
 
 #print axioms Aethel.PointX86.correspondence
 #print axioms Aethel.DomainVerify.partition_sound
+#print axioms Aethel.DomainVerify.certifyModular_sound
+#print axioms Aethel.ModularDescent.checkOne_sound
+#print axioms Aethel.ModularDescent.checkDomain_sound
 #print axioms Aethel.DomainVerify.checkIntervalDomain_sound
 #print axioms Aethel.DomainVerify.falsifyFlow_sound
 #print axioms Aethel.LawAutoProver.evalInterval_sound
@@ -1610,3 +1613,12 @@ import Aethel.Native.FixedRuntimeArm
 #print axioms Aethel.PointPackage.lowerArr_correct
 #print axioms Aethel.DomainVerify.mod_partition_sound
 #print axioms Aethel.PointCollectionELF.correspondence
+
+#print axioms Aethel.Laws.TypedValues.validateFuel_sound
+#print axioms Aethel.Laws.TypedValues.projectRecord?_sound
+#print axioms Aethel.Laws.TypedValues.projectRecord?_field_sound
+#print axioms Aethel.Laws.TypedValues.projectArray?_field_sound
+#print axioms Aethel.Laws.TypedValues.projectSlice?_field_sound
+#print axioms Aethel.Laws.TypedValues.projectArray?_out_of_bounds
+#print axioms Aethel.Laws.TypedValues.projectSlice?_out_of_bounds
+#print axioms Aethel.Laws.TypedValues.sampleValue_valid

@@ -35,7 +35,7 @@ def Flow.erase : Flow → Code
   | .unreachable _ => .unreachable
   | .bind id value next => .bind id value next.erase
   | .castWidth id _ dst value next => .bind id (.wrap dst.bits value) next.erase
-  | .floatBin id kind _ lhs _ next => .bind id (.wrap (Width.float kind).bits lhs) next.erase
+  | .floatBin id kind op lhs rhs next => .floatBin id kind op lhs rhs next.erase
   | .callBind id callee args next => .callBind id callee args next.erase
   | .branch guard yes no => .branch guard yes.erase no.erase
   | .ifJoin guard yes no next => .ifJoin guard yes.erase no.erase next.erase
@@ -53,7 +53,8 @@ def Flow.runAuxWith (fnEnv : FnEnv) (env : Env) : Flow → ExecResult Env
   | .unreachable _ => .ret 0
   | .bind id value next => next.runAuxWith fnEnv (update env id (value.eval env))
   | .castWidth id _ dst value next => next.runAuxWith fnEnv (update env id ((value.eval env) % 2 ^ dst.bits))
-  | .floatBin id kind _ lhs _ next => next.runAuxWith fnEnv (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits))
+  | .floatBin id kind op lhs rhs next =>
+    next.runAuxWith fnEnv (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env)))
   | .callBind id callee args next =>
     next.runAuxWith fnEnv (update env id (fnEnv callee (args.map (·.eval env))))
   | .branch guard yes no =>
@@ -762,13 +763,14 @@ theorem FactsHold.castWidth {facts : List LawProp} {env : Env} (valid : FactsHol
     exact filterAvoids_sound id old env _ (valid old hOld)
 
 theorem FactsHold.floatBin {facts : List LawProp} {env : Env} (valid : FactsHold facts env)
-    (id : Nat) (kind : Aethel.StrictFloat.Kind) (lhs : LawExpr) :
+    (id : Nat) (kind : Aethel.StrictFloat.Kind) (op : Aethel.StrictFloat.BinOp)
+    (lhs rhs : LawExpr) :
     FactsHold (.lt (.var id) (.const (2 ^ (Width.float kind).bits)) :: facts.map (filterAvoids id))
-      (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits)) := by
+      (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env))) := by
   intro p hp
   rcases List.mem_cons.mp hp with rfl | retained
   · simp only [LawProp.Holds, LawExpr.eval, update, ↓reduceIte]
-    exact Nat.mod_lt _ (Nat.pow_pos (by decide))
+    exact floatBinValue_lt kind op _ _
   · obtain ⟨old, hOld, rfl⟩ := List.mem_map.mp retained
     exact filterAvoids_sound id old env _ (valid old hOld)
 
@@ -793,8 +795,8 @@ def AcceptedBlock.TraceSafeWith {package : CheckedSnapshot} {summaries : List Ca
     next.TraceSafeWith fnEnv (update env id (value.eval env))
   | .castWidth (id := id) (dst := dst) (value := value) next =>
     next.TraceSafeWith fnEnv (update env id ((value.eval env) % 2 ^ dst.bits))
-  | .floatBin (id := id) (kind := kind) (lhs := lhs) next =>
-    next.TraceSafeWith fnEnv (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits))
+  | .floatBin (id := id) (kind := kind) (op := op) (lhs := lhs) (rhs := rhs) next =>
+    next.TraceSafeWith fnEnv (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env)))
   | .callBind (id := id) (callee := callee) (args := args) _ _ _ _ _ _ next =>
     next.TraceSafeWith fnEnv (update env id (fnEnv callee (args.map (·.eval env))))
   | .branch (guard := guard) yes no =>
@@ -1093,7 +1095,7 @@ theorem AcceptedBlock.traceSafe_and_cont_with {package : CheckedSnapshot}
   | unreachable hPrv => exact False.elim (entailed_sound _ .ff env hPrv valid)
   | bind next ih => exact ih _ (valid.bind _ _)
   | castWidth next ih => exact ih _ (valid.castWidth _ _ _ _)
-  | floatBin next ih => exact ih _ (valid.floatBin _ _ _)
+  | floatBin next ih => exact ih _ (valid.floatBin _ _ _ _ _)
   | @callBind _ facts args _ _ id summary hMem hName hArity hFresh hPre next ih =>
     have hArgLen : (args.map (·.eval env)).length = summary.arity := by simp [hArity]
     have hPreHolds : ∀ p ∈ summary.preconditions,
@@ -1268,7 +1270,7 @@ def Flow.visitsUnreachableWith (fnEnv : FnEnv) (env : Env) : Flow → Bool
   | .unreachable _ => true
   | .bind id value next => next.visitsUnreachableWith fnEnv (update env id (value.eval env))
   | .castWidth id _ dst value next => next.visitsUnreachableWith fnEnv (update env id ((value.eval env) % 2 ^ dst.bits))
-  | .floatBin id kind _ lhs _ next => next.visitsUnreachableWith fnEnv (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits))
+  | .floatBin id kind op lhs rhs next => next.visitsUnreachableWith fnEnv (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env)))
   | .callBind id callee args next =>
     next.visitsUnreachableWith fnEnv (update env id (fnEnv callee (args.map (·.eval env))))
   | .branch guard yes no =>
@@ -1316,7 +1318,7 @@ theorem AcceptedBlock.unreachable_never_reached_with {package : CheckedSnapshot}
   | unreachable hPrv => exact False.elim (entailed_sound _ .ff env hPrv valid)
   | bind next ih => exact ih _ (valid.bind _ _)
   | castWidth next ih => exact ih _ (valid.castWidth _ _ _ _)
-  | floatBin next ih => exact ih _ (valid.floatBin _ _ _)
+  | floatBin next ih => exact ih _ (valid.floatBin _ _ _ _ _)
   | @callBind _ facts args _ _ id summary hMem hName hArity hFresh hPre next ih =>
     have hArgLen : (args.map (·.eval env)).length = summary.arity := by simp [hArity]
     have hPreHolds : ∀ p ∈ summary.preconditions,
@@ -1540,7 +1542,7 @@ def Flow.visitsWith (fnEnv : FnEnv) (env : Env) (path : List Nat) : Flow → Lis
   | .ret _ | .cont | .unreachable _ => []
   | .bind id value next => next.visitsWith fnEnv (update env id (value.eval env)) (0 :: path)
   | .castWidth id _ dst value next => next.visitsWith fnEnv (update env id ((value.eval env) % 2 ^ dst.bits)) (0 :: path)
-  | .floatBin id kind _ lhs _ next => next.visitsWith fnEnv (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits)) (0 :: path)
+  | .floatBin id kind op lhs rhs next => next.visitsWith fnEnv (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env))) (0 :: path)
   | .callBind id callee args next =>
     next.visitsWith fnEnv (update env id (fnEnv callee (args.map (·.eval env)))) (0 :: path)
   | .branch guard yes no =>
@@ -1607,8 +1609,8 @@ def AcceptedBlock.goalsAtVisitsWith {package : CheckedSnapshot} {summaries : Lis
     next.goalsAtVisitsWith fnEnv (update env id (value.eval env)) (0 :: path)
   | .castWidth (id := id) (dst := dst) (value := value) next =>
     next.goalsAtVisitsWith fnEnv (update env id ((value.eval env) % 2 ^ dst.bits)) (0 :: path)
-  | .floatBin (id := id) (kind := kind) (lhs := lhs) next =>
-    next.goalsAtVisitsWith fnEnv (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits)) (0 :: path)
+  | .floatBin (id := id) (kind := kind) (op := op) (lhs := lhs) (rhs := rhs) next =>
+    next.goalsAtVisitsWith fnEnv (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env))) (0 :: path)
   | .callBind (id := id) (callee := callee) (args := args) _ _ _ _ _ _ next =>
     next.goalsAtVisitsWith fnEnv (update env id (fnEnv callee (args.map (·.eval env)))) (0 :: path)
   | .branch (guard := guard) yes no =>
@@ -1662,7 +1664,7 @@ theorem AcceptedBlock.goals_cover_visits_with {package : CheckedSnapshot}
   | ret _ | cont | unreachable _ => rfl
   | bind next ih => exact ih _ _ (valid.bind _ _)
   | castWidth next ih => exact ih _ _ (valid.castWidth _ _ _ _)
-  | floatBin next ih => exact ih _ _ (valid.floatBin _ _ _)
+  | floatBin next ih => exact ih _ _ (valid.floatBin _ _ _ _ _)
   | @callBind _ facts args _ _ id summary hMem hName hArity hFresh hPre next ih =>
     have hArgLen : (args.map (·.eval env)).length = summary.arity := by simp [hArity]
     have hPreHolds : ∀ p ∈ summary.preconditions,
@@ -1868,7 +1870,7 @@ theorem AcceptedBlock.visit_goals_hold_with {package : CheckedSnapshot}
   | ret _ | cont | unreachable => simp [AcceptedBlock.goalsAtVisitsWith]
   | bind next ih => exact ih _ _ (valid.bind _ _)
   | castWidth next ih => exact ih _ _ (valid.castWidth _ _ _ _)
-  | floatBin next ih => exact ih _ _ (valid.floatBin _ _ _)
+  | floatBin next ih => exact ih _ _ (valid.floatBin _ _ _ _ _)
   | @callBind _ facts args _ _ id summary hMem hName hArity hFresh hPre next ih =>
     have hArgLen : (args.map (·.eval env)).length = summary.arity := by simp [hArity]
     have hPreHolds : ∀ p ∈ summary.preconditions,
@@ -2107,7 +2109,7 @@ theorem Flow.runAuxWith_preservesBelow (n : Nat) (flow : Flow) (fnEnv : FnEnv) (
   | floatBin id kind op lhs rhs next ih =>
     simp only [Flow.preservesBelow, Bool.and_eq_true, decide_eq_true_eq] at hPres
     intro i hi
-    have hNext := ih (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits)) env' hPres.2 hCont i hi
+    have hNext := ih (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env))) env' hPres.2 hCont i hi
     rw [hNext, update]
     simp [Nat.ne_of_lt (Nat.lt_of_lt_of_le hi hPres.1)]
   | callBind id callee args next ih =>
@@ -2262,9 +2264,9 @@ theorem AcceptedBlock.ret_holds_with {package : CheckedSnapshot}
     simpa [hEq] using hRes.2 q hq
   | @floatBin facts nextFlow outBind id kind op lhs rhs next ih =>
     simp only [Flow.preservesBelow, Flow.hasNoUnmeasured, Bool.and_eq_true, decide_eq_true_eq] at hPres hNoUnm
-    have hRes := ih (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits)) hPres.2 hNoUnm (valid.floatBin _ _ _) hRet
+    have hRes := ih (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env))) hPres.2 hNoUnm (valid.floatBin _ _ _ _ _) hRet
     refine ⟨hRes.1, fun q hq => ?_⟩
-    have hEq : (fun i => if i < arity then update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits) i else v) =
+    have hEq : (fun i => if i < arity then update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env)) i else v) =
         (fun i => if i < arity then env i else v) := by
       funext i
       split
@@ -2736,13 +2738,13 @@ theorem AcceptedBlock.ret_holds_rec {package : CheckedSnapshot}
     simpa [hEnvEq] using hPost q hq
   | @floatBin facts nextFlow outBind id kind op lhs rhs next ih =>
     simp only [Flow.preservesBelow, Flow.hasNoUnmeasured, Bool.and_eq_true, decide_eq_true_eq] at hPres hPresM0 hNoUnm
-    have hM0Next : update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits) (f.params.length + 1) = m0Val := by
+    have hM0Next : update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env)) (f.params.length + 1) = m0Val := by
       rw [update]; simp [show f.params.length + 1 ≠ id by omega, hM0]
-    have hNext := ih (update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits)) [] hPres.2 hM0Next hPresM0.2 hNoUnm hSelf (fun _ h => by cases h) (valid.floatBin _ _ _)
+    have hNext := ih (update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env))) [] hPres.2 hM0Next hPresM0.2 hNoUnm hSelf (fun _ h => by cases h) (valid.floatBin _ _ _ _ _)
     refine ⟨hNext.1, fun v hRet => ?_⟩
     obtain ⟨hEq, hLt, hPost⟩ := hNext.2 v hRet
     refine ⟨hEq, hLt, fun q hq => ?_⟩
-    have hEnvEq : (fun i => if i < f.params.length then update env id ((lhs.eval env) % 2 ^ (Width.float kind).bits) i else v) =
+    have hEnvEq : (fun i => if i < f.params.length then update env id (floatBinValue kind op (lhs.eval env) (rhs.eval env)) i else v) =
         (fun i => if i < f.params.length then env i else v) := by
       funext i; split
       · next hi => simp [update]; omega
@@ -3700,5 +3702,17 @@ theorem Flow.preserves_widths {widths : Nat → Width} {fnEnv : FnEnv} {flow : F
     (hEval : Flow.Evaluates fnEnv flow env (.cont env')) :
     EnvFitsWidths widths env' :=
   Flow.preserves_widths_aux hEval hSafe hEnv env' rfl
+
+private def strictFloatResult (op : Aethel.StrictFloat.BinOp) (lhs rhs : Nat) : Flow :=
+  .floatBin 0 .f32 op (.const lhs) (.const rhs) (.ret (.var 0))
+
+example : Flow.run (fun _ => 0) (strictFloatResult .add 0x3f800000 0x40000000) = 0x40400000 := rfl
+example : Flow.run (fun _ => 0) (strictFloatResult .sub 0x40400000 0x3f800000) = 0x40000000 := rfl
+example : Flow.run (fun _ => 0) (strictFloatResult .mul 0x3fc00000 0x40000000) = 0x40400000 := rfl
+example : Flow.run (fun _ => 0) (strictFloatResult .div 0x40400000 0x40000000) = 0x3fc00000 := rfl
+
+example (flow : Flow) (env : Env) :
+    flow.erase.runAux env = flow.runAux env := by
+  exact flow.erase_runAuxWith (fun _ _ => 0) env
 
 end Aethel.PointPackage

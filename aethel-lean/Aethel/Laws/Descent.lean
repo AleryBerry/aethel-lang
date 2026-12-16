@@ -106,8 +106,8 @@ theorem range_sound {a b limit last : Nat} (ok : check a b limit fuel 1 1 1 1 la
 
 
 def verify (bits fuel : Nat) : IO UInt32 := do
-  unless bits ≥ 1 && bits ≤ 32 && fuel ≤ 4096 do
-    IO.eprintln "[UNSUPPORTED] expected 1..32 input bits and at most 4096 steps"
+  unless bits ≥ 1 && fuel ≤ 4096 do
+    IO.eprintln "[UNSUPPORTED] expected positive input bits and at most 4096 steps"
     return 2
   let bound := 2^bits - 2
   let limit := 2^64 - 1
@@ -255,7 +255,7 @@ private def matchParityBranch (xSlot : Nat) (f : Flow) : Option (Nat × Nat × N
   | _ => none
 
 def recognizeFlow (inputBits workBits : Nat) (flow : Flow) : Option (Loop × Nat) :=
-  if inputBits ≤ workBits && inputBits ≤ 32 then
+  if inputBits ≤ workBits then
     let init := match stripObligations flow with
       | .castWidth xSlot src dst (.var 0) next =>
         if !src.isFloat && !dst.isFloat && src.bits == inputBits && dst.bits == workBits then
@@ -680,7 +680,6 @@ theorem recognizeFlow_evaluates {inputBits workBits : Nat} {flow : Flow} {loop :
   unfold recognizeFlow at hRec
   split at hRec <;> try contradiction
   next hBits =>
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hBits
   dsimp only at hRec
   apply stripObligations_evaluates
   cases hF : stripObligations flow with

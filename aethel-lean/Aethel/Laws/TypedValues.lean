@@ -16,6 +16,172 @@ inductive Ty where
   | slice (element : Ty)
   deriving BEq, Repr
 
+mutual
+  def decEqTy : (left right : Ty) → Decidable (left = right)
+    | .bool, .bool => isTrue rfl
+    | .integer left, .integer right =>
+        if h : left = right then
+          isTrue (by cases h; rfl)
+        else
+          isFalse (by intro equality; cases equality; exact h rfl)
+    | .strictFloat left, .strictFloat right =>
+        if h : left = right then
+          isTrue (by cases h; rfl)
+        else
+          isFalse (by intro equality; cases equality; exact h rfl)
+    | .record left, .record right =>
+        match decEqTyList left right with
+        | isTrue h => isTrue (by cases h; rfl)
+        | isFalse h => isFalse (by intro equality; cases equality; exact h rfl)
+    | .option left, .option right =>
+        match decEqTy left right with
+        | isTrue h => isTrue (by cases h; rfl)
+        | isFalse h => isFalse (by intro equality; cases equality; exact h rfl)
+    | .result leftOk leftError, .result rightOk rightError =>
+        match decEqTy leftOk rightOk, decEqTy leftError rightError with
+        | isTrue hOk, isTrue hError =>
+            isTrue (by cases hOk; cases hError; rfl)
+        | isFalse hOk, _ =>
+            isFalse (by intro equality; cases equality; exact hOk rfl)
+        | _, isFalse hError =>
+            isFalse (by intro equality; cases equality; exact hError rfl)
+    | .array left, .array right =>
+        match decEqTy left right with
+        | isTrue h => isTrue (by cases h; rfl)
+        | isFalse h => isFalse (by intro equality; cases equality; exact h rfl)
+    | .slice left, .slice right =>
+        match decEqTy left right with
+        | isTrue h => isTrue (by cases h; rfl)
+        | isFalse h => isFalse (by intro equality; cases equality; exact h rfl)
+    | .bool, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .bool, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .bool, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .bool, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .bool, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .bool, .array _ =>
+        isFalse (by intro equality; cases equality)
+    | .bool, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .array _ =>
+        isFalse (by intro equality; cases equality)
+    | .integer _, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .array _ =>
+        isFalse (by intro equality; cases equality)
+    | .strictFloat _, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .array _ =>
+        isFalse (by intro equality; cases equality)
+    | .record _, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .array _ =>
+        isFalse (by intro equality; cases equality)
+    | .option _, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .array _ =>
+        isFalse (by intro equality; cases equality)
+    | .result _ _, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .array _, .slice _ =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .bool =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .integer _ =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .strictFloat _ =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .record _ =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .option _ =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .result _ _ =>
+        isFalse (by intro equality; cases equality)
+    | .slice _, .array _ =>
+        isFalse (by intro equality; cases equality)
+
+  def decEqTyList : (left right : List Ty) → Decidable (left = right)
+    | [], [] => isTrue rfl
+    | leftHead :: leftTail, rightHead :: rightTail =>
+        match decEqTy leftHead rightHead, decEqTyList leftTail rightTail with
+        | isTrue hHead, isTrue hTail =>
+            isTrue (by cases hHead; cases hTail; rfl)
+        | isFalse hHead, _ =>
+            isFalse (by intro equality; exact hHead (List.cons.inj equality).1)
+        | _, isFalse hTail =>
+            isFalse (by intro equality; exact hTail (List.cons.inj equality).2)
+    | [], _ :: _ => isFalse (by intro equality; cases equality)
+    | _ :: _, [] => isFalse (by intro equality; cases equality)
+end
+
+instance : DecidableEq Ty := decEqTy
+
 def Ty.depth : Ty → Nat
   | .bool | .integer _ | .strictFloat _ => 1
   | .record fields => fields.foldl (fun depth field => max depth (field.depth + 1)) 0

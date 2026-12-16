@@ -29,6 +29,12 @@ private def rejects (source : String) : Bool :=
 #guard admits "fn same(x: Slice(Result(i32, u129))) -> Slice(Result(i32, u129)) law { always result == x } { x }"
 #guard admits "fn wrap(x: i129) -> Option(i129) law { always result == Some(x) } { Some(x) }"
 #guard admits "fn keep(x: Result(Option(i129), bool)) -> Result(Option(i129), bool) law { always result == x } { x }"
+#guard admits "type Inner { enabled: bool, } type Outer { id: u8, inner: Inner, } fn make() -> Outer law { always result == { id: 7, inner: { enabled: true } } } { { inner: { enabled: true }, id: 7 } }"
+#guard rejects "type Point { x: u8, y: u8, } fn bad() -> Point law { always result == { x: 1, y: 3 } } { { x: 1, x: 2, y: 3 } }"
+#guard rejects "type Point { x: u8, y: u8, } fn bad() -> Point law { always result == { x: 1, y: 3 } } { { x: 1, y: 3, z: 4 } }"
+#guard admits "fn values() -> Array(u8) law { always result == [1, 2, 3] } { [1, 2, 3] }"
+#guard admits "type Point { x: u8, y: bool, } fn x(point: Point) -> u8 law { always result == point.x } { point.x }"
+#guard rejects "type First { x: u8, } type Second { x: u8, } fn x(point: First) -> u8 law { always result == point.x } { point.x }"
 
 /-! Named counterexamples: source type mismatches, out-of-range arbitrary
 integer literals, unsupported executable forms, and laws that disagree with
@@ -41,6 +47,7 @@ the body are rejected by the typed admission path. -/
 #guard rejects "fn bad() -> u8 law { always result == 255 + 1 } { 255 + 1 }"
 #guard rejects "fn bad(x: f32) -> bool law { always result == true } { x }"
 #guard rejects "fn bad(x: u8) -> Option(Result(f32, u8)) law { always result == None } { None }"
+#guard rejects "type Point { x: u8, y: bool, } fn bad(point: Point) -> u8 law { always result == point.y } { point.y }"
 
 private def runsNestedConstructor : Bool :=
   match (⟨"typed", "fn wrap(x: i129) -> Option(i129) law { always result == Some(x) } { Some(x) }"⟩ : Source).admitTypedFunctions with
@@ -88,5 +95,38 @@ private def packageEntryAdmission : Bool :=
   | _ => false
 
 #guard packageEntryAdmission
+
+private def runsNamedProjection : Bool :=
+  match (⟨"typed", "type Point { x: u8, y: bool, } fn get(point: Point) -> u8 law { always result == point.x } { point.x }"⟩ : Source).admitTypedFunctions with
+  | .ok [function] =>
+    let pointType := Ty.record [.integer (.unsigned .w8), .bool]
+    let environment : Environment := [⟨"point", pointType,
+      .record [.integer (.unsigned .w8) 41, .bool true]⟩]
+    match function.run environment with
+    | some ⟨.integer _ 41, _⟩ => true
+    | _ => false
+  | _ => false
+
+#guard runsNamedProjection
+
+private def runsNestedRecordLiteral : Bool :=
+  match (⟨"typed", "type Inner { enabled: bool, } type Outer { id: u8, inner: Inner, } fn make() -> Outer law { always result == { id: 7, inner: { enabled: true } } } { { inner: { enabled: true }, id: 7 } }"⟩ : Source).admitTypedFunctions with
+  | .ok [function] =>
+    match function.run [] with
+    | some ⟨.record [.integer _ 7, .record [.bool true]], _⟩ => true
+    | _ => false
+  | _ => false
+
+#guard runsNestedRecordLiteral
+
+private def runsArrayLiteral : Bool :=
+  match (⟨"typed", "fn values() -> Array(bool) law { always result == [true, false] } { [true, false] }"⟩ : Source).admitTypedFunctions with
+  | .ok [function] =>
+    match function.run [] with
+    | some ⟨.array [.bool true, .bool false], _⟩ => true
+    | _ => false
+  | _ => false
+
+#guard runsArrayLiteral
 
 end Aethel.Laws.TypedExpressionTests

@@ -75,7 +75,17 @@ the checker establishes a run in the declarative semantics. The checker
 verifies every positive input through a finite bound; malformed tables are
 rejected by certification. This is finite exhaustive verification rather
 than a symbolic affine partition, and it is not yet recognized from source
-Flow. The existing
+Flow.
+
+Source admission also recognizes the exact unsigned repeated-division family
+`x := x / m` under `while x != 0`, for literal `m >= 2` and equal input/result
+widths. `DivisionRuns` proves by strong induction that every value in the
+working width reaches zero, and `divisionFlowShape_evaluates` connects that
+argument to `Flow.Evaluates` for the parsed body. `divisionRealizes` supplies
+the resulting return and postcondition witness to checked callers. The
+`PointSource` regression admits a parsed `u8` program dividing by three and
+rejects divisor one. This is a narrow source family, not a general integration
+of residue tables into source Flow. The existing
 parity/affine Flow recognizer no longer has a hard-coded 32-bit input-width
 cap; its finite fuel and arithmetic-bound checks still determine whether a
 certificate is found.

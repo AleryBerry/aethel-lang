@@ -1600,6 +1600,9 @@ import Aethel.Tests.TypedValuesABITests
 #print axioms Aethel.PointPackage.lowerFlow_correct
 #print axioms Aethel.PointPackage.lowerFlowExpr_correct
 #print axioms Aethel.Descent.recognizeFlow_evaluates
+#print axioms Aethel.Descent.division_range_sound
+#print axioms Aethel.Descent.recognizeDivisionFlow_shape
+#print axioms Aethel.Descent.divisionFlowShape_evaluates
 #print axioms Aethel.PointCollections.ArrFlow.Evaluates.deterministic
 #print axioms Aethel.PointCollections.ArrFlow.runAux_preserves_wellTyped
 #print axioms Aethel.PointELF.correspondence

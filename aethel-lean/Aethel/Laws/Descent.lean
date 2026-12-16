@@ -185,6 +185,26 @@ private def stripObligations : Flow → Flow
   | .obligations _ next => stripObligations next
   | f => f
 
+/-- A division countdown has one transition for every positive divisor at
+least two. Unlike the affine parity checker, its termination argument does
+not depend on a finite search bound. -/
+inductive DivisionRuns (divisor limit : Nat) : Nat → Prop where
+  | stop : DivisionRuns divisor limit 0
+  | next {x} : x ≤ limit → x ≠ 0 → 2 ≤ divisor →
+      DivisionRuns divisor limit (x / divisor) → DivisionRuns divisor limit x
+
+theorem division_range_sound {divisor limit : Nat} (hDiv : 2 ≤ divisor) :
+    ∀ x, x ≤ limit → DivisionRuns divisor limit x := by
+  intro x
+  induction x using Nat.strongRecOn with
+  | ind x ih =>
+    intro hBound
+    by_cases hStop : x = 0
+    · subst x
+      exact .stop
+    · have hQuotLt : x / divisor < x := Nat.div_lt_self (by omega) (by omega)
+      exact .next hBound hStop hDiv (ih (x / divisor) hQuotLt (by omega))
+
 private theorem stripObligations_evaluates (fnEnv : FnEnv) (f : Flow) (env : Env) (res : ExecResult Env) :
     Flow.Evaluates fnEnv (stripObligations f) env res → Flow.Evaluates fnEnv f env res := by
   induction f with
@@ -208,6 +228,242 @@ private def extractHalfStep (xSlot : Nat) (f : Flow) : Option Nat :=
       | _ => none
     else none
   | _ => none
+
+def extractDivisionStep (xSlot : Nat) (f : Flow) : Option (Nat × Nat) :=
+  match stripObligations f with
+  | .bind dst (.div (.var x) (.const divisor)) next =>
+    if x == xSlot then
+      if divisor ≥ 2 then
+        match stripObligations next with
+        | .cont => some (dst, divisor)
+        | _ => none
+      else none
+    else none
+  | _ => none
+
+private theorem extractDivisionStep_divisor_ge_two {xSlot : Nat} {f : Flow}
+    {outSlot divisor : Nat} (h : extractDivisionStep xSlot f = some (outSlot, divisor)) :
+    2 ≤ divisor := by
+  unfold extractDivisionStep at h
+  cases hF : stripObligations f with
+  | bind dst rhs next =>
+    simp only [hF] at h
+    cases rhs with
+    | div lhs den =>
+      cases lhs with
+      | var x =>
+        cases den with
+        | const d =>
+          by_cases hx : x == xSlot
+          · by_cases hd : 2 ≤ d
+            · cases hN : stripObligations next with
+              | cont =>
+                simp [hx, hd, hN] at h
+                have hEq : d = divisor := h.2
+                omega
+              | _ => simp [hx, hd, hN] at h
+            · simp [hx, hd] at h
+          · simp [hx] at h
+        | _ => simp at h
+      | _ => simp at h
+    | _ => simp at h
+  | _ => simp [hF] at h
+
+/-- Recognize a single unsigned division loop. The condition makes zero the
+fixed point, and every positive value strictly decreases for divisors >= 2. -/
+def recognizeDivisionFlow (flow : Flow) : Option (Nat × Nat) :=
+  match stripObligations flow with
+  | .bind xSlot (.var 0) loop =>
+    match stripObligations loop with
+    | .whileUnmeasured (.ne (.var xGuard) (.const 0)) _ _ body updates next =>
+      if xGuard == xSlot then
+        match extractDivisionStep xSlot body with
+        | some (outSlot, divisor) =>
+          if updates == [(xSlot, .var outSlot)] then
+            match stripObligations next with
+            | .ret (.var xRet) =>
+              if xRet == xSlot then some (divisor, xSlot) else none
+            | _ => none
+          else none
+        | none => none
+      else none
+    | _ => none
+  | _ => none
+
+def DivisionFlowShape (flow : Flow) (divisor xSlot : Nat) : Prop :=
+  ∃ (loop : Flow) (outSlot : Nat) (modified : List Nat) (invariants : List LawProp)
+      (body next : Flow),
+    stripObligations flow = .bind xSlot (.var 0) loop ∧
+    stripObligations loop = .whileUnmeasured (.ne (.var xSlot) (.const 0)) modified invariants body
+      [(xSlot, .var outSlot)] next ∧
+    2 ≤ divisor ∧
+    extractDivisionStep xSlot body = some (outSlot, divisor) ∧
+    stripObligations next = .ret (.var xSlot)
+
+theorem recognizeDivisionFlow_shape {flow : Flow} {divisor xSlot : Nat}
+    (hRec : recognizeDivisionFlow flow = some (divisor, xSlot)) :
+    DivisionFlowShape flow divisor xSlot := by
+  unfold recognizeDivisionFlow at hRec
+  cases hOuter : stripObligations flow with
+  | bind initSlot init loop =>
+    cases init with
+    | var initVar =>
+      by_cases hInit : initVar = 0
+      · subst initVar
+        simp only [hOuter] at hRec
+        cases hInner : stripObligations loop with
+        | whileUnmeasured guard modified invariants body updates next =>
+          simp only [hInner] at hRec
+          cases guard with
+          | ne lhs rhs =>
+            cases lhs with
+            | var guardSlot =>
+              cases rhs with
+              | const guardVal =>
+                by_cases hZero : guardVal = 0
+                · subst guardVal
+                  by_cases hGuard : guardSlot == initSlot
+                  · simp only [hGuard, ↓reduceIte] at hRec
+                    cases hStep : extractDivisionStep initSlot body with
+                    | none => simp [hStep] at hRec
+                    | some pair =>
+                      rcases pair with ⟨outSlot, foundDivisor⟩
+                      simp only [hStep] at hRec
+                      by_cases hUpdates : updates == [(initSlot, .var outSlot)]
+                      · simp only [hUpdates, ↓reduceIte] at hRec
+                        cases hRet : stripObligations next with
+                        | ret result =>
+                          cases result with
+                          | var retSlot =>
+                            by_cases hResult : retSlot == initSlot
+                            · have hRetEq : retSlot = initSlot := beq_iff_eq.mp hResult
+                              have hPair : foundDivisor = divisor ∧ initSlot = xSlot := by
+                                simpa [hRet, hRetEq] using hRec
+                              rcases hPair with ⟨rfl, rfl⟩
+                              refine ⟨loop, outSlot, modified, invariants, body, next, ?_⟩
+                              refine ⟨hOuter, ?_⟩
+                              refine ⟨?_, ?_⟩
+                              · rw [hInner]
+                                simp [beq_iff_eq.mp hGuard, beq_iff_eq.mp hUpdates]
+                              · refine ⟨extractDivisionStep_divisor_ge_two hStep, ?_⟩
+                                refine ⟨hStep, ?_⟩
+                                rw [hRet]
+                                simp [hRetEq]
+                            · simp [hRet, hResult] at hRec
+                          | _ => simp [hRet] at hRec
+                        | _ => simp [hRet] at hRec
+                      · simp [hUpdates] at hRec
+                  · simp [hGuard] at hRec
+                · simp [hZero] at hRec
+              | _ => simp at hRec
+            | _ => simp at hRec
+          | _ => simp at hRec
+        | _ => simp [hInner] at hRec
+      · simp [hInit, hOuter] at hRec
+    | _ => simp [hOuter] at hRec
+  | _ => simp [hOuter] at hRec
+
+private theorem extractDivisionStep_evaluates (fnEnv : FnEnv) (xSlot : Nat) (f : Flow)
+    {outSlot divisor : Nat} (hExtract : extractDivisionStep xSlot f = some (outSlot, divisor))
+    (env : Env) : ∃ env', Flow.Evaluates fnEnv f env (.cont env') ∧
+      env' outSlot = env xSlot / divisor := by
+  suffices h : ∃ env', Flow.Evaluates fnEnv (stripObligations f) env (.cont env') ∧
+      env' outSlot = env xSlot / divisor by
+    obtain ⟨env', hEv, hVal⟩ := h
+    exact ⟨env', stripObligations_evaluates fnEnv f env (.cont env') hEv, hVal⟩
+  unfold extractDivisionStep at hExtract
+  cases hF : stripObligations f with
+  | bind dst rhs next =>
+    rw [hF] at hExtract
+    cases rhs with
+    | div lhs den =>
+      cases lhs with
+      | var x =>
+        cases den with
+        | const d =>
+          by_cases hx : x == xSlot
+          · by_cases hd : decide (2 ≤ d)
+            · simp only [hx] at hExtract
+              cases hN : stripObligations next with
+              | cont =>
+                rw [hN] at hExtract
+                simp at hExtract
+                refine ⟨update env dst (env xSlot / d), .bind ?_, ?_⟩
+                · apply stripObligations_evaluates fnEnv next _ _
+                  rw [hN]
+                  have hxEq : x = xSlot := beq_iff_eq.mp hx
+                  simpa [LawExpr.eval, hxEq, update] using (Flow.Evaluates.cont (fnEnv := fnEnv)
+                    (env := update env dst (env xSlot / d)))
+                · simp [update, hExtract.2]
+              | _ => rw [hN] at hExtract; simp at hExtract
+            · have hD : ¬ 2 ≤ d := by
+                intro hD
+                exact hd (decide_eq_true_eq.mpr hD)
+              simp [hx, hD] at hExtract
+          · simp [hx] at hExtract
+        | _ => simp at hExtract
+      | _ => simp at hExtract
+    | _ => simp at hExtract
+  | _ => rw [hF] at hExtract; simp at hExtract
+
+private theorem divisionBody_evaluates (fnEnv : FnEnv) (xSlot : Nat) (body : Flow)
+    {outSlot divisor : Nat} (hExtract : extractDivisionStep xSlot body = some (outSlot, divisor))
+    (env : Env) : ∃ env', Flow.Evaluates fnEnv body env (.cont env') ∧
+      env' outSlot = env xSlot / divisor :=
+  extractDivisionStep_evaluates fnEnv xSlot body hExtract env
+
+private theorem whileUnmeasured_division_of_runs (fnEnv : FnEnv) (xSlot outSlot divisor limit : Nat)
+    (modified : List Nat) (invariants : List LawProp) (body next : Flow)
+    (hBody : ∀ env, ∃ env', Flow.Evaluates fnEnv body env (.cont env') ∧
+      env' outSlot = env xSlot / divisor)
+    (hNext : ∀ env, env xSlot = 0 → Flow.Evaluates fnEnv next env (.ret 0)) :
+    ∀ {x : Nat}, DivisionRuns divisor limit x → ∀ env, env xSlot = x →
+      Flow.Evaluates fnEnv (.whileUnmeasured (.ne (.var xSlot) (.const 0)) modified
+        invariants body [(xSlot, .var outSlot)] next) env (.ret 0) := by
+  intro x hRuns
+  induction hRuns with
+  | stop =>
+    intro env hx
+    have hGuard : (LawProp.ne (.var xSlot) (.const 0)).evalBool env = false := by
+      simp [LawProp.evalBool, LawExpr.eval, hx]
+    exact .whileUnmeasured_false hGuard (hNext env hx)
+  | @next x hBound hNe hDiv rest ih =>
+    intro env hx
+    have hGuard : (LawProp.ne (.var xSlot) (.const 0)).evalBool env = true := by
+      simp [LawProp.evalBool, LawExpr.eval, hx, hNe]
+    obtain ⟨env1, hBodyEv, hValue⟩ := hBody env
+    have hUpdate : applyUpdates [(xSlot, .var outSlot)] env1 xSlot = x / divisor := by
+      simp [applyUpdates, argumentsEnv, updatesSubst, LawExpr.eval, hx, hValue]
+    exact .whileUnmeasured_step_cont hGuard hBodyEv (ih (applyUpdates [(xSlot, .var outSlot)] env1) hUpdate)
+
+theorem divisionFlowShape_evaluates {flow : Flow} {divisor xSlot : Nat}
+    (shape : DivisionFlowShape flow divisor xSlot) (bits : Nat) (fnEnv : FnEnv) (env : Env)
+    (bound : env 0 < 2 ^ bits) : Flow.Evaluates fnEnv flow env (.ret 0) := by
+  obtain ⟨loop, outSlot, modified, invariants, body, next,
+      hOuter, hLoop, hDiv, hBody, hNext⟩ := shape
+  let envStart := update env xSlot (env 0)
+  have hStart : envStart xSlot = env 0 := by simp [envStart, update]
+  have hRuns : DivisionRuns divisor (2 ^ bits - 1) (env 0) :=
+    division_range_sound hDiv (env 0) (by omega)
+  have hNextEv : ∀ e, e xSlot = 0 → Flow.Evaluates fnEnv next e (.ret 0) := by
+    intro e hz
+    apply stripObligations_evaluates
+    rw [hNext]
+    simpa [LawExpr.eval, hz] using (Flow.Evaluates.ret (fnEnv := fnEnv) (env := e)
+      (value := .var xSlot))
+  have hBodyEv : ∀ e, ∃ e', Flow.Evaluates fnEnv body e (.cont e') ∧
+      e' outSlot = e xSlot / divisor := by
+    intro e
+    exact divisionBody_evaluates fnEnv xSlot body hBody e
+  have hLoopEv : Flow.Evaluates fnEnv loop envStart (.ret 0) := by
+    apply stripObligations_evaluates
+    rw [hLoop]
+    exact whileUnmeasured_division_of_runs fnEnv xSlot outSlot divisor (2 ^ bits - 1)
+      modified invariants body next hBodyEv hNextEv hRuns envStart hStart
+  apply stripObligations_evaluates
+  rw [hOuter]
+  apply Flow.Evaluates.bind
+  simpa [envStart, LawExpr.eval] using hLoopEv
 
 private def matchAffineExpr (xSlot : Nat) : LawExpr → Option (Nat × Nat)
   | .add (.mul (.const scale) (.var x)) (.const inc) =>

@@ -814,6 +814,47 @@ structure ScalarEvidence where
   localProofs : ScalarProofs := []
   total : List TotalFunction := []
 
+private theorem divisionRealizes {f : VerifiedFn} {param : Parameter}
+    (hParams : f.params = [param]) {divisor xSlot : Nat}
+    (shape : Descent.DivisionFlowShape f.flow divisor xSlot)
+    (hGt0 : provePoint f.preconditions (.lt (.const 0) (.var 0)) = true)
+    (hBoundPre : provePoint f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits))) = true)
+    (hPosts : (fnRetEnsures 1 f.resultWidth f.postconditions (.const 0)).all
+      (DomainVerify.provePost f.preconditions param.width.bits) = true) :
+    Realizes f (fun _ _ => 0) := by
+  intro base args hLen hPre
+  have hLen1 : args.length = 1 := by simpa [hParams] using hLen
+  have hPos : 0 < args[0]?.getD 0 := by
+    have := provePoint_sound f.preconditions (.lt (.const 0) (.var 0))
+      (fun i => args[i]?.getD 0) hGt0 hPre
+    simpa [LawProp.Holds, LawExpr.eval] using this
+  have hBound : args[0]?.getD 0 < 2 ^ param.width.bits := by
+    have := provePoint_sound f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits)))
+      (fun i => args[i]?.getD 0) hBoundPre hPre
+    simpa [LawProp.Holds, LawExpr.eval] using this
+  have hRun : Flow.Evaluates base f.flow (fun i => args[i]?.getD 0) (.ret 0) := by
+    apply Descent.divisionFlowShape_evaluates shape param.width.bits base
+    simpa using hBound
+  refine ⟨hRun, ?_, ?_⟩
+  · exact Nat.pow_pos (by decide : 0 < (2 : Nat))
+  · intro q hq
+    have obligations : ∀ p ∈ fnRetEnsures 1 f.resultWidth f.postconditions (.const 0),
+        p.Holds (fun i => args[i]?.getD 0) := by
+      intro p hp
+      exact DomainVerify.provePost_sound
+        (List.all_eq_true.mp hPosts p hp) hLen1 hPos hBound hPre
+    have hQ := obligations _ (List.mem_cons_of_mem _ (List.mem_map_of_mem hq))
+    rw [substituteProp_holds] at hQ
+    have hEnv : argumentsEnv (fun i => if i < 1 then LawExpr.var i else LawExpr.const 0)
+        (fun i => args[i]?.getD 0) =
+        (fun i => if i < args.length then args[i]?.getD 0 else 0) := by
+      funext i
+      dsimp [argumentsEnv]
+      rw [hLen1]
+      split <;> simp [LawExpr.eval]
+    rw [hEnv] at hQ
+    simpa [hLen1] using hQ
+
 private def Flow.hasUnmeasuredInvariant : Flow → Bool
   | .ret _ | .cont | .unreachable _ => false
   | .bind _ _ next | .castWidth _ _ _ _ next | .floatBin _ _ _ _ _ next
@@ -874,55 +915,71 @@ private def checkVerifiedFunctionsAux (package : CheckedSnapshot) (proofs : Scal
                 throw "[UNSUPPORTED] finite descent requires unsigned integers"
               if hGt0 : provePoint f.preconditions (.lt (.const 0) (.var 0)) = true then
                 if hBoundPre : provePoint f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits))) = true then
-                  match hRec : Descent.recognizeFlow param.width.bits f.resultWidth.bits f.flow with
-                  | none => throw s!"[UNPROVED] '{f.name}': unmeasured while loop is not an admissible finite descent"
-                  | some (loop, _) =>
-                    if let some w := DomainVerify.falsifyFlow loop f.preconditions 1024
-                        (DomainVerify.boundaries loop.inputBits) then
-                      throw s!"[FALSIFIED] {f.name}({param.name} = {w.val}): arithmetic overflow in u{loop.workBits}"
-                    match loop.certify 1024 with
-                    | none => throw s!"[UNPROVED] '{f.name}': finite descent exhausted its budget or exceeded u{f.resultWidth.bits}"
-                    | some ⟨res, hValid⟩ =>
-                      let ensures := fnRetEnsures 1 f.resultWidth f.postconditions (.const 1)
+                  match hDivRec : Descent.recognizeDivisionFlow f.flow with
+                  | some (divisor, xSlot) =>
+                    if param.width.bits == f.resultWidth.bits then
+                      let ensures := fnRetEnsures 1 f.resultWidth f.postconditions (.const 0)
                       if hPosts : ensures.all (DomainVerify.provePost f.preconditions param.width.bits) = true then
-                        let nextFnEnv : FnEnv := fun name args => if name = f.name then 1 else baseFnEnv name args
-                        have hFitsNext : FnFits nextFnEnv (f.summary :: prior) := by
-                          intro s hs argVals hLen hPre
-                          rcases List.mem_cons.mp hs with rfl | hOld
-                          · dsimp [VerifiedFn.summary] at hLen ⊢
-                            have hLen1 : argVals.length = 1 := by simpa [hParams] using hLen
-                            have hPos : 0 < argVals[0]?.getD 0 := by
-                              have := provePoint_sound f.preconditions (.lt (.const 0) (.var 0))
-                                (fun i => argVals[i]?.getD 0) hGt0 hPre
-                              simpa [LawProp.Holds, LawExpr.eval] using this
-                            have hBound : argVals[0]?.getD 0 < 2 ^ param.width.bits := by
-                              have := provePoint_sound f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits)))
-                                (fun i => argVals[i]?.getD 0) hBoundPre hPre
-                              simpa [LawProp.Holds, LawExpr.eval] using this
-                            have obligations := (DomainVerify.partition_sound
-                              (width := f.resultWidth) (posts := f.postconditions)
-                              hRec hValid baseFnEnv hPosts hLen1 hPos hBound hPre).2.2.2
-                            have hResLt : 1 < 2 ^ f.resultWidth.bits :=
-                              obligations _ (List.mem_cons_self ..)
-                            refine ⟨by simp [nextFnEnv, hResLt], fun q hq => ?_⟩
-                            have hQ := obligations _ (List.mem_cons_of_mem _ (List.mem_map_of_mem hq))
-                            rw [substituteProp_holds] at hQ
-                            have hEnv : argumentsEnv (fun i => if i < 1 then LawExpr.var i else LawExpr.const 1)
-                                (fun i => argVals[i]?.getD 0) =
-                                (fun i => if i < argVals.length then argVals[i]?.getD 0 else 1) := by
-                              funext i
-                              dsimp [argumentsEnv]
-                              rw [hLen1]
-                              split <;> simp [LawExpr.eval]
-                            rw [hEnv] at hQ
-                            simpa [nextFnEnv] using hQ
-                          · have hNe : s.name ≠ f.name := fun hEq => hDup (hEq ▸ List.mem_map_of_mem hOld)
-                            simpa [nextFnEnv, hNe] using hPrior s hOld argVals hLen hPre
-                        let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs (f.summary :: prior) nextFnEnv hFitsNext rest
+                        let shape := Descent.recognizeDivisionFlow_shape hDivRec
+                        have valid : Realizes f (fun _ _ => 0) :=
+                          divisionRealizes hParams shape hGt0 hBoundPre hPosts
+                        let nextFnEnv : FnEnv := fun name args => if name = f.name then 0 else baseFnEnv name args
+                        have hFitsNext := valid.extend hPrior hDup
+                        let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs
+                          (f.summary :: prior) nextFnEnv hFitsNext rest
                         return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
-                      else throw s!"[UNPROVED] '{f.name}': postcondition could not be established from finite descent"
-                else throw s!"[UNPROVED] '{f.name}': finite descent requires bounded input precondition"
-              else throw s!"[UNPROVED] '{f.name}': finite descent requires positive input precondition"
+                      else throw s!"[UNPROVED] '{f.name}': division descent postcondition could not be established"
+                    else throw s!"[UNSUPPORTED] '{f.name}': division descent requires identical input and result widths"
+                  | none =>
+                    match hRec : Descent.recognizeFlow param.width.bits f.resultWidth.bits f.flow with
+                    | none => throw s!"[UNPROVED] '{f.name}': unmeasured while loop is not an admissible finite descent"
+                    | some (loop, _) =>
+                      if let some w := DomainVerify.falsifyFlow loop f.preconditions 1024
+                          (DomainVerify.boundaries loop.inputBits) then
+                        throw s!"[FALSIFIED] {f.name}({param.name} = {w.val}): arithmetic overflow in u{loop.workBits}"
+                      match loop.certify 1024 with
+                      | none => throw s!"[UNPROVED] '{f.name}': finite descent exhausted its budget or exceeded u{f.resultWidth.bits}"
+                      | some ⟨res, hValid⟩ =>
+                        let ensures := fnRetEnsures 1 f.resultWidth f.postconditions (.const 1)
+                        if hPosts : ensures.all (DomainVerify.provePost f.preconditions param.width.bits) = true then
+                          let nextFnEnv : FnEnv := fun name args => if name = f.name then 1 else baseFnEnv name args
+                          have hFitsNext : FnFits nextFnEnv (f.summary :: prior) := by
+                            intro s hs argVals hLen hPre
+                            rcases List.mem_cons.mp hs with rfl | hOld
+                            · dsimp [VerifiedFn.summary] at hLen ⊢
+                              have hLen1 : argVals.length = 1 := by simpa [hParams] using hLen
+                              have hPos : 0 < argVals[0]?.getD 0 := by
+                                have := provePoint_sound f.preconditions (.lt (.const 0) (.var 0))
+                                  (fun i => argVals[i]?.getD 0) hGt0 hPre
+                                simpa [LawProp.Holds, LawExpr.eval] using this
+                              have hBound : argVals[0]?.getD 0 < 2 ^ param.width.bits := by
+                                have := provePoint_sound f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits)))
+                                  (fun i => argVals[i]?.getD 0) hBoundPre hPre
+                                simpa [LawProp.Holds, LawExpr.eval] using this
+                              have obligations := (DomainVerify.partition_sound
+                                (width := f.resultWidth) (posts := f.postconditions)
+                                hRec hValid baseFnEnv hPosts hLen1 hPos hBound hPre).2.2.2
+                              have hResLt : 1 < 2 ^ f.resultWidth.bits :=
+                                obligations _ (List.mem_cons_self ..)
+                              refine ⟨by simp [nextFnEnv, hResLt], fun q hq => ?_⟩
+                              have hQ := obligations _ (List.mem_cons_of_mem _ (List.mem_map_of_mem hq))
+                              rw [substituteProp_holds] at hQ
+                              have hEnv : argumentsEnv (fun i => if i < 1 then LawExpr.var i else LawExpr.const 1)
+                                  (fun i => argVals[i]?.getD 0) =
+                                  (fun i => if i < argVals.length then argVals[i]?.getD 0 else 1) := by
+                                funext i
+                                dsimp [argumentsEnv]
+                                rw [hLen1]
+                                split <;> simp [LawExpr.eval]
+                              rw [hEnv] at hQ
+                              simpa [nextFnEnv] using hQ
+                            · have hNe : s.name ≠ f.name := fun hEq => hDup (hEq ▸ List.mem_map_of_mem hOld)
+                              simpa [nextFnEnv, hNe] using hPrior s hOld argVals hLen hPre
+                          let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs (f.summary :: prior) nextFnEnv hFitsNext rest
+                          return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
+                        else throw s!"[UNPROVED] '{f.name}': postcondition could not be established from finite descent"
+                  else throw s!"[UNPROVED] '{f.name}': finite descent requires bounded input precondition"
+                else throw s!"[UNPROVED] '{f.name}': finite descent requires positive input precondition"
             | _ => throw s!"[UNPROVED] '{f.name}': unmeasured while loop requires single parameter"
         else throw s!"function '{f.name}' mutates parameter slots"
       | some m =>
@@ -1013,12 +1070,29 @@ private def parityLoopSource (odd : String) : String :=
    }
    fn main() -> u8 { let y = descend(56); assert { always y == 1 } 0 }"
 
+private def divisionLoopSource (divisor : String) : String :=
+  "fn descend(n: u8) -> u8 law { when n > 0 always result == 0 } {
+     let mut x = n;
+     while x != 0 { x = x / " ++ divisor ++ "; }
+     x
+   }
+   fn main() -> u8 { let y = descend(255); assert { always y == 0 } 0 }"
+
 #guard !admitsSingleModule "fn narrow(n: u16) -> u8 { n as u8 }"
 #guard admitsSingleModule "fn narrow(n: u16) -> u8 law { when n < 256 always result == 0 } { let x = n as u8; 0 }"
 #guard admitsSingleModule "fn id(n: u8) -> u8 law { always result == n } { n }"
 #guard !admitsSingleModule "fn id(n: u8) -> u8 law { always result == 0 } { n }"
 #guard admitsSingleModule (parityLoopSource "3 * x + 1")
 #guard !admitsSingleModule (parityLoopSource "1 * x + 0")
+#guard admitsSingleModule (divisionLoopSource "3")
+#guard !admitsSingleModule (divisionLoopSource "1")
+#guard !admitsSingleModule (divisionLoopSource "0")
+#guard !admitsSingleModule "fn descend(n: u8) -> u8 law { always result == 0 } { let mut x = n; while x != 0 { x = x / 3; } x } fn main() -> u8 { 0 }"
+#guard !admitsSingleModule "fn descend(n: i8) -> i8 law { when n > 0 always result == 0 } { let mut x = n; while x != 0 { x = x / 3; } x } fn main() -> u8 { 0 }"
+#guard !admitsSingleModule "fn descend(n: u8) -> u8 law { when n > 0 always result == 0 } { let mut x = n; while x > 0 { x = x / 3; } x } fn main() -> u8 { 0 }"
+#guard !admitsSingleModule "fn descend(n: u8) -> u8 law { when n > 0 always result == 0 } { let mut x = n; while x != 0 { x = x / 3; } 1 } fn main() -> u8 { 0 }"
+#guard !admitsSingleModule "fn descend(n: u8) -> u8 law { when n > 0 always result == 0 } { let mut x = n; while x != 0 invariant { always x >= 0 } { x = x / 3; } x } fn main() -> u8 { 0 }"
+#guard !admitsSingleModule "fn descend(n: u8) -> u16 law { when n > 0 always result == 0 } { let mut x = n; while x != 0 { x = x / 3; } x } fn main() -> u8 { 0 }"
 #guard !admitsSingleModule "fn main(n: u8) -> u8 { while n != 1 {} n }"
 
 end Aethel.PointPackage

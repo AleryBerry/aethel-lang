@@ -3438,7 +3438,7 @@ inductive ByteContracts (allocOf : Nat → Option CollectionArrayAlloc)
         (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
           hDec hYes hNo hNext)
   | obligations {retEnsures facts goals next out}
-      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hGoals : ∀ g ∈ goals, ArrFactsEntails facts g}
       {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
       (hNextByte : ByteContracts allocOf widths hNext) :
       ByteContracts allocOf widths
@@ -3794,7 +3794,7 @@ theorem byteContracts_preserves {allocOf : Nat → Option CollectionArrayAlloc}
         simpa [ArrFlow.runAux] using hrun
       exact ih fuel st s st' result (fun f hf => by
         rcases List.mem_append.mp hf with h1 | h2
-        · exact proveArrPoint_sound facts f st (hGoals f h1) hvalid
+        · exact hGoals f h1 st hvalid
         · exact hvalid f h2) htyped hrep hready hrun1
   | @assert retEnsures facts goals next out hGoals hNext hNextByte ih =>
       intro fuel st s st' result hvalid htyped hrep hready hrun

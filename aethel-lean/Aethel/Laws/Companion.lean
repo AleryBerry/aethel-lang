@@ -3,6 +3,7 @@ import Aethel.Laws.CompanionGoals
 
 namespace Aethel.PointPackage
 open PointLaws LawAutoProver
+open Aethel.PointCollections
 
 structure NamedGoal where
   name : String
@@ -38,6 +39,38 @@ private def propSource : LawProp → String
   | .and p q => s!"Aethel.LawAutoProver.LawProp.and ({propSource p}) ({propSource q})"
   | .or p q => s!"Aethel.LawAutoProver.LawProp.or ({propSource p}) ({propSource q})"
   | .imp p q => s!"Aethel.LawAutoProver.LawProp.imp ({propSource p}) ({propSource q})"
+
+mutual
+private partial def arrTermSource : ArrTerm → String
+  | .var id => s!"Aethel.PointCollections.ArrTerm.var {id}"
+  | .store base idx val => s!"Aethel.PointCollections.ArrTerm.store ({arrTermSource base}) ({arrExprSource idx}) ({arrExprSource val})"
+  | .swapTerm base i j => s!"Aethel.PointCollections.ArrTerm.swapTerm ({arrTermSource base}) ({arrExprSource i}) ({arrExprSource j})"
+
+private partial def arrExprSource : ArrExpr → String
+  | .var id => s!"Aethel.PointCollections.ArrExpr.var {id}"
+  | .const n => s!"Aethel.PointCollections.ArrExpr.const {n}"
+  | .arrLen arr => s!"Aethel.PointCollections.ArrExpr.arrLen {arr}"
+  | .select arr idx => s!"Aethel.PointCollections.ArrExpr.select ({arrTermSource arr}) ({arrExprSource idx})"
+  | .add a b => s!"Aethel.PointCollections.ArrExpr.add ({arrExprSource a}) ({arrExprSource b})"
+  | .sub a b => s!"Aethel.PointCollections.ArrExpr.sub ({arrExprSource a}) ({arrExprSource b})"
+  | .mulConst c e => s!"Aethel.PointCollections.ArrExpr.mulConst {c} ({arrExprSource e})"
+  | .min a b => s!"Aethel.PointCollections.ArrExpr.min ({arrExprSource a}) ({arrExprSource b})"
+  | .max a b => s!"Aethel.PointCollections.ArrExpr.max ({arrExprSource a}) ({arrExprSource b})"
+end
+
+private partial def arrPropSource : ArrProp → String
+  | .tt => "Aethel.PointCollections.ArrProp.tt"
+  | .ff => "Aethel.PointCollections.ArrProp.ff"
+  | .eq a b => s!"Aethel.PointCollections.ArrProp.eq ({arrExprSource a}) ({arrExprSource b})"
+  | .ne a b => s!"Aethel.PointCollections.ArrProp.ne ({arrExprSource a}) ({arrExprSource b})"
+  | .le a b => s!"Aethel.PointCollections.ArrProp.le ({arrExprSource a}) ({arrExprSource b})"
+  | .lt a b => s!"Aethel.PointCollections.ArrProp.lt ({arrExprSource a}) ({arrExprSource b})"
+  | .not p => s!"Aethel.PointCollections.ArrProp.not ({arrPropSource p})"
+  | .and p q => s!"Aethel.PointCollections.ArrProp.and ({arrPropSource p}) ({arrPropSource q})"
+  | .or p q => s!"Aethel.PointCollections.ArrProp.or ({arrPropSource p}) ({arrPropSource q})"
+  | .imp p q => s!"Aethel.PointCollections.ArrProp.imp ({arrPropSource p}) ({arrPropSource q})"
+  | .forallRange k lo hi body => s!"Aethel.PointCollections.ArrProp.forallRange {k} ({arrExprSource lo}) ({arrExprSource hi}) ({arrPropSource body})"
+  | .perm a b => s!"Aethel.PointCollections.ArrProp.perm {a} {b}"
 
 private def declarationSource (law : Declaration) : String :=
   let premises := String.intercalate ", " (law.premises.map propSource)
@@ -90,14 +123,16 @@ private def bound (pkg : CheckedSnapshot) (statement : String) : String :=
   s!"Aethel.PointPackage.FromSnapshot {reprStr (snapshotKey pkg)} ({statement})"
 
 private def collectGoals (pkg : CheckedSnapshot) (all : Bool) :
-    Except String (List NamedGoal × ScalarGoals) := do
+    Except String (List NamedGoal × ScalarGoals × List ArrGoal) := do
   let laws ← namedGoals pkg
   let scalar ← if isCollectionSource pkg then pure {} else scalarGoals pkg all
-  return (if all then laws else laws.filter fun g => (discharge [] g.widths g.clause).isNone, scalar)
+  let arrays ← if isCollectionSource pkg then collectionGoals pkg all else pure []
+  return (if all then laws else laws.filter fun g => (discharge [] g.widths g.clause).isNone,
+    scalar, arrays)
 
 /-- Emission and driver construction independently elaborate the snapshot. -/
 private def renderGoals (pkg : CheckedSnapshot) (all : Bool) : Except String String := do
-  let (laws, scalar) ← collectGoals pkg all
+  let (laws, scalar, arrays) ← collectGoals pkg all
   let mut code := "import Aethel.Laws.Companion\nimport Lean.Elab.Command\nimport Lean.Util.CollectAxioms\n\n"
   for g in laws do
     let ty := bound pkg s!"Aethel.PointLaws.Declaration.Valid ({declarationSource g.clause})"
@@ -113,6 +148,13 @@ private def renderGoals (pkg : CheckedSnapshot) (all : Bool) : Except String Str
         "  simp [Aethel.PointPackage.LawGoal.Valid, Aethel.LawAutoProver.LawProp.Holds, " ++
         "Aethel.LawAutoProver.LawExpr.eval] <;> omega"
     code := code ++ s!"theorem {g.name} : {ty} := by\n  constructor\n{tactic}\n\n"
+  for g in arrays do
+    let facts := String.intercalate ", " (g.context.map arrPropSource)
+    let goal := s!"Aethel.PointPackage.ArrGoal.mk {reprStr g.name} [{facts}] ({arrPropSource g.conclusion})"
+    let ty := bound pkg s!"Aethel.PointPackage.ArrGoal.Valid ({goal})"
+    code := code ++ s!"theorem {g.name} : {ty} := by\n  constructor\n" ++
+      "  simp [Aethel.PointPackage.ArrGoal.Valid, Aethel.PointCollections.ArrProp.Holds, " ++
+      "Aethel.PointCollections.ArrExpr.eval] <;> omega\n\n"
   for (label, f) in scalar.functions do
     let ty := bound pkg s!"Aethel.PointPackage.Realizes ({functionSource f}) {label}_result"
     code := code ++ "-- Supply an executable result witness and prove that the exact body returns it.\n" ++
@@ -132,16 +174,17 @@ def companionMain (expected : String) (evidence : PackageEvidence) (args : List 
     unless snapshotKey pkg == expected do throw "companion source snapshot changed"
     let pkg := { pkg with evidence := evidence.lawEvidence }
     let proofs := evidence.scalar
+    let arrEvidence := evidence.arrProvider
     checkNamedGoals pkg
     match mode, candidate with
-    | "verify", none => return "[PROVED] " ++ (← admitAnyProofSource pkg proofs)
-    | "emit", none => emitAnyProofMIR pkg true proofs
-    | "lib", some mir => checkAndLowerAnyProofMIR pkg mir true true proofs
-    | "lib-raw", some mir => checkAndLowerAnyProofMIR pkg mir false true proofs
-    | "lower-raw", some mir => checkAndLowerAnyProofMIR pkg mir false false proofs
-    | "lower", some mir => checkAndLowerAnyProofMIR pkg mir true false proofs
+    | "verify", none => return "[PROVED] " ++ (← admitAnyProofSource pkg proofs arrEvidence)
+    | "emit", none => emitAnyProofMIR pkg true proofs arrEvidence
+    | "lib", some mir => checkAndLowerAnyProofMIR pkg mir true true proofs arrEvidence
+    | "lib-raw", some mir => checkAndLowerAnyProofMIR pkg mir false true proofs arrEvidence
+    | "lower-raw", some mir => checkAndLowerAnyProofMIR pkg mir false false proofs arrEvidence
+    | "lower", some mir => checkAndLowerAnyProofMIR pkg mir true false proofs arrEvidence
     | "lower", none =>
-      checkAndLowerAnyProofMIR pkg (← emitAnyProofMIR pkg true proofs) true false proofs
+      checkAndLowerAnyProofMIR pkg (← emitAnyProofMIR pkg true proofs arrEvidence) true false proofs arrEvidence
     | _, _ => throw "invalid companion invocation"
   match result with
   | .error msg => IO.eprintln msg; return 1
@@ -159,11 +202,12 @@ private def checkedTerm (pkg : CheckedSnapshot) (name ty : String) : String :=
   audit s!"checked_{name}"
 
 def proofDriver (pkg : CheckedSnapshot) : Except String String := do
-  let (laws, scalar) ← collectGoals pkg false
+  let (laws, scalar, arrays) ← collectGoals pkg false
   let mut code := "\n"
   let mut items := #[]
   let mut sites := #[]
   let mut total := #[]
+  let mut arrSites := #[]
   for g in laws do
     let clause := declarationSource g.clause
     code := code ++ checkedTerm pkg g.name s!"Aethel.PointLaws.Declaration.Valid ({clause})"
@@ -172,6 +216,11 @@ def proofDriver (pkg : CheckedSnapshot) : Except String String := do
     let site := siteSource g
     code := code ++ checkedTerm pkg g.name s!"Aethel.PointPackage.LawGoal.Valid ({site})"
     sites := sites.push s!"⟨{site}, checked_{g.name}⟩"
+  for g in arrays do
+    let facts := String.intercalate ", " (g.context.map arrPropSource)
+    let goal := s!"Aethel.PointPackage.ArrGoal.mk {reprStr g.name} [{facts}] ({arrPropSource g.conclusion})"
+    code := code ++ checkedTerm pkg g.name s!"Aethel.PointPackage.ArrGoal.Valid ({goal})"
+    arrSites := arrSites.push s!"⟨{goal}, checked_{g.name}⟩"
   for (label, f) in scalar.functions do
     let fn := functionSource f
     code := code ++ audit s!"{label}_result" ++ checkedTerm pkg s!"{label}_total"
@@ -181,6 +230,7 @@ def proofDriver (pkg : CheckedSnapshot) : Except String String := do
     " { Aethel.PointPackage.PackageEvidence.empty with\n  lawEvidence := [" ++
     String.intercalate ",\n" items.toList ++ "]\n  lawGoalEvidence := [" ++
     String.intercalate ",\n" sites.toList ++ "]\n  totalEvidence := [" ++
-    String.intercalate ",\n" total.toList ++ "] }\n"
+    String.intercalate ",\n" total.toList ++ "]\n  arrGoalEvidence := [" ++
+    String.intercalate ",\n" arrSites.toList ++ "] }\n"
 
 end Aethel.PointPackage

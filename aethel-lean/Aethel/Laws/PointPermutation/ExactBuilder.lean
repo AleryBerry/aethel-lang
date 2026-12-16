@@ -446,7 +446,7 @@ inductive ByteEvidence (bound : Nat) (certs : List ArrFunctionCertificate)
         (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
           hDec hYes hNo hNext)
   | obligations {retEnsures facts goals next out}
-      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hGoals : ∀ g ∈ goals, ArrFactsEntails facts g}
       {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
       (hNextE : ByteEvidence bound certs widths hNext) :
       ByteEvidence bound certs widths

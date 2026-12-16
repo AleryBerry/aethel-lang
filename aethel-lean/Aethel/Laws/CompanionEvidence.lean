@@ -79,6 +79,15 @@ def PackageEvidence.empty : PackageEvidence :=
 def PackageEvidence.scalar (proofs : PackageEvidence) : ScalarEvidence :=
   ⟨proofs.lawGoalEvidence, proofs.totalEvidence⟩
 
+/-- Adapt the generated, exact-context array goals to the return-site provider
+    used by independent ArrFlow admission. The label is diagnostic only. -/
+def PackageEvidence.arrProvider (proofs : PackageEvidence) : ArrEvidenceProvider :=
+  fun facts goal =>
+    let requested : ArrGoal := ⟨"", facts, goal⟩
+    match ArrGoal.discharge requested proofs.arrGoalEvidence with
+    | some evidence => some ⟨evidence.down⟩
+    | none => none
+
 def admitProofSourceWithEvidence (package : CheckedSnapshot) (proofs : PackageEvidence) :=
   admitProofSource { package with evidence := proofs.lawEvidence } proofs.scalar
 

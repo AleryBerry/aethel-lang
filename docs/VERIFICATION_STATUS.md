@@ -212,18 +212,19 @@ including inside helpers. Deriving these premises for every parsed program
 remains open. These theorems alone establish neither physical memory safety
 nor native correspondence.
 
-Collection return postconditions can now carry semantic entailment evidence
-through `ArrAccepted`. The built-in path still uses `proveArrPoint` and its
-soundness theorem. A companion may provide a kernel-checked proof that the
-current `ArrProp` facts entail a return goal; collection admission threads
-that evidence through the same acceptance derivation, and the companion binds
-its submitted goals to the checked source snapshot. Source-only admission
-continues to use the built-in prover. This extension supplies semantic
-evidence for return posts only; it does not provide external proofs for loop
-invariants, bounds obligations, or arbitrary `ArrProp` checks, and it does
-not strengthen the execution or machine-code theorems above.
+Collection admission accepts kernel-checked semantic entailments for return
+postconditions and generated obligations immediately before a return. The
+built-in path still uses `proveArrPoint` and its soundness theorem. The
+companion re-elaborates the checked source snapshot, emits each exact fact
+context and conclusion, and admission matches both before using the evidence.
+The source-only path continues to use the built-in prover. This does not
+provide external evidence for loop invariants, ordinary bounds obligations,
+or arbitrary `ArrProp` checks, and it does not strengthen the execution or
+machine-code theorems above. `Aethel.Tests.CompanionReturnTests` checks a
+universal return postcondition, rejection without companion evidence, and
+rejection of mismatched evidence.
 
-The current `bash scripts/verify.sh` run audited 240 Lean files and 1,536
+The current `bash scripts/verify.sh` run audited 247 Lean files and 1,558
 declarations. Source verification passed 164 accepted and 150 rejected
 fixtures. The dependency audit includes the abstract `StoreSpec` laws,
 selected pool and entity counterexamples, the point-law proofs and linked

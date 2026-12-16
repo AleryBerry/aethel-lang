@@ -512,17 +512,19 @@ def isCollectionSource (package : CheckedSnapshot) : Bool :=
     | .sym "[" | .ident "swap" | .ident "perm" | .ident "forall" => true
     | _ => false
 
-def admitAnyProofSource (package : CheckedSnapshot) (proofs : ScalarEvidence := {}) : Except String String := do
+def admitAnyProofSource (package : CheckedSnapshot) (proofs : ScalarEvidence := {})
+    (arrEvidence : ArrEvidenceProvider := fun _ _ => none) : Except String String := do
   if isCollectionSource package then
-    let admitted ← admitCollectionProofSource package
+    let admitted ← admitCollectionProofSourceWithEvidence package arrEvidence
     return admitted.function.name
   else
     let admitted ← admitProofSource package proofs
     return admitted.function.name
 
-def emitAnyProofMIR (package : CheckedSnapshot) (_foldLaws : Bool := true) (proofs : ScalarEvidence := {}) : Except String String := do
+def emitAnyProofMIR (package : CheckedSnapshot) (_foldLaws : Bool := true) (proofs : ScalarEvidence := {})
+    (arrEvidence : ArrEvidenceProvider := fun _ _ => none) : Except String String := do
   if isCollectionSource package then
-    let admitted ← admitCollectionProofSource package
+    let admitted ← admitCollectionProofSourceWithEvidence package arrEvidence
     return (collectionMir admitted).compress
   else
     let admitted ← admitProofSource package proofs
@@ -552,9 +554,10 @@ private def lowerCollectionFn (fn : ArrFn) (libMode : Bool) : Except String Stri
     s!"    return @as(u{fn.resultBits}, @intCast(value));\n" ++ "}\n"
 
 def checkAndLowerAnyProofMIR (package : CheckedSnapshot) (candidate : String)
-    (foldLaws : Bool := true) (libMode : Bool := false) (proofs : ScalarEvidence := {}) : Except String String := do
+    (foldLaws : Bool := true) (libMode : Bool := false) (proofs : ScalarEvidence := {})
+    (arrEvidence : ArrEvidenceProvider := fun _ _ => none) : Except String String := do
   if isCollectionSource package then
-    let admitted ← admitCollectionProofSource package
+    let admitted ← admitCollectionProofSourceWithEvidence package arrEvidence
     match Json.parse candidate with
     | .error msg => throw s!"invalid proof MIR: {msg}"
     | .ok parsed =>

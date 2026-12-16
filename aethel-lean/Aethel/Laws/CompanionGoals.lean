@@ -1,7 +1,9 @@
 import Aethel.Laws.CompanionEvidence
+import Aethel.Laws.PointMIR
 
 namespace Aethel.PointPackage
 open PointLaws LawAutoProver
+open Aethel.PointCollections
 
 private abbrev Collect := StateT (Array LawGoal) (Except String)
 
@@ -87,6 +89,109 @@ private def siteGoals (pkg : CheckedSnapshot) (label : String) (prior : List Cal
   return sites.toList.zipIdx.filterMap fun (g, i) =>
     if all || !provePoint g.context g.conclusion then some {g with name := s!"{label}_site_{i}"}
     else none
+
+private abbrev ArrCollect := StateT (Array ArrGoal) (Except String)
+
+/-- Collect return and return-tail obligations from the parsed array flow.
+    Admission reconstructs the flow and only accepts a proof matching the
+    exact context and conclusion at the obligation site. -/
+private partial def collectArrReturns : String → List ArrProp → List ArrProp → ArrFlow → ArrCollect Unit
+  | label, ensures, facts, flow => do
+  match flow with
+  | .ret _ => do
+      for (goal, i) in ensures.zipIdx do
+        modify (·.push ⟨s!"{label}_return_{i}", facts, goal⟩)
+  | .cont | .unreachable => pure ()
+  | .bind id value next =>
+      let facts' := (if value.avoidsVar id then [.eq (.var id) value] else []) ++
+        filterArrAvoidsVars [id] facts
+      collectArrReturns label ensures facts' next
+  | .obligations goals next =>
+      do
+        for (goal, i) in goals.zipIdx do
+          modify (·.push ⟨s!"{label}_obligation_{i}", facts, goal⟩)
+        collectArrReturns (label ++ "_obligation") ensures (goals ++ facts) next
+  | .assert clauses next =>
+      collectArrReturns label ensures (clauses ++ facts) next
+  | .branch guard yes no => do
+      collectArrReturns (label ++ "_yes") ensures (guard :: facts) yes
+      collectArrReturns (label ++ "_no") ensures (.not guard :: facts) no
+  | .ifJoin guard yes no next => do
+      collectArrReturns (label ++ "_yes") ensures (guard :: facts) yes
+      collectArrReturns (label ++ "_no") ensures (.not guard :: facts) no
+      collectArrReturns label ensures facts next
+  | .arrayInit arrId elems next =>
+      let facts' := .eq (.arrLen arrId) (.const elems.length) ::
+        (elems.zipIdx.map fun (e, i) => ArrProp.eq (.select (.var arrId) (.const i)) e) ++
+        filterArrAvoidsArrs [arrId] facts
+      collectArrReturns label ensures facts' next
+  | .arrayRead dstId arrId idx next =>
+      let facts' := (if idx.avoidsVar dstId then [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+        filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)
+      collectArrReturns label ensures facts' next
+  | .arrayWrite dstArrId srcArrId idx val next =>
+      let facts' := .eq (.arrLen dstArrId) (.arrLen srcArrId) ::
+        .eq (.select (.var dstArrId) idx) val ::
+        disjointWriteFacts dstArrId srcArrId idx facts ++
+        writePreservesForall dstArrId srcArrId idx facts ++
+        filterArrAvoidsArrs [dstArrId] (.lt idx (.arrLen srcArrId) :: facts)
+      collectArrReturns label ensures facts' next
+  | .arraySwap dstArrId srcArrId i j next =>
+      let facts' := .perm dstArrId srcArrId :: .eq (.arrLen dstArrId) (.arrLen srcArrId) ::
+        .eq (.select (.var dstArrId) i) (.select (.var srcArrId) j) ::
+        .eq (.select (.var dstArrId) j) (.select (.var srcArrId) i) ::
+        disjointSwapFacts dstArrId srcArrId i j facts ++
+        filterArrAvoidsArrs [dstArrId] (.lt i (.arrLen srcArrId) :: .lt j (.arrLen srcArrId) :: facts)
+      collectArrReturns label ensures facts' next
+  | .arrayCopy dstArrId srcArrId next =>
+      let fr := filterArrAvoidsArrs [dstArrId] facts
+      let facts' := .perm dstArrId srcArrId :: .eq (.arrLen dstArrId) (.arrLen srcArrId) ::
+        fr.map (substArrId srcArrId dstArrId) ++ fr
+      collectArrReturns label ensures facts' next
+  | .call _ scalarArgs arrayArgs resultId outputs _ posts body next =>
+      let frameVars := resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)
+      let frameArrs := arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst
+      let frameFacts := filterArrAvoidsArrs frameArrs (filterArrAvoidsVars frameVars facts)
+      collectArrReturns label ensures (posts ++ frameFacts) next
+  | .whileLoop guard invs _ body updates arrUpdates next => do
+      let modVars := body.assignedVars ++ updates.map Prod.fst
+      let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
+      let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
+      collectArrReturns (label ++ "_loop") ensures
+        (guard :: invs ++ frameFacts) body
+      collectArrReturns label ensures (.not guard :: invs ++ frameFacts) next
+  | .forRange idx lo hi invs body updates arrUpdates next => do
+      let modVars := idx :: (body.assignedVars ++ updates.map Prod.fst)
+      let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
+      let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
+      collectArrReturns (label ++ "_loop") ensures
+        (.lt (.var idx) hi :: .le lo (.var idx) :: invs ++ frameFacts) body
+      collectArrReturns label ensures (.eq (.var idx) hi :: invs ++ frameFacts) next
+
+def collectionGoals (pkg : CheckedSnapshot) (all : Bool) :
+    Except String (List ArrGoal) := do
+  let entrySrc := match pkg.snapshot.modules.find? (·.key == pkg.snapshot.entry) with
+    | some m => m.source
+    | none => ""
+  let fns ← CollSource.parseFunctions (CollSource.tokenize entrySrc)
+  if fns.isEmpty then throw "no functions found in collection proof source"
+  let widthArtifact ← CollSource.mergeArrFnWidths fns
+  if !fns.all (CollSource.widthMetadataSupported widthArtifact) then
+    throw "unknown or incompatible function width metadata"
+  let mut raw : Array ArrGoal := #[]
+  for (f, idx) in fns.zipIdx do
+    let scalarParams := f.params.filter (!·.isArray)
+    let paramBounds := scalarParams.map fun p =>
+      ArrProp.lt (.var p.id) (.const (2 ^ p.bits))
+    let arrayLengthPosts := (f.params.filter (fun p => p.isArray && p.isMut)).map fun p =>
+      let finalId := ((f.arrayParamResults.find? (·.1 == p.id)).map Prod.snd).getD p.id
+      ArrProp.eq (.arrLen finalId) (.arrLen p.id)
+    let ensures := f.postconditions ++ arrayLengthPosts ++
+      [.lt (.var f.resultId) (.const (2 ^ f.resultBits))]
+    let label := s!"arr_fn_{idx}_{f.name}"
+    let (_, found) ← (collectArrReturns label ensures (paramBounds ++ f.preconditions) f.flow).run #[]
+    raw := raw ++ found
+  return raw.toList.filter fun goal => all || !proveArrPoint goal.context goal.conclusion
 
 def scalarGoals (pkg : CheckedSnapshot) (all : Bool) : Except String ScalarGoals := do
   let (entry, fns) ← elaborateModule pkg

@@ -1874,6 +1874,13 @@ inductive ArrFlow where
       (preconditions postconditions : List ArrProp) (body : ArrFlow) (next : ArrFlow)
   deriving DecidableEq
 
+/-- Source-generated return obligations may be wrapped in result binding and
+    width-obligation nodes before the actual return. -/
+def ArrFlow.isReturnTail : ArrFlow → Bool
+  | .ret _ => true
+  | .bind _ _ next | .obligations _ next => next.isReturnTail
+  | _ => false
+
 def ArrFlow.returnExprs : ArrFlow → List ArrExpr
   | .ret value => [value]
   | .cont | .unreachable => []
@@ -4259,7 +4266,7 @@ inductive ArrAccepted (retEnsures : ArrExpr → List ArrProp) :
       (hNext : ArrAccepted retEnsures (joinArrFacts facts yes no outY outN) next out) :
       ArrAccepted retEnsures facts (.ifJoin guard yes no next) out
   | obligations {facts : List ArrProp} {goals : List ArrProp} {next : ArrFlow} {out : Option (List ArrProp)}
-      (hGoals : ∀ g ∈ goals, proveArrPoint facts g = true)
+      (hGoals : ∀ g ∈ goals, ArrFactsEntails facts g)
       (hNext : ArrAccepted retEnsures (goals ++ facts) next out) :
       ArrAccepted retEnsures facts (.obligations goals next) out
   | assert {facts : List ArrProp} {clauses : List ArrProp} {next : ArrFlow} {out : Option (List ArrProp)}
@@ -4438,7 +4445,7 @@ inductive ArrAccepted.LocalWidthContracts (widths : ArrWidthCtx) :
         (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
           hDec hYes hNo hNext)
   | obligations {retEnsures facts goals next out}
-      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hGoals : ∀ g ∈ goals, ArrFactsEntails facts g}
       {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
       (hNextWidth : LocalWidthContracts widths hNext) :
       LocalWidthContracts widths
@@ -4661,7 +4668,7 @@ inductive ArrAccepted.WidthMetadata (widths : ArrWidthCtx) :
         (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
           hDec hYes hNo hNext)
   | obligations {retEnsures facts goals next out}
-      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hGoals : ∀ g ∈ goals, ArrFactsEntails facts g}
       {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
       (hNextMeta : WidthMetadata widths hNext) :
       WidthMetadata widths
@@ -5315,11 +5322,14 @@ def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
       else throw "for loop index cannot be in updates"
     else throw "for loop index cannot be reassigned in body"
   | .obligations goals next =>
-    if hGoals : goals.all (proveArrPoint facts) = true then do
+    let provider := if next.isReturnTail then retEvidence else fun _ _ => none
+    match hGoals : collectArrReturnEvidence provider facts goals with
+    | some evidence => do
       let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (goals ++ facts)
-      return ⟨out, .obligations (fun g hg => List.all_eq_true.mp hGoals g hg) evNext⟩
-    else
-      let failed := goals.find? (fun g => !proveArrPoint facts g) |>.getD .tt
+      return ⟨out, .obligations evidence.entails evNext⟩
+    | none =>
+      let failed := goals.find? (fun g =>
+        !(proveArrPoint facts g || (next.isReturnTail && (retEvidence facts g).isSome))) |>.getD .tt
       throw (s!"unproved obligation: {debugArrProp failed}" ++
         findArrCounterexample paramNames paramWidths facts failed)
   | .assert clauses next =>
@@ -6590,7 +6600,7 @@ theorem ArrAccepted.safe_and_cont
   | obligations hGoals hNext ih =>
     exact ih fuel st (fun f hf => by
       rcases List.mem_append.mp hf with h1 | h2
-      · exact proveArrPoint_sound _ _ st (hGoals f h1) hValid
+      · exact hGoals f h1 st hValid
       · exact hValid f h2)
   | assert hClauses hNext ih =>
     exact ih fuel st (fun f hf => by
@@ -6898,7 +6908,7 @@ theorem ArrAccepted.wellTyped_preservation_in_width_safety_flow
         have hValidNext : ∀ f ∈ goals ++ facts, f.Holds st := by
           intro f hf
           rcases List.mem_append.mp hf with hG | hF
-          · exact proveArrPoint_sound facts f st (hGoals f hG) hValid
+          · exact hGoals f hG st hValid
           · exact hValid f hF
         have hRunNext : next.runAux fuel st = some (st', result) := by
           simpa [ArrFlow.runAux] using hRun
@@ -7698,7 +7708,7 @@ inductive ArrAccepted.WidthContracts (widths : ArrWidthCtx) :
         (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
           hDec hYes hNo hNext)
   | obligations {retEnsures facts goals next out}
-      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hGoals : ∀ g ∈ goals, ArrFactsEntails facts g}
       {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
       (hNextWidth : WidthContracts widths hNext) :
       WidthContracts widths
@@ -8044,7 +8054,7 @@ theorem ArrFlow.runAux_preserves_wellTyped_of_derivation
       have hValidNext : ∀ f ∈ goals ++ facts, f.Holds st := by
         intro f hf
         rcases List.mem_append.mp hf with hG | hF
-        · exact proveArrPoint_sound facts f st (hGoals f hG) hValid
+        · exact hGoals f hG st hValid
         · exact hValid f hF
       have hRunNext : next.runAux fuel st = some (st', result) := by
         simpa [ArrFlow.runAux] using hRun
@@ -10061,7 +10071,7 @@ theorem ArrAccepted.return_posts
     have hNextValid : ∀ f ∈ goals ++ facts, f.Holds st := by
       intro f hf
       rcases List.mem_append.mp hf with hG | hF
-      · exact proveArrPoint_sound _ _ st (hGoals f hG) hValid
+      · exact hGoals f hG st hValid
       · exact hValid f hF
     have hRunNext : next.runAux fuel st = some (st', some result) := by
       simpa [ArrFlow.runAux] using hRun

@@ -5,7 +5,8 @@ namespace Aethel.PointCollections
 
 open LawAutoProver PointLaws CacheLayout Core
 
-def admitCollectionProofSource (package : PointPackage.CheckedSnapshot) :
+def admitCollectionProofSourceWithEvidence (package : PointPackage.CheckedSnapshot)
+    (retEvidence : ArrEvidenceProvider) :
     Except String (AdmittedCollection package) := do
   let entrySrc := match package.snapshot.modules.find? (·.key == package.snapshot.entry) with
     | some m => m.source
@@ -32,7 +33,8 @@ def admitCollectionProofSource (package : PointPackage.CheckedSnapshot) :
         [.lt (.var f.resultId) (.const (2 ^ f.resultBits))]
       let retEnsures := fun (_ : ArrExpr) => contractPosts
       let facts := paramBounds ++ f.preconditions
-      let ⟨out, accepted⟩ ← f.flow.checkBlockWith certs paramNames paramWidths retEnsures facts
+      let ⟨out, accepted⟩ ← f.flow.checkBlockWithEvidence certs paramNames paramWidths
+        retEnsures retEvidence facts
       match hOut : out with
       | some _ => throw s!"function '{f.name}' may continue without returning"
       | none =>
@@ -69,6 +71,12 @@ def admitCollectionProofSource (package : PointPackage.CheckedSnapshot) :
             accepted'.return_posts fuel st st' result hValid hRun, widthMeta⟩]
     let mainFn := (fns.find? (·.name == "main")).getD headFn
     return ⟨mainFn, fns, widthArtifact, certs⟩
+
+/-- Source-only collection admission keeps the historical behavior: only the
+    built-in prover can discharge return postconditions. -/
+def admitCollectionProofSource (package : PointPackage.CheckedSnapshot) :
+    Except String (AdmittedCollection package) :=
+  admitCollectionProofSourceWithEvidence package (fun _ _ => none)
 
 /-! ## Task 3 fix round 1: admission-level tests
 

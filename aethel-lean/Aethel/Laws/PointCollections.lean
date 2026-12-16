@@ -2981,6 +2981,39 @@ theorem arrBounds_refines_byteCollection {facts : List ArrProp} {idx : ArrExpr} 
 
 /-! ### Decidable Guards, Framing, and Proof-Carrying `ArrAccepted` -/
 
+/-! `ArrAccepted` return nodes carry semantic entailment evidence directly. -/
+def ArrFactsEntails (facts : List ArrProp) (goal : ArrProp) : Prop :=
+  ∀ st, (∀ f ∈ facts, f.Holds st) → goal.Holds st
+
+/-- Optional semantic evidence supplied by an enclosing companion driver. -/
+structure ArrSemanticEvidence (facts : List ArrProp) (goal : ArrProp) : Type where
+  entails : ArrFactsEntails facts goal
+
+structure ArrSemanticPostEvidence (facts : List ArrProp) (goals : List ArrProp) : Type where
+  entails : ∀ g ∈ goals, ArrFactsEntails facts g
+
+abbrev ArrEvidenceProvider :=
+  (facts : List ArrProp) → (goal : ArrProp) → Option (ArrSemanticEvidence facts goal)
+
+private def collectArrReturnEvidence (provider : ArrEvidenceProvider)
+    (facts : List ArrProp) : (goals : List ArrProp) →
+      Option (ArrSemanticPostEvidence facts goals)
+  | [] => some ⟨by intro g hg; simp at hg⟩
+  | goal :: goals =>
+    let head : Option (ArrSemanticEvidence facts goal) :=
+      if hAuto : proveArrPoint facts goal = true then
+        some ⟨fun st hValid => proveArrPoint_sound facts goal st hAuto hValid⟩
+      else provider facts goal
+    match head, collectArrReturnEvidence provider facts goals with
+    | some hGoal, some hGoals =>
+      some ⟨by
+        intro g hg
+        rcases List.mem_cons.mp hg with hHead | hTail
+        · cases hHead
+          exact hGoal.entails
+        · exact hGoals.entails g hTail⟩
+    | _, _ => none
+
 def ArrProp.isDecidable : ArrProp → Bool
   | .tt | .ff | .eq _ _ | .ne _ _ | .le _ _ | .lt _ _ => true
   | .not a => a.isDecidable
@@ -4201,7 +4234,7 @@ theorem substArrPropVar_holds_safe (k : Nat) (rep : ArrExpr) (p : ArrProp) (env 
 inductive ArrAccepted (retEnsures : ArrExpr → List ArrProp) :
     List ArrProp → ArrFlow → Option (List ArrProp) → Prop where
   | ret {facts : List ArrProp} {value : ArrExpr}
-      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      (hRet : ∀ g ∈ retEnsures value, ArrFactsEntails facts g) :
       ArrAccepted retEnsures facts (.ret value) none
   | cont {facts : List ArrProp} :
       ArrAccepted retEnsures facts .cont (some facts)
@@ -4370,7 +4403,7 @@ inductive ArrAccepted.LocalWidthContracts (widths : ArrWidthCtx) :
     {flow : ArrFlow} → {out : Option (List ArrProp)} →
     ArrAccepted retEnsures facts flow out → Prop where
   | ret {retEnsures facts value}
-      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      (hRet : ∀ g ∈ retEnsures value, ArrFactsEntails facts g) :
       LocalWidthContracts widths (@ArrAccepted.ret retEnsures facts value hRet)
   | cont {retEnsures facts} :
       LocalWidthContracts widths (@ArrAccepted.cont retEnsures facts)
@@ -4592,7 +4625,7 @@ inductive ArrAccepted.WidthMetadata (widths : ArrWidthCtx) :
     {flow : ArrFlow} → {out : Option (List ArrProp)} →
     ArrAccepted retEnsures facts flow out → Prop where
   | ret {retEnsures facts value}
-      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      (hRet : ∀ g ∈ retEnsures value, ArrFactsEntails facts g) :
       WidthMetadata widths (@ArrAccepted.ret retEnsures facts value hRet)
   | cont {retEnsures facts} :
       WidthMetadata widths (@ArrAccepted.cont retEnsures facts)
@@ -5141,15 +5174,17 @@ private theorem instantiateArrCallPost_holds (resultParam resultId : Nat)
       caller hSafeScalar hScalarEq).mpr hAfterArrays
   simpa [instantiateArrCallPost, instantiateArrCallProp, outputSubsts, pResult, outputIds] using hAfterScalars
 
-def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
+def ArrFlow.checkBlockWithEvidence (certs : List ArrFunctionCertificate)
     (paramNames : List String) (paramWidths : List Nat)
-    (retEnsures : ArrExpr → List ArrProp) (facts : List ArrProp) :
+    (retEnsures : ArrExpr → List ArrProp) (retEvidence : ArrEvidenceProvider)
+    (facts : List ArrProp) :
     (flow : ArrFlow) → Except String { out : Option (List ArrProp) // ArrAccepted retEnsures facts flow out }
   | .ret value =>
-    if hRet : (retEnsures value).all (proveArrPoint facts) = true then
-      return ⟨none, .ret (fun g hg => List.all_eq_true.mp hRet g hg)⟩
-    else
-      let failed := (retEnsures value).find? (fun g => !proveArrPoint facts g) |>.getD .tt
+    match hRet : collectArrReturnEvidence retEvidence facts (retEnsures value) with
+    | some evidence => return ⟨none, .ret evidence.entails⟩
+    | none =>
+      let failed := (retEnsures value).find? (fun g =>
+        !(proveArrPoint facts g || (retEvidence facts g).isSome)) |>.getD .tt
       throw ("unproved return postcondition" ++ findArrCounterexample paramNames paramWidths facts failed)
   | .cont => return ⟨some facts, .cont⟩
   | .unreachable =>
@@ -5159,22 +5194,22 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
       throw ("unreachable branch may be reachable" ++ findArrCounterexample paramNames paramWidths facts .ff)
   | .bind id value next => do
     let facts' := (if value.avoidsVar id then [.eq (.var id) value] else []) ++ filterArrAvoidsVars [id] facts
-    let ⟨out, ev⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures facts'
+    let ⟨out, ev⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence facts'
     return ⟨out, .bind ev⟩
   | .branch guard yes no =>
     if hDec : guard.isDecidable = true then do
-      let ⟨outY, evY⟩ ← yes.checkBlockWith certs paramNames paramWidths retEnsures (guard :: facts)
-      let ⟨outN, evN⟩ ← no.checkBlockWith certs paramNames paramWidths retEnsures (.not guard :: facts)
+      let ⟨outY, evY⟩ ← yes.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (guard :: facts)
+      let ⟨outN, evN⟩ ← no.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (.not guard :: facts)
       match hOY : outY, hON : outN with
       | none, none => return ⟨none, .branch hDec (hOY ▸ evY) (hON ▸ evN)⟩
       | _, _ => throw "branch requires both arms to return"
     else throw "branch guard must be quantifier-free"
   | .ifJoin guard yes no next =>
     if hDec : guard.isDecidable = true then do
-      let ⟨outY, evY⟩ ← yes.checkBlockWith certs paramNames paramWidths retEnsures (guard :: facts)
-      let ⟨outN, evN⟩ ← no.checkBlockWith certs paramNames paramWidths retEnsures (.not guard :: facts)
+      let ⟨outY, evY⟩ ← yes.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (guard :: facts)
+      let ⟨outN, evN⟩ ← no.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (.not guard :: facts)
       let joined := joinArrFacts facts yes no outY outN
-      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures joined
+      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence joined
       return ⟨out, .ifJoin hDec evY evN evNext⟩
     else throw "if guard must be quantifier-free"
   | .whileLoop guard invs measure body updates arrUpdates next =>
@@ -5187,7 +5222,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
               let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
               let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
               let loopFacts := guard :: invs ++ frameFacts
-              let ⟨outBody, evBody⟩ ← body.checkBlockWith certs paramNames paramWidths retEnsures loopFacts
+              let ⟨outBody, evBody⟩ ← body.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence loopFacts
               let checkPres : Except String (PLift (∀ outB, outBody = some outB →
                   (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
                   proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)) :=
@@ -5209,7 +5244,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
                       findArrCounterexample paramNames paramWidths outB (substLoopProp updates arrUpdates failed))
               let ⟨hPres⟩ ← checkPres
               let postFacts := .not guard :: invs ++ frameFacts
-              let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures postFacts
+              let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence postFacts
               return ⟨out, .whileLoop hDec
                 (fun v hv => List.all_eq_true.mp hMeasV v hv)
                 (fun a ha => List.all_eq_true.mp hMeasA a ha)
@@ -5241,7 +5276,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
                     if hInit : invs.all (proveArrPoint initFacts) = true then do
                       let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
                       let loopFacts := .le lo (.var idx) :: .lt (.var idx) hi :: invs ++ frameFacts
-                      let ⟨outBody, evBody⟩ ← body.checkBlockWith certs paramNames paramWidths retEnsures loopFacts
+                      let ⟨outBody, evBody⟩ ← body.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence loopFacts
                       let checkPres : Except String (PLift (∀ outB, outBody = some outB →
                           ∀ inv ∈ invs, proveArrPoint outB (substLoopProp upd arrUpdates inv) = true)) :=
                         match hOB : outBody with
@@ -5257,7 +5292,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
                               findArrCounterexample paramNames paramWidths outB (substLoopProp upd arrUpdates failed))
                       let ⟨hPres⟩ ← checkPres
                       let postFacts := .eq (.var idx) hi :: invs ++ frameFacts
-                      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures postFacts
+                      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence postFacts
                       return ⟨out, .forRange hIdxNotIn' hIdxNotUpd'
                         (fun v hv => List.all_eq_true.mp hLoV v hv)
                         (fun v hv => List.all_eq_true.mp hHiV v hv)
@@ -5281,7 +5316,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
     else throw "for loop index cannot be reassigned in body"
   | .obligations goals next =>
     if hGoals : goals.all (proveArrPoint facts) = true then do
-      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures (goals ++ facts)
+      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (goals ++ facts)
       return ⟨out, .obligations (fun g hg => List.all_eq_true.mp hGoals g hg) evNext⟩
     else
       let failed := goals.find? (fun g => !proveArrPoint facts g) |>.getD .tt
@@ -5289,7 +5324,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
         findArrCounterexample paramNames paramWidths facts failed)
   | .assert clauses next =>
     if hClauses : clauses.all (proveArrPoint facts) = true then do
-      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures (clauses ++ facts)
+      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence (clauses ++ facts)
       return ⟨out, .assert (fun c hc => List.all_eq_true.mp hClauses c hc) evNext⟩
     else
       let failed := clauses.find? (fun c => !proveArrPoint facts c) |>.getD .tt
@@ -5299,14 +5334,14 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
       let facts' := .eq (.arrLen arrId) (.const elems.length) ::
         (elems.zipIdx.map fun (e, i) => ArrProp.eq (.select (.var arrId) (.const i)) e) ++
         filterArrAvoidsArrs [arrId] facts
-      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures facts'
+      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence facts'
       return ⟨out, .arrayInit (fun e he => List.all_eq_true.mp hAv e he) evNext⟩
     else throw "array initializer cannot reference itself"
   | .arrayRead dstId arrId idx next =>
     if hBound : proveArrPoint facts (.lt idx (.arrLen arrId)) = true then do
       let facts' := (if idx.avoidsVar dstId then [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
         filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)
-      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures facts'
+      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence facts'
       return ⟨out, .arrayRead hBound evNext⟩
     else throw ("unproved array read bounds" ++ findArrCounterexample paramNames paramWidths facts (.lt idx (.arrLen arrId)))
   | .arrayWrite dstArrId srcArrId idx val next =>
@@ -5319,7 +5354,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
               disjointWriteFacts dstArrId srcArrId idx facts ++
               writePreservesForall dstArrId srcArrId idx facts ++
               filterArrAvoidsArrs [dstArrId] (.lt idx (.arrLen srcArrId) :: facts)
-            let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures facts'
+            let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence facts'
             return ⟨out, .arrayWrite hNe hAvIdx hAvVal hBound evNext⟩
           else throw ("unproved array write bounds" ++ findArrCounterexample paramNames paramWidths facts (.lt idx (.arrLen srcArrId)))
         else throw "array write value cannot reference destination array version"
@@ -5337,7 +5372,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
                 .eq (.select (.var dstArrId) j) (.select (.var srcArrId) i) ::
                 disjointSwapFacts dstArrId srcArrId i j facts ++
                 filterArrAvoidsArrs [dstArrId] (.lt i (.arrLen srcArrId) :: .lt j (.arrLen srcArrId) :: facts)
-              let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures facts'
+              let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence facts'
               return ⟨out, .arraySwap hNe hAvI hAvJ hBoundI hBoundJ evNext⟩
             else throw ("unproved array swap second index bounds" ++ findArrCounterexample paramNames paramWidths facts (.lt j (.arrLen srcArrId)))
           else throw ("unproved array swap first index bounds" ++ findArrCounterexample paramNames paramWidths facts (.lt i (.arrLen srcArrId)))
@@ -5349,7 +5384,7 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
       let fr := filterArrAvoidsArrs [dstArrId] facts
       let facts' := .perm dstArrId srcArrId :: .eq (.arrLen dstArrId) (.arrLen srcArrId) ::
         (fr.map (substArrId srcArrId dstArrId)) ++ fr
-      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths retEnsures facts'
+      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths retEnsures retEvidence facts'
       return ⟨out, .arrayCopy hNe evNext⟩
     else throw "array copy destination must be a fresh array version"
   | .call callee scalarArgs arrayArgs resultId outputs preconditions postconditions body next =>
@@ -5437,8 +5472,8 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
                                         intro p hp
                                         have h := List.all_eq_true.mp hPostSafe p hp
                                         simpa [arrCallPostSafe, Bool.and_eq_true] using h
-                                      let ⟨out, evNext⟩ ← next.checkBlockWith certs paramNames paramWidths
-                                        retEnsures (postconditions ++ frameFacts)
+                                      let ⟨out, evNext⟩ ← next.checkBlockWithEvidence certs paramNames paramWidths
+                                        retEnsures retEvidence (postconditions ++ frameFacts)
                                       let flowEq : cert.flow = body := beq_iff_eq.mp hBodyEqB
                                       let outEq : cert.out = none := beq_iff_eq.mp hOutB
                                       let preEq : preconditions = instantiateArrCallFacts scalarArgs arrayArgs cert.facts :=
@@ -5733,6 +5768,14 @@ def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
           else throw "callee return value is not normalized through its result slot"
         else throw "callee certificate permits fallthrough"
       else throw s!"call body does not match verified contract for '{callee}'"
+
+/-- Compatibility wrapper: use only the built-in point prover. -/
+def ArrFlow.checkBlockWith (certs : List ArrFunctionCertificate)
+    (paramNames : List String) (paramWidths : List Nat)
+    (retEnsures : ArrExpr → List ArrProp) (facts : List ArrProp) :
+    (flow : ArrFlow) → Except String { out : Option (List ArrProp) // ArrAccepted retEnsures facts flow out } :=
+  fun flow => flow.checkBlockWithEvidence certs paramNames paramWidths retEnsures
+    (fun _ _ => none) facts
 
 def ArrFlow.checkBlock (paramNames : List String) (paramWidths : List Nat)
     (retEnsures : ArrExpr → List ArrProp) (facts : List ArrProp) (flow : ArrFlow) :
@@ -7620,7 +7663,7 @@ inductive ArrAccepted.WidthContracts (widths : ArrWidthCtx) :
     {flow : ArrFlow} → {out : Option (List ArrProp)} →
     ArrAccepted retEnsures facts flow out → Prop where
   | ret {retEnsures facts value}
-      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      (hRet : ∀ g ∈ retEnsures value, ArrFactsEntails facts g) :
       WidthContracts widths (@ArrAccepted.ret retEnsures facts value hRet)
   | cont {retEnsures facts} :
       WidthContracts widths (@ArrAccepted.cont retEnsures facts)
@@ -9907,7 +9950,7 @@ theorem ArrAccepted.return_posts
     simp only [ArrFlow.runAux] at hRun
     cases hRun
     intro p hp
-    exact proveArrPoint_sound _ _ st (hRet p hp) hValid
+    exact hRet p hp st hValid
   | cont => simp [ArrFlow.runAux] at hRun
   | unreachable hRef => exact False.elim (refuteArrFacts_sound _ st hRef hValid)
   | @bind facts id value next out hNext ih =>

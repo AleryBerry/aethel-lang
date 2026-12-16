@@ -1,5 +1,6 @@
 import Aethel.Laws.LawEvidence
 import Aethel.Laws.PointScalars
+import Aethel.Laws.TypedValues
 
 namespace Aethel.PointPackage
 
@@ -585,5 +586,205 @@ private def literalArgument (width : Width) (value : Nat) : Argument :=
 #guard !checksApplication [literalArgument .u32 2, literalArgument .u32 10]
 #guard !checksApplication [literalArgument .u32 10, literalArgument .u8 2]
 #guard !checksApplication [literalArgument .u32 10]
+
+/-! ### Typed declarations from source
+
+The scalar point-law admission above intentionally keeps its historical
+surface.  This independent declaration reader provides a reusable bridge from
+actual Aethel source type syntax to `TypedValues.Ty`; unsupported type forms
+are errors instead of being flattened or guessed.
+-/
+
+open Aethel.Laws.TypedValues
+
+structure TypedRecordDecl where
+  name : String
+  fields : List (String × Ty)
+  deriving BEq, Repr
+
+structure TypedParameter where
+  name : String
+  type : Ty
+  deriving BEq, Repr
+
+structure TypedSignature where
+  name : String
+  parameters : List TypedParameter
+  result : Ty
+  deriving BEq, Repr
+
+inductive TypedDeclaration where
+  | record (declaration : TypedRecordDecl)
+  | function (signature : TypedSignature)
+  deriving BEq, Repr
+
+private def typedFloat : String → Option Aethel.StrictFloat.Kind
+  | "f32" => some .f32
+  | "f64" => some .f64
+  | _ => none
+
+/-- Parse one source type and return its unconsumed suffix. Type constructors
+    follow Aethel's source spelling, for example `Result(Option(i24), f32)`. -/
+def parseTypedType (records : List TypedRecordDecl) : Nat → List String →
+    Except String (Ty × List String)
+  | 0, _ => .error "source type exceeds parser budget"
+  | _fuel + 1, "bool" :: tail => .ok (.bool, tail)
+  | fuel + 1, name :: "(" :: tail => do
+    if name == "Option" then
+      let (element, afterElement) ← parseTypedType records fuel tail
+      let ")" :: rest := afterElement | throw "expected ')' after Option element type"
+      return (.option element, rest)
+    else if name == "Array" then
+      let (element, afterElement) ← parseTypedType records fuel tail
+      let ")" :: rest := afterElement | throw "expected ')' after Array element type"
+      return (.array element, rest)
+    else if name == "Slice" then
+      let (element, afterElement) ← parseTypedType records fuel tail
+      let ")" :: rest := afterElement | throw "expected ')' after Slice element type"
+      return (.slice element, rest)
+    else if name == "Result" then
+      let (okType, afterOk) ← parseTypedType records fuel tail
+      let "," :: afterComma := afterOk | throw "expected ',' between Result types"
+      let (errorType, afterError) ← parseTypedType records fuel afterComma
+      let ")" :: rest := afterError | throw "expected ')' after Result types"
+      return (.result okType errorType, rest)
+    else
+      throw s!"unsupported type constructor '{name}'"
+  | fuel + 1, "[" :: tail => do
+    -- Mutability is an access contract, not part of the recursive logical value type.
+    let tail := if tail.head? == some "mut" then tail.drop 1 else tail
+    let (element, afterElement) ← parseTypedType records fuel tail
+    let "]" :: rest := afterElement | throw "expected ']' after slice element type"
+    return (.slice element, rest)
+  | _fuel + 1, name :: tail => do
+    if let some kind := IntegerType.parse? name then
+      return (.integer kind, tail)
+    if let some kind := typedFloat name then
+      return (.strictFloat kind, tail)
+    if let some declaration := records.find? (·.name == name) then
+      return (.record (declaration.fields.map Prod.snd), tail)
+    throw s!"unknown or unsupported source type '{name}'"
+  | _, [] => .error "expected source type"
+
+private def parseTypedFields (records : List TypedRecordDecl) : Nat → List String →
+    Except String (List (String × Ty))
+  | _, [] => .ok []
+  | 0, _ => .error "record field list exceeds parser budget"
+  | fuel + 1, name :: ":" :: typeTokens => do
+    unless isParameterName name do throw "invalid record field name"
+    let (fieldType, rest) ← parseTypedType records fuel typeTokens
+    match rest with
+    | "," :: tail => return (name, fieldType) :: (← parseTypedFields records fuel tail)
+    | [] => return [(name, fieldType)]
+    | _ => throw s!"unexpected tokens after record field '{name}'"
+  | _, _ => .error "expected a named record field and type"
+
+private def parseTypedParameters (records : List TypedRecordDecl) : Nat → List String →
+    Except String (List TypedParameter)
+  | _, [")"] => .ok []
+  | 0, _ => .error "function parameter list exceeds parser budget"
+  | fuel + 1, name :: ":" :: typeTokens => do
+    unless isParameterName name do throw "invalid function parameter name"
+    let (parameterType, rest) ← parseTypedType records fuel typeTokens
+    match rest with
+    | "," :: tail => return ⟨name, parameterType⟩ :: (← parseTypedParameters records fuel tail)
+    | ")" :: tail =>
+      unless tail.isEmpty do throw "unexpected tokens after function parameters"
+      return [⟨name, parameterType⟩]
+    | _ => throw s!"expected ',' or ')' after parameter '{name}'"
+  | _, _ => .error "expected typed source function parameters"
+
+private def takeTypedBraceBlock : Nat → Nat → List String →
+    Option (List String × List String)
+  | 0, _, _ => none
+  | _, _, [] => none
+  | fuel + 1, depth, "{" :: rest =>
+    (takeTypedBraceBlock fuel (depth + 1) rest).map fun (inside, tail) => ("{" :: inside, tail)
+  | fuel + 1, depth, "}" :: rest =>
+    if depth == 0 then some ([], rest)
+    else (takeTypedBraceBlock fuel (depth - 1) rest).map fun (inside, tail) => ("}" :: inside, tail)
+  | fuel + 1, depth, token :: rest =>
+    (takeTypedBraceBlock fuel depth rest).map fun (inside, tail) => (token :: inside, tail)
+
+private def parseTypedDeclarationsAux : Nat → List TypedRecordDecl → List TypedDeclaration →
+    List String → Except String (List TypedDeclaration)
+  | 0, _, _, _ => .error "source declaration scan exceeds parser budget"
+  | _, _, declarations, [] => .ok declarations.reverse
+  | fuel + 1, records, declarations, "pub" :: rest =>
+    parseTypedDeclarationsAux fuel records declarations rest
+  | fuel + 1, records, declarations, "type" :: name :: "{" :: rest => do
+    unless isParameterName name do throw "invalid record type name"
+    if records.any (·.name == name) then throw s!"duplicate record type '{name}'"
+    let fieldsTokens := rest.takeWhile (· != "}")
+    let "}" :: tail := rest.dropWhile (· != "}") | throw s!"unterminated record type '{name}'"
+    let fields ← parseTypedFields records (fieldsTokens.length + 1) fieldsTokens
+    unless (fields.map Prod.fst).Nodup do throw s!"duplicate field in record type '{name}'"
+    let declaration : TypedRecordDecl := ⟨name, fields⟩
+    parseTypedDeclarationsAux fuel (records ++ [declaration])
+      (.record declaration :: declarations) tail
+  | fuel + 1, records, declarations, "fn" :: name :: "(" :: rest => do
+    unless isParameterName name do throw "invalid function name"
+    if declarations.any (fun declaration => match declaration with
+      | .function signature => signature.name == name
+      | .record _ => false) then
+      throw s!"duplicate function declaration '{name}'"
+    let some (parameterTokens, afterParams) := findMatchingParen (rest.length + 1) 0 rest |
+      throw s!"unterminated parameters for function '{name}'"
+    let parameters ← parseTypedParameters records (parameterTokens.length + 1) (parameterTokens ++ [")"])
+    unless (parameters.map TypedParameter.name).Nodup do
+      throw s!"duplicate parameter in function '{name}'"
+    let "->" :: resultTokens := afterParams | throw s!"expected result type for function '{name}'"
+    let (resultType, afterResult) ← parseTypedType records (resultTokens.length + 1) resultTokens
+    let "{" :: body := afterResult | throw s!"expected body for function '{name}'"
+    let some (_, tail) := takeTypedBraceBlock (body.length + 1) 0 body |
+      throw s!"unterminated body for function '{name}'"
+    let signature : TypedSignature := ⟨name, parameters, resultType⟩
+    parseTypedDeclarationsAux fuel records (.function signature :: declarations) tail
+  | _, _, _, "type" :: _ => .error "unsupported or malformed source type declaration"
+  | _, _, _, "fn" :: _ => .error "unsupported or malformed source function declaration"
+  | fuel + 1, records, declarations, _ :: rest =>
+    parseTypedDeclarationsAux fuel records declarations rest
+
+/-- Read record and function type declarations from an actual source module.
+    Named record types must be declared before use; recursive/forward record
+    references and unsupported generic forms are rejected. -/
+def Source.typedDeclarations (src : Source) : Except String (List TypedDeclaration) := do
+  let (_, body) ← src.imports
+  parseTypedDeclarationsAux (body.length + 1) [] [] body
+
+private def parsesTypedFixture (source : String) : Bool :=
+  match (⟨"typed", source⟩ : Source).typedDeclarations with
+  | .ok declarations =>
+    declarations == [
+      .record ⟨"Inner", [("code", .integer (.unsigned ⟨257, by decide, by decide⟩))]⟩,
+      .record ⟨"Envelope", [("inner", .record [.integer (.unsigned ⟨257, by decide, by decide⟩)]),
+        ("maybe", .option (.result (.strictFloat .f32) (.integer (.signed ⟨129, by decide, by decide⟩))))]⟩,
+      .function ⟨"decode", [⟨"input", .result (.option (.record [.integer (.unsigned ⟨257, by decide, by decide⟩)]))
+        (.strictFloat .f64)⟩], .option (.result (.record [.integer (.unsigned ⟨257, by decide, by decide⟩)])
+        (.strictFloat .f32))⟩]
+  | .error _ => false
+
+#guard parsesTypedFixture "type Inner { code: u257, } type Envelope { inner: Inner, maybe: Option(Result(f32, i129)), } fn decode(input: Result(Option(Inner), f64)) -> Option(Result(Inner, f32)) { input }"
+
+private def parsesCollectionSignatures : Bool :=
+  match (⟨"typed", "fn consume(values: Array(Option(u24)), view: [mut Result(u8, f32)]) -> Slice(i129) { view }"⟩ : Source).typedDeclarations with
+  | .ok [.function signature] =>
+    signature.name == "consume" &&
+      signature.parameters == [
+        ⟨"values", .array (.option (.integer (.unsigned ⟨24, by decide, by decide⟩)))⟩,
+        ⟨"view", .slice (.result (.integer (.unsigned ⟨8, by decide, by decide⟩)) (.strictFloat .f32))⟩] &&
+      signature.result == .slice (.integer (.signed ⟨129, by decide, by decide⟩))
+  | _ => false
+
+#guard parsesCollectionSignatures
+
+private def rejectsTypedFixture (source : String) : Bool :=
+  match (⟨"typed", source⟩ : Source).typedDeclarations with
+  | .error _ => true
+  | .ok _ => false
+
+#guard rejectsTypedFixture "fn bad(value: Vec(u8)) -> u8 { 0 }"
+#guard rejectsTypedFixture "type Missing { field: Later, } type Later { value: u8, }"
+#guard rejectsTypedFixture "type Bad { , field: u8, }"
 
 end Aethel.PointPackage

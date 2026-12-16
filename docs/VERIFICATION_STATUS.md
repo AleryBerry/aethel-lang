@@ -28,7 +28,7 @@ The Lean library contains executable checkers and independent mathematical speci
 - **Byte representation.** Packed records, integer codecs, tagged values, and collection layouts have representation and frame results. Access checks cover bounds, alignment, permissions, and overlapping packed bytes under their model assumptions.
 - **Machine safety.** The byte resource kernel checks ownership and views against an independent step relation. Accepted traces preserve live references, valid owners, and compatible views. Writes frame unrelated locations.
 - **Language and laws.** Pure expressions, structured operations, selected loops, scoped views, returned origins, and ownership transfers have soundness or execution results for their respective fragments. Law checking includes symbolic and finite checks with explicit coverage limits. The standalone natural-number model in `Aethel.PointLaws` proves that accepted inline assertions and named law applications hold on the executed path and erase without changing the result. It checks application premises in the caller’s context. The scalar model proves that the symbolic interpretation of unsigned saturation, checked addition, and comparisons agrees with fixed-width evaluation for 8, 16, and 32 bits. Production source, imports, and MIR are outside this model.
-- **Recursive logical values.** `Aethel.Laws.TypedValues` defines an independent `HasType` judgment for raw booleans, bounded integers, strict-float encodings, heterogeneous records, options, results, arrays, and slices. The fuel-bounded `validateFuel` checker is sound with respect to that judgment. Successful record, array, and slice projections are in bounds and preserve the declared field or element type. This model is not connected to production source elaboration or memory representation.
+- **Recursive logical values and typed declarations.** `Aethel.Laws.TypedValues` defines an independent `HasType` judgment for raw booleans, bounded integers, strict-float encodings, heterogeneous records, options, results, arrays, and slices. The fuel-bounded `validateFuel` checker is sound with respect to that judgment. Successful record, array, and slice projections are in bounds and preserve the declared field or element type. `Source.typedDeclarations` independently reads named record and function declarations into these logical types, including nested `Option`/`Result`, `Array(T)`, and `[T]`/`[mut T]` slice signatures; unknown or unsupported type forms are rejected. This declaration reader is a supported-syntax component, not production source elaboration, and does not establish memory representation or signature/body type checking.
 - **Typed-value byte codec.** `Aethel.Laws.TypedValuesABI` encodes booleans, bounded integers, heterogeneous records, options, and results as recursively concatenated bytes, with integer payloads in little-endian order and zero padding above non-byte-aligned widths. The named regressions cover 128-bit unsigned and 256-bit signed integer round trips, seven-bit padding rejection, and nested records/options. These are codec component checks: strict floats, arrays, slices, physical layout, a platform ABI, and machine-code correspondence are not covered.
 - **Strict floating-point operations.** `Aethel.StrictFloat` specifies arithmetic over Lean's binary32/binary64 models using raw IEEE encodings, with one rounding per operation. Point-flow `floatBin` evaluates through this model, and its environment width invariant is preserved. The proof MIR Zig emitter rejects these operations; native lowering and correspondence are not established by this change.
 - **Foreign calls.** The Rust bridge models slice permissions, call-scoped borrowing, and restoration under declared contracts. The Rust function body must satisfy its contract.
@@ -201,6 +201,17 @@ and a successful run. `ArrAccepted.runAux_iff_evaluates` also needs
 including inside helpers. Deriving these premises for every parsed program
 remains open. These theorems alone establish neither physical memory safety
 nor native correspondence.
+
+Collection return postconditions can now carry semantic entailment evidence
+through `ArrAccepted`. The built-in path still uses `proveArrPoint` and its
+soundness theorem. A companion may provide a kernel-checked proof that the
+current `ArrProp` facts entail a return goal; collection admission threads
+that evidence through the same acceptance derivation, and the companion binds
+its submitted goals to the checked source snapshot. Source-only admission
+continues to use the built-in prover. This extension supplies semantic
+evidence for return posts only; it does not provide external proofs for loop
+invariants, bounds obligations, or arbitrary `ArrProp` checks, and it does
+not strengthen the execution or machine-code theorems above.
 
 The current `bash scripts/verify.sh` run audited 240 Lean files and 1,536
 declarations. Source verification passed 164 accepted and 150 rejected

@@ -4,6 +4,25 @@ namespace Aethel.PointCollections
 
 open LawAutoProver PointLaws CacheLayout Core
 
+private def contradictoryArrEvidence : ArrEvidenceProvider := fun facts _goal =>
+  if hFalse : ArrProp.ff ∈ facts then
+    some ⟨fun _ hValid => False.elim (hValid .ff hFalse)⟩
+  else none
+
+private def semanticOnlyPosts (_ : ArrExpr) : List ArrProp := [.perm 0 1]
+
+#guard proveArrPoint [.ff] (.perm 0 1) == false
+
+#guard match ArrFlow.checkBlockWithEvidence [] [] [] semanticOnlyPosts
+    contradictoryArrEvidence [.ff] (ArrFlow.ret (.const 0)) with
+  | .ok _ => true
+  | .error _ => false
+
+#guard match ArrFlow.checkBlockWith [] [] [] semanticOnlyPosts [.ff]
+    (ArrFlow.ret (.const 0)) with
+  | .ok _ => false
+  | .error _ => true
+
 namespace CollSource
 
 #guard match parseExpr {} (tokenize "10 - 3 - 2") with

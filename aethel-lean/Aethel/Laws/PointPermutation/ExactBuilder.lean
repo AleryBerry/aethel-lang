@@ -413,7 +413,7 @@ inductive ByteEvidence (bound : Nat) (certs : List ArrFunctionCertificate)
     {flow : ArrFlow} → {out : Option (List ArrProp)} →
     ArrAccepted retEnsures facts flow out → Prop where
   | ret {retEnsures facts value}
-      {hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true} :
+      {hRet : ∀ g ∈ retEnsures value, ArrFactsEntails facts g} :
       ByteEvidence bound certs widths (@ArrAccepted.ret retEnsures facts value hRet)
   | cont {retEnsures facts} :
       ByteEvidence bound certs widths (@ArrAccepted.cont retEnsures facts)

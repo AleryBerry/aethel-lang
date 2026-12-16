@@ -14,7 +14,7 @@ inductive Ty where
   | result (ok error : Ty)
   | array (element : Ty)
   | slice (element : Ty)
-  deriving Repr
+  deriving BEq, Repr
 
 /-- An untyped input shape. Validation assigns its recursive language type. -/
 inductive RawValue where

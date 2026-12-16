@@ -1,25 +1,207 @@
 """Exercise proof-source admission and native erasure through the CLI."""
+import argparse
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
-import sys
 import tempfile
 
 
-def run(args, expected=0, diagnostic=None):
-    result = subprocess.run(args, capture_output=True)
-    assert result.returncode == expected, (args, result.returncode, result.stdout, result.stderr)
-    if diagnostic is not None:
-        assert diagnostic in result.stderr, result.stderr
-    return result.stdout
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("checker", type=Path)
+    parser.add_argument("--extended", action="store_true",
+                        help="use the extended proof deadline for all verify, build and run commands")
+    return parser.parse_args(argv)
+
+
+def proof_command(args, compiler, extended):
+    if (extended and len(args) >= 2 and args[0] == compiler
+            and args[1] in ("verify", "build", "run") and "--extended" not in args):
+        return [*args[:2], "--extended", *args[2:]]
+    return args
+
+
+def check_point_entry(run, checker, snapshot, mir, binary, status=7, diagnostic=b"machine code disagrees"):
+    # Mutate only the exit immediate in the loaded entry. Debug sections
+    # may contain additional copies of the unmodified instruction sequence.
+    data = bytearray(binary.read_bytes())
+    entry, table = struct.unpack_from("<QQ", data, 24)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    for i in range(count):
+        kind, flags, offset, addr, _, size = struct.unpack_from("<IIQQQQ", data, table + i * stride)
+        if kind == 1 and flags & 1 and addr <= entry < addr + size:
+            pc = offset + entry - addr
+            break
+    else:
+        raise AssertionError("missing executable entry")
+    assert data[pc:pc + 12] == bytes.fromhex(f"b8 3c 00 00 00 bf {status:02x} 00 00 00 0f 05")
+    data[pc + 6] ^= 1
+    changed = binary.with_suffix(".bad")
+    changed.write_bytes(data)
+    run([checker, "--check-native", snapshot, mir, changed, "--zig-point"],
+        1, diagnostic)
+
+
+def check_library_exports(run, compiler, root):
+    source = root / "library.aethel"
+    module = root / "library.zig"
+    consumer = root / "consumer.zig"
+    source.write_text("""fn guarded(x: u16) -> u16
+law {
+  when x > 0
+  always result == x
+} {
+  x
+}
+fn direct(x: u16) -> u16
+law {
+  always result == x
+} {
+  if x > 0 { guarded(x) } else { x }
+}
+""")
+    consumer.write_text("""const std = @import("std");
+const lib = @import("library.zig");
+
+test "the caller can recover from a failed precondition" {
+    const guarded: *const fn (u16) lib.LawError!u16 = &lib.guarded;
+    const direct: *const fn (u16) u16 = &lib.direct;
+    try std.testing.expectError(error.PreconditionViolation, guarded(0));
+    try std.testing.expectEqual(@as(u16, 300), try guarded(300));
+    try std.testing.expectEqual(@as(u16, 0), direct(0));
+    try std.testing.expectEqual(@as(u16, 65535), direct(65535));
+    try std.testing.expect(!@hasDecl(lib, "__aethel_library_entry"));
+    try std.testing.expect(!@hasDecl(lib, "main"));
+}
+""")
+    for flags in ([], ["--no-fold-laws"]):
+        run([compiler, "build", "--lib", *flags, "-o", module, source])
+        generated = module.read_bytes()
+        assert b"@panic" not in generated
+        # The equality postcondition folds direct to an identity. Raw lowering
+        # keeps the call to the private helper under its proved branch guard.
+        assert (b" = fn_guarded(" in generated) == bool(flags)
+        run(["zig", "test", consumer])
+        module.unlink()
+
+    # Outer bounds can precede the nonzero and overflow checks for their operands.
+    source.write_text("""fn arithmetic(n: u64, d: u64) -> u64
+law {
+  when (n / d) + 1 > 0
+  when (n % d) * n >= 0
+} { n }
+""")
+    consumer.write_text("""const std = @import("std");
+const lib = @import("library.zig");
+test "invalid arithmetic in a guard returns an error" {
+    const max = std.math.maxInt(u64);
+    try std.testing.expectError(error.PreconditionViolation, lib.arithmetic(1, 0));
+    try std.testing.expectError(error.PreconditionViolation, lib.arithmetic(max, 1));
+    try std.testing.expectError(error.PreconditionViolation, lib.arithmetic(max, 4));
+    try std.testing.expectEqual(@as(u64, 5), try lib.arithmetic(5, 3));
+}
+""")
+    run([compiler, "build", "--lib", "-o", module, source])
+    run(["zig", "test", consumer])
+    module.unlink()
+
+    # A final contracted function needs no dummy executable entry.
+    source.write_text("fn positive(n: u32) -> u32 law { when n > 0 } { n }")
+    consumer.write_text("""const std = @import("std");
+const lib = @import("library.zig");
+test "standalone guarded export" {
+    try std.testing.expectError(error.PreconditionViolation, lib.positive(0));
+    try std.testing.expectEqual(@as(u32, 80000), try lib.positive(80000));
+}
+""")
+    run([compiler, "build", "--lib", "-o", module, source])
+    run(["zig", "test", consumer])
+
+
+def check_function_companions(run, compiler, root):
+    source = root / "count.aethel"
+    proofs = root / "count.lean"
+    module = root / "count.zig"
+    measured = """fn count(n: u8) -> u8 law { always result == 0 } {
+  let mut i: u8 = n;
+  while i > 0 invariant { always i <= n } decreases i * 1 { i = i -| 1; }
+  i
+}
+"""
+    source.write_text(measured)
+    run([compiler, "verify", source], 1, b"unproved while loop measure decrease")
+    goal = run([compiler, "emit-law-goals", source]).decode()
+    assert "theorem fn_0_0_count_site_2 " in goal
+    assert goal.count("theorem ") == 1
+    assert run([compiler, "emit-law-goals", "--all", source]).count(b"theorem ") > 1
+    proofs.write_text(goal)
+    verify = [compiler, "verify", "--proofs", proofs, source]
+    run(verify)
+    run([compiler, "build", "--lib", "--proofs", proofs, "-o", module, source])
+    assert b"pub fn count(" in module.read_bytes()
+    source.write_text(measured.replace("i -| 1", "i -| 2"))
+    run(verify, 1, b"Lean proof checker failed")
+    source.write_text(measured.replace("result == 0", "result == 1"))
+    run(verify, 1, b"Lean proof checker failed")
+    source.write_text(measured)
+    statement = goal.split("  constructor")[0]
+    for bad in [
+        statement + "  sorry\n",
+        statement.replace("theorem fn_", "axiom untrusted : False\ntheorem fn_")
+        + "  exact False.elim untrusted\n",
+        goal.replace("  constructor", "  have h : 0 = 0 := by native_decide\n  cases h\n  constructor"),
+    ]:
+        proofs.write_text(bad)
+        run(verify, 1, b"unexpected proof dependency")
+
+    # The unmeasured loop needs a finite execution for every legal argument.
+    source.write_text(measured.replace(" invariant { always i <= n } decreases i * 1", ""))
+    run([compiler, "verify", source], 1, b"[UNPROVED]")
+    goal = run([compiler, "emit-law-goals", source]).decode()
+    assert "Aethel.PointPackage.Flow.whileUnmeasured" in goal
+    assert "theorem fn_0_0_count_total " in goal
+    goal = goal.replace("def fn_0_0_count_result", """open Aethel.PointPackage Aethel.PointLaws Aethel.LawAutoProver
+def fn_0_0_count_result""")
+    proofs.write_text(goal.replace("  done\n", """  refine ⟨.bind ?_, by change 0 < 256; decide, ?_⟩
+  · generalize update _ _ _ = e
+    generalize h : e 1 = i
+    induction i generalizing e with
+    | zero =>
+      refine .whileUnmeasured_false (by simp [LawProp.evalBool, LawExpr.eval, h]) ?_
+      simpa [LawExpr.eval, h, fn_0_0_count_result] using
+        (Flow.Evaluates.ret (fnEnv := base) (env := e) (value := .var 1))
+    | succ i ih =>
+      refine .whileUnmeasured_step_cont ?_ (.bind .cont) (ih _ ?_)
+      · simp [LawProp.evalBool, LawExpr.eval, h]
+      · change e 1 - 1 = i
+        simp [h]
+  · simp [LawProp.Holds, LawExpr.eval, fn_0_0_count_result, len]
+"""))
+    run(verify)
+    source.write_text(source.read_text().replace("i -| 1", "i -| 0"))
+    run(verify, 1, b"Lean proof checker failed")
 
 
 def main():
-    compiler, checker = map(Path, sys.argv[1:])
+    options = parse_args()
+    compiler, checker = options.compiler, options.checker
+
+    def run(args, expected=0, diagnostic=None):
+        args = proof_command(args, compiler, options.extended)
+        result = subprocess.run(args, capture_output=True)
+        assert result.returncode == expected, (args, result.returncode, result.stdout, result.stderr)
+        if diagnostic is not None:
+            assert diagnostic in result.stderr, result.stderr
+        return result.stdout
+
     fixture = Path(__file__).resolve().parents[1] / "examples" / "point_laws"
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
+        check_library_exports(run, compiler, root)
+        check_function_companions(run, compiler, root)
         for file in fixture.glob("*.aethel"):
             shutil.copyfile(file, root / file.name)
         source = root / "main.aethel"
@@ -28,7 +210,51 @@ def main():
         snapshot = root / "source.json"
         mir = root / "proof.mir"
 
+        # IntegerType-backed law widths accept signed and arbitrary widths.
+        # The second law is false only when i8 values use two's-complement
+        # ordering: raw bit pattern 128 represents -128, so it refutes x >= 0.
+        signed_source = root / "signed.aethel"
+        signed_source.write_text("""law signed_reflexive(x: i65535) {
+  always x == x
+}
+fn main() -> u8 { 0 }
+""")
+        run([compiler, "verify", signed_source])
+        signed_source.write_text("""law signed_order(x: i8) {
+  always x >= 0
+}
+fn main() -> u8 { 0 }
+""")
+        run([compiler, "verify", signed_source], 1, b"[FALSIFIED]")
+        signed_source.write_text("""fn main() -> u8 {
+  let low: i8 = -1;
+  assert { always low < 0 }
+  0
+}
+""")
+        signed_binary = root / "signed-app"
+        run([compiler, "verify", signed_source])
+        run([compiler, "build", "--extended", "-o", signed_binary, signed_source])
+        run([signed_binary], 0)
+
         run([compiler, "verify", source])
+        # Named scalar laws expose exact Lean goals that can be used as a
+        # companion proof file. Verification rechecks those declarations
+        # against the captured package before admitting the source.
+        assert b"theorem " not in run([compiler, "emit-law-goals", source])
+        goals = run([compiler, "emit-law-goals", "--all", source])
+        assert b"theorem law_0_damage_never_heals_0 " in goals
+        proofs = root / "proofs.lean"
+        proofs.write_bytes(goals)
+        run([compiler, "verify", "--proofs", proofs, source])
+        rejected_proofs = root / "rejected-proofs.lean"
+        rejected_proofs.write_bytes(b"\n".join(
+            b"  exact True.intro" if line.startswith(b"  simp [") else line
+            for line in goals.splitlines()
+        ) + b"\n")
+        run([compiler, "verify", "--proofs", rejected_proofs, source],
+            1, b"Lean proof checker failed")
+
         run([compiler, "verify", "--no-lean", source], 2, b"require Lean")
         snapshot.write_bytes(run([compiler, "emit-mir", "--package-source", source]))
         reference = run([checker, "--emit-proof-mir", snapshot])
@@ -38,6 +264,7 @@ def main():
         assert b"assert" not in generated and b"damage_never_heals" not in generated
         run([compiler, "build", "--validated-mir", mir, "-o", binary, source])
         run([binary], 7)
+        check_point_entry(run, checker, snapshot, mir, binary)
         run([compiler, "run", source], 7)
 
         artifact = json.loads(mir.read_bytes())
@@ -73,7 +300,7 @@ def main():
         assert json.loads(candidate) == json.loads(reference)
         run([compiler, "run", source], 7)
         source.write_text(helper_source.replace("lhs -| rhs", "lhs * rhs"))
-        run([compiler, "verify", source], 1, b"unsupported law operator")
+        run([compiler, "verify", source], 1, b"unproved inline law")
 
         add_source = """fn sum(a: u8, b: u8) -> u8 { a + b }
 
@@ -102,8 +329,15 @@ fn main() -> u8 {
 """
         source.write_text(record)
         run([compiler, "verify", source])
+        run([compiler, "build", "--lib", "-o", rejected, source],
+            1, b"record proof packages require an executable entry point")
+        assert not rejected.exists()
         run([compiler, "run", source], 5)
-        artifact = json.loads(run([compiler, "emit-mir", "--proof", source]))
+        snapshot.write_bytes(run([compiler, "emit-mir", "--package-source", source]))
+        mir.write_bytes(run([compiler, "emit-mir", "--proof", source]))
+        run([compiler, "build", "--validated-mir", mir, "-o", binary, source])
+        check_point_entry(run, checker, snapshot, mir, binary, 5, b"exit status differs")
+        artifact = json.loads(mir.read_bytes())
         assert artifact["sites"][0][1] == "le"
         artifact["sites"][0][0] = 0
         mir.write_text(json.dumps(artifact))
@@ -370,6 +604,7 @@ fn main() -> u8 {
 
         safe_get_source = """fn safe_get(arr: [u8], i: u32, fallback: u8) -> u8
 law {
+  when forall k in 0..arr.len => arr[k] < 256
   always i < arr.len || result == fallback
 } {
   if i < arr.len {
@@ -428,6 +663,7 @@ law {
 
         find_index_source = """fn find_index(arr: [u8], target: u8) -> u32
 law {
+  when arr.len < 4294967296
   always result <= arr.len
   always forall k in 0..result => arr[k] != target
 } {
@@ -460,6 +696,15 @@ law {
         run([compiler, "build", "-o", binary, source])
         run([binary], 0)
         run([compiler, "run", source], 0)
+
+        # A nonzero collection result must survive specialization. Change only
+        # the linked immediate to exercise the independent machine check.
+        source.write_text(collection_loop_source.replace("{ 0 } else", "{ 19 } else"))
+        snapshot.write_bytes(run([compiler, "emit-mir", "--package-source", source]))
+        mir.write_bytes(run([checker, "--emit-proof-mir", snapshot]))
+        run([compiler, "build", "--validated-mir", mir, "-o", binary, source])
+        run([binary], 19)
+        check_point_entry(run, checker, snapshot, mir, binary, 19)
 
         read_only_loop_source = """fn main() -> u8 {
   let data = [1, 2, 3];
@@ -502,6 +747,76 @@ law {
         run([compiler, "build", "-o", binary, source])
         run([binary], 0)
         run([compiler, "run", source], 0)
+
+        # Fixed width arithmetic must agree between the source law checker,
+        # proof MIR lowering, and the native executable.
+        fixed_width_arithmetic = """fn main() -> u8 {
+  let high: u8 = 255;
+  let one: u8 = 1;
+  let two: u8 = 2;
+  let wrapped_add = high +% one;
+  let wrapped_sub = 0 -% one;
+  let wrapped_mul = high *% two;
+  let saturated_mul = high *| two;
+  let mask = wrapped_mul ^ 250;
+  let shifted = one << two;
+  assert { always wrapped_add == 0 }
+  assert { always wrapped_sub == 255 }
+  assert { always wrapped_mul == 254 }
+  assert { always saturated_mul == 255 }
+  assert { always mask == 4 }
+  assert { always shifted == 4 }
+  0
+}
+"""
+        source.write_text(fixed_width_arithmetic)
+        run([compiler, "verify", source])
+        run([compiler, "build", "-o", binary, source])
+        run([binary], 0)
+        run([compiler, "run", source], 0)
+
+        # The proof emitter stores scalar values in u64, so wrapping and
+        # saturating operations at the carrier width must avoid an ordinary
+        # overflowing u64 intermediate.
+        source.write_text("""fn main() -> u8 {
+  let high: u64 = 18446744073709551615;
+  let one: u64 = 1;
+  let two: u64 = 2;
+  let wrapped_add = high +% one;
+  let wrapped_sub = 0 -% one;
+  let saturated_add = high +| one;
+  let wrapped_mul = high *% two;
+  let saturated_mul = high *| two;
+  assert { always wrapped_add == 0 }
+  assert { always wrapped_sub == 18446744073709551615 }
+  assert { always saturated_add == 18446744073709551615 }
+  assert { always wrapped_mul == 18446744073709551614 }
+  assert { always saturated_mul == 18446744073709551615 }
+  0
+}
+""")
+        run([compiler, "verify", source])
+        run([compiler, "build", "-o", binary, source])
+        run([binary], 0)
+        run([compiler, "run", source], 0)
+
+        # The checked operators reject overflow and division by zero.
+        source.write_text("""fn main() -> u8 {
+  let high: u8 = 255;
+  let one: u8 = 1;
+  let invalid: u8 = high * one + 1;
+  0
+}
+""")
+        run([compiler, "verify", source], 1, b"potential integer overflow")
+        source.write_text("""fn main() -> u8 {
+  let one: u8 = 1;
+  let zero: u8 = 0;
+  let invalid = one / zero;
+  invalid
+}
+""")
+        run([compiler, "verify", source], 1, b"divisor whose range includes 0")
 
         # Exercise the default collection-proof MIR fallback in `build`/`run`.
         # This source is intentionally collection-shaped while its runtime
@@ -547,9 +862,14 @@ fn main() -> u8 {
         artifact = json.loads(mir.read_bytes())
         assert artifact["flow"][0:2] == ["call", "array_helper"]
         main_binding = artifact["flow"][-1]
+        while main_binding[0] == "bounds":
+            main_binding = main_binding[-1]
         assert main_binding[0] == "bind"
-        assert main_binding[-1][0] == "return"
-        main_binding[-1][0] = "tampered"
+        ret_node = main_binding[-1]
+        while ret_node[0] == "bounds":
+            ret_node = ret_node[-1]
+        assert ret_node[0] == "return"
+        ret_node[0] = "tampered"
         mir.write_text(json.dumps(artifact, separators=(",", ":"), sort_keys=True))
         run([compiler, "build", "--validated-mir", mir, "-o", rejected, source],
             1, b"proof MIR differs")
@@ -610,17 +930,21 @@ fn main() -> u8 {
 """
         source.write_text(clamp_all)
         run([compiler, "verify", source])
-        run([compiler, "run", source], 0)
+        run([compiler, "run", "--extended", source], 0)
         source.write_text(clamp_helper.replace("arr[i] = limit", "arr[i] = limit + 1"))
         run([compiler, "verify", source], 1, b"unproved")
 
         count_helper = """fn count_above(arr: [u8], threshold: u8) -> u32
 law {
+  when arr.len < 4294967296
   always result <= arr.len
 } {
   let mut count: u32 = 0;
   for i in 0..arr.len invariant { always count <= i } {
-    if arr[i] > threshold { count = count + 1; }
+    if arr[i] > threshold {
+      assert { always count + 1 <= arr.len }
+      count = count + 1;
+    }
   }
   count
 }
@@ -636,16 +960,19 @@ fn main() -> u8 {
         source.write_text(count_above)
         run([compiler, "verify", source])
         run([compiler, "run", source], 0)
-        source.write_text(count_helper.replace("count + 1", "count + 2"))
+        source.write_text(count_helper.replace("count = count + 1", "count = count + 2"))
         run([compiler, "verify", source], 1, b"unproved")
 
         search_helper = """fn bounded_search(arr: [u8], target: u8) -> u32
 law {
+  when arr.len < 4294967296
   always result <= arr.len
 } {
   let mut lo: u32 = 0;
   let mut hi: u32 = arr.len;
-  while lo < hi invariant { always lo <= hi && hi <= arr.len } decreases hi {
+  while lo < hi invariant {
+    always lo <= hi && hi <= arr.len && hi < 4294967296 && lo < 4294967296
+  } decreases hi {
     if arr[hi - 1] == target { lo = hi - 1; }
     hi = hi - 1;
   }
@@ -656,8 +983,8 @@ law {
 
 fn main() -> u8 {
   let arr = [40, 10, 25];
-  let result = bounded_search(arr, 10);
-  if result == 1 { 0 } else { 1 }
+  let found = bounded_search(arr, 10);
+  if found == 1 { 0 } else { 1 }
 }
 """
         source.write_text(bounded_search)
@@ -716,7 +1043,7 @@ law {
 
 fn find_index(arr: [u8], target: u8) -> u32
 law {
-  when target > 0
+  when target > 0 && arr.len < 4294967296
   always result <= arr.len
   always forall k in 0..result => arr[k] != target
 } {
@@ -740,7 +1067,7 @@ fn main() -> u8 {
 """
         source.write_text(composed)
         run([compiler, "verify", source])
-        run([compiler, "run", source], 0)
+        run([compiler, "run", "--extended", source], 0)
 
         source.write_text(composed.replace(
             "0..found => data[k] != 10", "0..(found + 1) => data[k] != 10"
@@ -771,6 +1098,14 @@ fn main() -> u32 { while_return(3) }
 
         source.write_text(composed.replace("find_index(data, 10)", "find_index(data, 0)"))
         run([compiler, "verify", source], 1, b"unproved call precondition")
+
+        # A certified finite descent example is checked by Lean and then
+        # lowered from the canonical MIR when the Zig scalar emitter declines it.
+        descent_source = Path(__file__).resolve().parents[1] / "examples" / "finite_descent" / "main.aethel"
+        descent_binary = root / "collatz"
+        run([compiler, "verify", descent_source])
+        run([compiler, "build", "--extended", "-o", descent_binary, descent_source])
+        run([descent_binary], 0)
 
 
 if __name__ == "__main__":

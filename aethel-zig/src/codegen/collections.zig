@@ -360,3 +360,70 @@ pub fn emitStdIntrinsicCall(
     }
 }
 
+pub fn emitPoolIntrinsicCall(
+    self: *Emitter,
+    call_expr: *const ast.Expr,
+    operation: sema.PoolOperation,
+    args: []const ast.CallArg,
+    piped_recv: ?*const ast.Expr,
+) Io.Writer.Error!void {
+    const callee = call_expr.call.callee;
+    const receiver = piped_recv orelse if (callee.* == .field) callee.field.target else null;
+    const recv_offset: usize = if (piped_recv != null) 0 else 1;
+    switch (operation) {
+        .with_capacity => {
+            const result_ty = self.checked.exprType(call_expr).?;
+            try self.w.writeAll("(blk: { const __pool_init = ");
+            try self.emitTy(self.checked.pool_intrinsic_calls.get(call_expr).?.pool_ty);
+            try self.w.writeAll(".init(aethel_gpa, @intCast(");
+            try self.emitExpr(args[0].value);
+            try self.w.writeAll(")); break :blk if (__pool_init) |__pool| ");
+            try self.emitTy(result_ty);
+            try self.w.writeAll("{ .Ok = __pool } else |__pool_err| ");
+            try self.emitTy(result_ty);
+            try self.w.writeAll("{ .Err = switch (__pool_err) { error.OutOfMemory => .OutOfMemory, error.CapacityTooLarge => .CapacityTooLarge, error.BrandExhausted => .BrandExhausted } }; })");
+        },
+        .spawn => {
+            try self.w.writeAll("(blk: { const __spawn = ");
+            try self.emitExpr(receiver.?);
+            try self.w.writeAll(".spawn(");
+            try self.emitExpr(args[recv_offset].value);
+            try self.w.writeAll("); break :blk if (__spawn) |__id| ");
+            try self.emitTy(self.checked.exprType(call_expr).?);
+            try self.w.writeAll("{ .Ok = __id } else |_| ");
+            try self.emitTy(self.checked.exprType(call_expr).?);
+            try self.w.writeAll("{ .Err = ");
+            const result_ty = self.checked.exprType(call_expr).?;
+            if (result_ty.* == .result and result_ty.result.err.* == .adt) {
+                try self.w.writeAll(".StoreFull");
+            } else {
+                try self.w.writeAll("{}");
+            }
+            try self.w.writeAll(" }; })");
+        },
+        .despawn, .contains => {
+            try self.emitExpr(receiver.?);
+            try self.w.writeAll(if (operation == .despawn) ".despawn(" else ".contains(");
+            try self.emitExpr(args[recv_offset].value);
+            try self.w.writeByte(')');
+        },
+        .get => {
+            try self.emitExpr(receiver.?);
+            try self.w.writeAll(".get(");
+            try self.emitExpr(args[recv_offset].value);
+            try self.w.writeByte(')');
+        },
+        .len => {
+            try self.w.writeAll("@as(u64, @intCast(");
+            try self.emitExpr(receiver.?);
+            try self.w.writeAll(".len))");
+        },
+        .ids => {
+            try self.w.writeAll(".ids()");
+        },
+        .as_collection => {
+            try self.w.writeAll(".asCollection()");
+        },
+    }
+}
+

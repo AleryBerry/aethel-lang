@@ -86,6 +86,10 @@ pub const Ty = union(enum) {
         elem_record: ?usize,
         elem_ty: *const Ty,
     },
+    pool: struct {
+        elem_record: ?usize,
+        elem_ty: *const Ty,
+    },
     map: struct {
         key_ty: *const Ty,
         val_ty: *const Ty,
@@ -126,7 +130,7 @@ pub const Ty = union(enum) {
         return switch (self) {
             .int, .int_range, .f32, .f64, .bool, .unit, .type_var, .err => true,
             .string => true,
-            .opaque_ty, .collection, .vec, .map, .set, .deque, .view, .path_borrow, .slice => false,
+            .opaque_ty, .collection, .vec, .pool, .map, .set, .deque, .view, .path_borrow, .slice => false,
             .record, .adt => true,
             .applied => |ap| blk: {
                 if (ap.kind == .opaque_ty) break :blk false;
@@ -195,6 +199,7 @@ pub const Ty = union(enum) {
             .slice => |sa| sa.mutable == b.slice.mutable and sa.elem.eql(b.slice.elem.*),
             .collection => |ca| ca.elem_ty.eql(b.collection.elem_ty.*),
             .vec => |va| va.elem_ty.eql(b.vec.elem_ty.*),
+            .pool => |pa| pa.elem_ty.eql(b.pool.elem_ty.*),
             .map => |ma| ma.key_ty.eql(b.map.key_ty.*) and ma.val_ty.eql(b.map.val_ty.*) and std.mem.eql(u8, ma.key_dictionary, b.map.key_dictionary),
             .set => |sa| sa.elem_ty.eql(b.set.elem_ty.*) and std.mem.eql(u8, sa.key_dictionary, b.set.key_dictionary),
             .deque => |da| da.elem_ty.eql(b.deque.elem_ty.*),
@@ -692,6 +697,36 @@ pub const StdIntrinsicCall = struct {
     recv_is_ptr: bool = false,
 };
 
+/// Typed pool operations retained after sema for the validated MIR bridge.
+/// The expression key identifies the call; `pool_ty` carries its concrete
+/// payload type and receiver mutability was checked before this record exists.
+pub const PoolOperation = enum {
+    with_capacity,
+    spawn,
+    despawn,
+    get,
+    contains,
+    len,
+    ids,
+    as_collection,
+};
+
+pub const PoolIntrinsicCall = struct {
+    operation: PoolOperation,
+    pool_ty: *const Ty,
+    payload_ty: *const Ty,
+    receiver_is_mutable: bool = false,
+};
+
+/// A checked field path rooted at `Pool(T)`, used by identity-indexed
+/// projections such as `players.position.x[id]`.
+pub const PoolProjection = struct {
+    pool_expr: *const ast.Expr,
+    pool_ty: *const Ty,
+    field_path: []const []const u8,
+    value_ty: *const Ty,
+};
+
 pub const CheckedModule = struct {
     arena: std.heap.ArenaAllocator,
     source: [:0]const u8,
@@ -724,6 +759,8 @@ pub const CheckedModule = struct {
     use_bind_lambdas: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
     use_result_types: std.AutoHashMapUnmanaged(*const ast.Stmt, *const Ty) = .empty,
     std_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, StdIntrinsicCall) = .empty,
+    pool_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, PoolIntrinsicCall) = .empty,
+    pool_projections: std.AutoHashMapUnmanaged(*const ast.Expr, PoolProjection) = .empty,
     inlined_rust_cbs: []const rust_lift.InlinedRustCbSpec = &.{},
     utf8_rust_strs: []const rust_lift.Utf8VerifiedStrSpec = &.{},
 

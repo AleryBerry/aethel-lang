@@ -2,6 +2,23 @@ const std = @import("std");
 const ast = @import("../frontend/ast.zig");
 const parser = @import("../frontend/parser.zig");
 
+test "obsolete entity and cold attributes are rejected" {
+    const sources: []const []const u8 = &.{ "@entity\ntype Agent {}", "type Agent { @cold note: u32, }" };
+    for (sources) |source| {
+        const sentinel = try std.testing.allocator.allocSentinel(u8, source.len, 0);
+        defer std.testing.allocator.free(sentinel);
+        @memcpy(sentinel, source);
+        var tree = try parser.parse(std.testing.allocator, sentinel);
+        defer tree.deinit();
+        try std.testing.expect(tree.hasErrors());
+        var found = false;
+        for (tree.diagnostics) |diagnostic| {
+            if (diagnostic.kind == .invalid_attribute) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
 fn parseOk(source: [:0]const u8) !ast.Ast {
     var tree = try parser.parse(std.testing.allocator, source);
     errdefer tree.deinit();

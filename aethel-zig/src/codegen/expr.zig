@@ -1,3 +1,21 @@
+const isOptionalIdentity = @import("types.zig").isOptionalIdentity;
+
+pub fn emitNone(self: *Emitter, ty: ?*const sema.Ty) Io.Writer.Error!void {
+    if (isOptionalIdentity(ty)) {
+        try self.emitTy(ty.?);
+        try self.w.writeAll(".none()");
+    } else {
+        try self.w.writeAll("null");
+    }
+}
+
+pub fn emitOptionValue(self: *Emitter, expr: *const ast.Expr) Io.Writer.Error!void {
+    const packed_id = isOptionalIdentity(self.checked.exprType(expr));
+    if (packed_id) try self.w.writeByte('(');
+    try self.emitExpr(expr);
+    if (packed_id) try self.w.writeAll(").get()");
+}
+
 const std = @import("std");
 const Io = std.Io;
 const ast = @import("../frontend/ast.zig");
@@ -961,7 +979,7 @@ pub fn emitCoercedExpr(self: *Emitter, expr: *const ast.Expr, target: *const sem
         }
     }
     if (target.* == .option and expr.* == .upper_ident and std.mem.eql(u8, self.sourceOf(expr.upper_ident), "None")) {
-        try self.w.writeAll("null");
+        try emitNone(self, target);
         return;
     }
     if (isPointerType(target)) {
@@ -1085,7 +1103,7 @@ pub fn emitExpr(self: *Emitter, expr: *const ast.Expr) Io.Writer.Error!void {
         .upper_ident => |sp| {
             const name = self.sourceOf(sp);
             if (std.mem.eql(u8, name, "None")) {
-                try self.w.writeAll("null");
+                try emitNone(self, self.checked.exprType(expr));
                 return;
             }
             if (self.findCheckedVariant(null, name)) |found| {
@@ -1380,6 +1398,44 @@ pub fn emitExpr(self: *Emitter, expr: *const ast.Expr) Io.Writer.Error!void {
             }
         },
         .index => |ix| {
+            if (self.checked.pool_projections.get(expr)) |projection| {
+                const label = self.nextLabel();
+                const index_ty = self.checked.exprType(ix.idx);
+                const optional_id = index_ty != null and index_ty.?.* == .option;
+                try self.w.print("(blk_pool_proj_{d}: {{ const __pool_id_{d} = ", .{ label, label });
+                try self.emitExpr(ix.idx);
+                try self.w.writeAll("; ");
+                if (optional_id) {
+                    try self.w.print("if (__pool_id_{d}.get()) |__pool_id_value_{d}| {{ ", .{ label, label });
+                } else {
+                    try self.w.print("const __pool_id_value_{d} = __pool_id_{d}; ", .{ label, label });
+                }
+                try self.w.print("const __pool_row_{d} = ", .{label});
+                try self.emitExpr(projection.pool_expr);
+                const result_ty = self.checked.exprType(expr);
+                try self.w.print(".rowOf(__pool_id_value_{d}) orelse break :blk_pool_proj_{d} ", .{ label, label });
+                try emitNone(self, result_ty);
+                try self.w.print("; break :blk_pool_proj_{d} ", .{label});
+                // Projecting @T packs the lookup result. Projecting Option(@T)
+                // keeps an outer tag so a missing row differs from Some(None).
+                if (isOptionalIdentity(result_ty)) {
+                    try self.emitTy(result_ty.?);
+                    try self.w.writeAll(".some(");
+                }
+                try self.emitExpr(projection.pool_expr);
+                try self.w.print(".columnView(.{s})[__pool_row_{d}]", .{ projection.field_path[0], label });
+                for (projection.field_path[1..]) |field_name| {
+                    try self.w.writeByte('.');
+                    try self.emitIdent(field_name);
+                }
+                if (isOptionalIdentity(result_ty)) try self.w.writeByte(')');
+                if (optional_id) {
+                    try self.w.print("; }} else break :blk_pool_proj_{d} ", .{label});
+                    try emitNone(self, result_ty);
+                }
+                try self.w.writeAll("; })");
+                return;
+            }
             const ix_tty = self.checked.exprType(ix.target);
             if (self.tyBackingKind(ix_tty) != null) {
                 if (ix_tty != null and ix_tty.?.* == .tuple and ix.idx.* == .int_lit) {
@@ -1455,9 +1511,11 @@ pub fn emitExpr(self: *Emitter, expr: *const ast.Expr) Io.Writer.Error!void {
             const inner_ty = self.checked.exprType(t.operand);
             if (inner_ty != null and inner_ty.?.* == .option) {
                 try self.w.writeByte('(');
-                try self.emitExpr(t.operand);
+                try emitOptionValue(self, t.operand);
                 if (self.current_fn_ret != null and self.current_fn_ret.?.* == .option) {
-                    try self.w.writeAll(" orelse return null)");
+                    try self.w.writeAll(" orelse return ");
+                    try emitNone(self, self.current_fn_ret);
+                    try self.w.writeByte(')');
                 } else {
                     try self.w.writeAll(" orelse @panic(\"unwrap None\"))");
                 }
@@ -2402,6 +2460,10 @@ pub fn emitCall(
 
     // 1a. std/* dynamic containers & string intrinsics
     if (call_expr) |ce| {
+        if (self.checked.pool_intrinsic_calls.get(ce)) |pool_intr| {
+            try self.emitPoolIntrinsicCall(ce, pool_intr.operation, args, piped_recv);
+            return;
+        }
         if (self.checked.std_intrinsic_calls.get(ce)) |intr| {
             try self.emitStdIntrinsicCall(intr, args, piped_recv);
             return;
@@ -2542,7 +2604,12 @@ pub fn emitCall(
         const cname = self.sourceOf(callee.upper_ident);
         const call_ty = if (call_expr) |ce| self.checked.exprType(ce) else null;
         if (std.mem.eql(u8, cname, "Some") and args.len == 1) {
-            if (call_ty != null and call_ty.?.* == .option and call_ty.?.option.* != .err) {
+            if (isOptionalIdentity(call_ty)) {
+                try self.emitTy(call_ty.?);
+                try self.w.writeAll(".some(");
+                try self.emitCoercedExpr(args[0].value, call_ty.?.option);
+                try self.w.writeByte(')');
+            } else if (call_ty != null and call_ty.?.* == .option and call_ty.?.option.* != .err) {
                 try self.w.writeAll("@as(?");
                 try self.emitTy(call_ty.?.option);
                 try self.w.writeAll(", ");
@@ -3321,25 +3388,35 @@ pub fn emitOptionCaseExpr(
     }
 
     const opt_lbl = self.nextLabel();
+    const use_capture = some_bind != null and some_body != null and self.exprMentionsIdent(some_body.?, some_bind.?);
+    const store_subject = some_whole_bind != null or none_whole_bind != null;
     if (res_void) {
         try self.w.writeAll("{\n");
     } else {
         try self.w.print("blk_{d}: {{\n", .{opt_lbl});
     }
     self.indent += 1;
-    try self.writeIndent();
-    try self.w.print("const __opt_{d} = ", .{opt_lbl});
-    try self.emitExpr(ce.subjects[0]);
-    try self.w.writeAll(";\n");
+    if (store_subject) {
+        try self.writeIndent();
+        try self.w.print("const __opt_{d} = ", .{opt_lbl});
+        try self.emitExpr(ce.subjects[0]);
+        try self.w.writeAll(";\n");
+    }
 
     try self.writeIndent();
-    const use_capture = some_bind != null and some_body != null and self.exprMentionsIdent(some_body.?, some_bind.?);
+    try self.w.writeAll("if (");
+    if (store_subject) {
+        try self.w.print("__opt_{d}", .{opt_lbl});
+        if (isOptionalIdentity(sub_ty)) try self.w.writeAll(".get()");
+    } else {
+        try emitOptionValue(self, ce.subjects[0]);
+    }
     if (use_capture) {
-        try self.w.print("if (__opt_{d}) |", .{opt_lbl});
+        try self.w.writeAll(") |");
         try self.emitIdent(some_bind.?);
         try self.w.writeAll("| {\n");
     } else {
-        try self.w.print("if (__opt_{d} != null) {{\n", .{opt_lbl});
+        try self.w.writeAll(" != null) {\n");
     }
     self.indent += 1;
     {
@@ -3769,7 +3846,7 @@ pub fn emitCaseExpr(self: *Emitter, full_expr: *const ast.Expr, ce: anytype) Io.
                 var any_in_row = false;
                 for (row, 0..) |pat, pi| {
                     if (pi > 0) try self.w.writeAll(" and ");
-                    try self.emitFallbackPatCond(pi, pat);
+                    try emitFallbackPatCond(self, pi, pat, isOptionalIdentity(self.caseSubjectType(ce, pi)));
                     any_in_row = true;
                 }
                 if (!any_in_row) try self.w.writeAll("true");
@@ -3841,7 +3918,7 @@ pub fn emitCaseExpr(self: *Emitter, full_expr: *const ast.Expr, ce: anytype) Io.
 }
 
 
-pub fn emitFallbackPatCond(self: *Emitter, subj_idx: usize, pat: *const ast.Pattern) Io.Writer.Error!void {
+pub fn emitFallbackPatCond(self: *Emitter, subj_idx: usize, pat: *const ast.Pattern, packed_id: bool) Io.Writer.Error!void {
     switch (pat.*) {
         .wildcard, .ident => try self.w.writeAll("true"),
         .literal => |lit| {
@@ -3865,9 +3942,9 @@ pub fn emitFallbackPatCond(self: *Emitter, subj_idx: usize, pat: *const ast.Patt
         .constructor => |c| {
             const vname = if (c.path.len > 0) self.sourceOf(c.path[c.path.len - 1]) else "";
             if (std.mem.eql(u8, vname, "None")) {
-                try self.w.print("(__subj_{d} == null)", .{subj_idx});
+                try self.w.print("(__subj_{d}{s} == null)", .{ subj_idx, if (packed_id) ".get()" else "" });
             } else if (std.mem.eql(u8, vname, "Some")) {
-                try self.w.print("(__subj_{d} != null)", .{subj_idx});
+                try self.w.print("(__subj_{d}{s} != null)", .{ subj_idx, if (packed_id) ".get()" else "" });
             } else {
                 try self.w.print("(__subj_{d} == .{s})", .{ subj_idx, vname });
             }
@@ -3876,7 +3953,7 @@ pub fn emitFallbackPatCond(self: *Emitter, subj_idx: usize, pat: *const ast.Patt
             try self.w.writeByte('(');
             for (op.alternatives, 0..) |alt, ai| {
                 if (ai > 0) try self.w.writeAll(" or ");
-                try self.emitFallbackPatCond(subj_idx, alt);
+                try emitFallbackPatCond(self, subj_idx, alt, packed_id);
             }
             try self.w.writeByte(')');
         },
@@ -4246,6 +4323,7 @@ pub fn exprMutatesOrBorrowsIdent(self: *const Emitter, expr: *const ast.Expr, na
             const rn = self.rootIdentOf(u.operand) orelse break :blk false;
             break :blk std.mem.eql(u8, rn, name);
         }) or self.exprMutatesOrBorrowsIdent(u.operand, name),
+        .try_op => |t| self.exprMutatesOrBorrowsIdent(t.operand, name),
         .binary => |b| blk: {
             if (b.op == .pipe and b.right.* == .call) {
                 if (self.checked.std_intrinsic_calls.get(b.right)) |intr| {
@@ -4280,7 +4358,15 @@ pub fn exprMutatesOrBorrowsIdent(self: *const Emitter, expr: *const ast.Expr, na
             break :blk self.exprMutatesOrBorrowsIdent(b.left, name) or self.exprMutatesOrBorrowsIdent(b.right, name);
         },
         .call => |c| blk: {
-            if (self.checked.std_intrinsic_calls.get(expr)) |intr| {
+            if (self.checked.pool_intrinsic_calls.get(expr)) |intr| {
+                if (intr.operation == .spawn or intr.operation == .despawn) {
+                    if (c.callee.* == .field) {
+                        if (self.rootIdentOf(c.callee.field.target)) |rn| {
+                            if (std.mem.eql(u8, rn, name)) break :blk true;
+                        }
+                    }
+                }
+            } else if (self.checked.std_intrinsic_calls.get(expr)) |intr| {
                 if (isMutatingStdIntrinsic(intr.kind) and c.args.len > 0) {
                     if (self.rootIdentOf(c.args[0].value)) |rn| {
                         if (std.mem.eql(u8, rn, name)) break :blk true;

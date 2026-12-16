@@ -1,0 +1,48 @@
+import std/pool as pool
+import std/vec as vec
+
+type Position {
+  x: u64,
+  y: u64,
+}
+
+type Agent {
+  position: Position,
+  follows: Option(@Agent),
+}
+
+fn main() -> Result(u64, pool.PoolError) {
+  let players_result: Result(Pool(Agent), pool.PoolError) = pool.with_capacity(4096)
+  let mut players: Pool(Agent) = players_result?
+  let mut ids: Vec(@Agent) = vec.with_capacity(4096)
+
+  for i in 0..4096 {
+    let follows: Option(@Agent) = if i == 0 { None } else { Some(ids[i - 1]) }
+    let id = (players |> pool.spawn(Agent {
+      position: Position { x: i * 17 + 3, y: i * 31 + 9 },
+      follows: follows,
+    }))?
+    ids |> vec.push(id)
+  }
+
+  let mut checksum: u64 = 0
+  for _ in 0..256 {
+    for i in 0..4096 {
+      let maybe_target = players.follows[ids[i]]
+      let contribution = case maybe_target {
+        Some(follows) -> case follows {
+          Some(target) -> case players.position.x[target] {
+            Some(x) -> x
+            None -> 0xd6e8feb86659fd93
+          }
+          None -> 1
+        }
+        None -> 0xd6e8feb86659fd93
+      }
+      checksum = checksum +% contribution
+    }
+  }
+
+  println("checksum=", checksum)
+  Ok(checksum)
+}

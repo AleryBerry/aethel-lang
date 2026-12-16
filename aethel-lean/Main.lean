@@ -1,3 +1,6 @@
+import Aethel.Source.EntityMIR
+import Aethel.Laws.Companion
+import Aethel.Laws.Descent
 import Aethel.Tests.Tests
 import Aethel.Tests.CoreTests
 import Aethel.Tests.FunctionalTests
@@ -36,6 +39,15 @@ import Aethel.Source.SourceCollectionLaws
 import Aethel.Source.SourceOwnership
 import Aethel.Source.SequentialVerification
 import Aethel.Native.Correspondence
+import Aethel.Native.RetainedPacked
+import Aethel.Native.EntityELF
+import Aethel.Native.PointELF
+import Aethel.Native.PointRecordELF
+import Aethel.Native.PointCollectionELF
+import Aethel.Native.GeneralPacked
+import Aethel.Native.RetainedMixed
+import Aethel.Native.FixedExit
+import Aethel.Native.FixedArm
 
 open Aethel
 open Aethel.LitmusCorpus
@@ -44,6 +56,7 @@ private def usage :=
   "Usage: aethel-check [--self-test | --help | <file.mir> | --source <file.aethel> [--model <file.json>]
 " ++
   "  | --emit-trait-comparison <file.aethel> | --check-trait-comparison <file.aethel> <file.json>\n" ++
+  "  | --emit-fixed-mir <file.aethel>\n" ++
   "  | --emit-source-mir <file.aethel> | --source-mir <file.aethel> <file.mir> [--model <file.json>]\n" ++
   "  | --law-package <entry.aethel> | --source-law <file.aethel> <laws.aethel> | --packed-mir <file.json>\n" ++
   "  | --packed-source <file.aethel> | --emit-packed-mir <file.aethel>\n" ++
@@ -51,11 +64,25 @@ private def usage :=
   "  | --packed-source-mir <file.aethel> <file.json>\n" ++
   "  | --source-chain <producer.aethel> <template.aethel> | --mixed-source <file.aethel> | --mixed-source-mir <file.aethel> <file.json>]"
 
+private def fixedResult (input : String) (status : UInt8) (emit : Bool)
+    (candidate : Option String) : IO UInt32 := do
+  let expected := FixedProgram.artifact input status
+  if let some mir := candidate then
+    if mir.trimAscii.toString != expected then
+      IO.eprintln "fixed-point MIR differs from the checked source"
+      return 1
+  if emit then IO.println expected
+  else IO.println s!"Source verified (u8 result: {status})"
+  return 0
+
 private def checkSourceFile (path : String) (emit : Bool) (mirPath modelPath : Option String := none) : IO UInt32 := do
   let operation := if mirPath.isSome then "Source MIR verification" else "Source verification"
   try
     let input ← IO.FS.readFile path
     let candidate ← mirPath.mapM IO.FS.readFile
+    if modelPath.isNone && input.contains "fix64" then
+      if let .ok status := FixedProgram.evaluate input then
+        return ← fixedResult input status emit candidate
     match checkReferenceSource input candidate with
     | .error err =>
       IO.eprintln s!"{operation} failed: {repr err}"
@@ -275,6 +302,10 @@ private def admitNativeSourceMIR (path mirPath : String) (format : NativeAdmissi
   try
     let input ← IO.FS.readFile path
     let candidate ← IO.FS.readFile mirPath
+    if let .source := format then
+      if input.contains "fix64" then
+        if let .ok status := FixedProgram.evaluate input then
+          return ← fixedResult input status false (some candidate)
     let admitted := match format with
       | .mixed => (MixedSource.verifyMIR input candidate).bind MixedSource.Matched.nativePlan
       | .packed => (SourcePacked.verifyMIR input candidate).bind MixedSource.nativePackedPlan
@@ -291,17 +322,40 @@ private def admitNativeSourceMIR (path mirPath : String) (format : NativeAdmissi
     return 1
 
 private def checkNativeFiles (sourcePath mirPath binaryPath : String)
-    (modelPath : Option String := none) : IO UInt32 := do
+    (modelPath : Option String := none) (zigPoint : Bool := false) : IO UInt32 := do
   try
     let source ← IO.FS.readFile sourcePath
     let candidate ← IO.FS.readFile mirPath
     let binary ← IO.FS.readBinFile binaryPath
+    if modelPath.isNone && source.contains "fix64" then
+      if let .ok _ := FixedProgram.evaluate source then
+        match FixedProgram.checkNative source candidate binary with
+        | .ok _ => IO.println "Fixed-point native correspondence verified"; return 0
+        | .error msg => IO.eprintln msg; return 1
     let verdict ← match modelPath with
       | some path =>
         let model ← IO.FS.readFile path
         pure ((NativeLinuxX86.checkRetainedForeign source candidate binary model).map fun _ => ())
       | none =>
-        match NativeLinuxX86.checkNative source candidate binary with
+        if let .ok _ := (do
+          let mir ← Lean.Json.parse candidate
+          let _ ← mir.getObjVal? "schema"
+          mir.getObjVal? "layout" : Except String Lean.Json) then
+          match NativeLinuxX86.checkRetainedPacked source candidate binary with
+          | .ok _ => pure (.ok ())
+          | .error _ => pure ((NativeLinuxX86.checkGeneralPacked source candidate binary).map fun _ => ())
+        else if let .ok _ := (Lean.Json.parse candidate).bind (·.getObjVal? "producer") then
+          pure ((NativeLinuxX86.checkRetainedMixed source candidate binary).map fun _ => ())
+        else if let .ok (.str "aethel.entity.v1") := (Lean.Json.parse candidate).bind (·.getObjVal? "format") then
+          pure ((NativeLinuxX86.checkEntityELF source candidate binary).map fun _ => ())
+        else if let .ok (.str "aethel-record-proof-mir") := (Lean.Json.parse candidate).bind (·.getObjVal? "format") then
+          pure ((PointRecordELF.check source candidate binary).map fun _ => ())
+        else if let .ok (.str "aethel-point-mir") := (Lean.Json.parse candidate).bind (·.getObjVal? "format") then
+          if let .ok (.str "collection") := (Lean.Json.parse candidate).bind (·.getObjVal? "kind") then
+            pure ((PointCollectionELF.check source candidate binary).map fun _ => ())
+          else if zigPoint then pure ((PointELF.checkPointELF source candidate binary).map fun _ => ())
+          else pure ((PointX86.checkNative source candidate binary).map fun _ => ())
+        else match NativeLinuxX86.checkNative source candidate binary with
         | .ok checked =>
           if NativeLinuxX86.exitOnly checked.record.mir then pure (.ok ())
           else pure ((NativeLinuxX86.checkRetainedRecord source candidate binary).map fun _ => ())
@@ -335,6 +389,10 @@ private def checkSourceChainFiles (producer template : String) : IO UInt32 := do
     return 1
 
 def main (args : List String) : IO UInt32 := do
+  if let ["--emit-entity-mir", path] := args then return ← Aethel.EntityMIR.run path none
+  if let ["--admit-entity-mir", path, candidate] := args then return ← Aethel.EntityMIR.run path (some candidate)
+  if let ["--check-descent", bits, steps] := args then
+    return ← Descent.verify (bits.toNat?.getD 0) (steps.toNat?.getD 0)
   match args with
   | [] | ["--self-test"] =>
     Tests.run
@@ -390,7 +448,18 @@ def main (args : List String) : IO UInt32 := do
     return 2
   | ["--source", path] => checkSourceFile path false
   | ["--source", path, "--model", model] => checkSourceFile path false none (some model)
+  | ["--emit-fixed-mir", path] =>
+    let input ← IO.FS.readFile path
+    match FixedProgram.evaluate input with
+    | .ok status => fixedResult input status true none
+    | .error msg => IO.eprintln s!"fix64 admission failed: {msg}"; return 1
   | ["--emit-source-mir", path] => checkSourceFile path true
+  | ["--check-native-arm", source, mir, binary] =>
+    match FixedArm.checkNative (← IO.FS.readFile source) (← IO.FS.readFile mir)
+        (← IO.FS.readBinFile binary) with
+    | .ok _ => IO.println "AArch64 fixed-point correspondence verified"; return 0
+    | .error msg => IO.eprintln msg; return 1
+  | ["--check-native", source, mir, binary, "--zig-point"] => checkNativeFiles source mir binary none true
   | ["--check-native", source, mir, binary] => checkNativeFiles source mir binary
   | ["--check-native", source, mir, binary, "--model", model] =>
     checkNativeFiles source mir binary (some model)
@@ -416,26 +485,54 @@ def main (args : List String) : IO UInt32 := do
     match Aethel.PointPackage.decode text >>= Aethel.PointRecords.checkRecordSource with
     | .ok _ => IO.println "Record proof source verified"; return 0
     | .error message => IO.eprintln message; return 1
+  | ["--lower-record-proof-mir", path, candidate] =>
+    match PointRecordELF.lower (← IO.FS.readFile path) (← IO.FS.readFile candidate) with
+    | .ok code => IO.print code; return 0
+    | .error message => IO.eprintln message; return 1
   | ["--admit-record-proof-mir", path, candidate] =>
     let text ← IO.FS.readFile path
     let mirText ← IO.FS.readFile candidate
     match Aethel.PointPackage.decode text >>= (Aethel.PointRecords.validateRecordProofMIR · mirText) with
     | .ok mir => IO.println (Aethel.SourceVerification.encodeMIR mir); return 0
     | .error message => IO.eprintln message; return 1
+  | ["--emit-law-goals", path, "--all"] =>
+    match PointPackage.decode (← IO.FS.readFile path) >>= PointPackage.emitAllGoals with
+    | .ok code => IO.print code; return 0
+    | .error msg => IO.eprintln msg; return 1
+  | [mode@"--emit-law-goals", path] | [mode@"--proof-driver", path] =>
+    let text ← IO.FS.readFile path
+    let generate := if mode == "--emit-law-goals" then PointPackage.emitGoals else PointPackage.proofDriver
+    match PointPackage.decode text >>= generate with
+    | .ok code => IO.print code; return 0
+    | .error msg => IO.eprintln msg; return 1
   | ["--emit-proof-mir", path] =>
     let text ← IO.FS.readFile path
     let result : Except String String := do
       let snapshot ← Aethel.PointPackage.decode text
+      PointPackage.checkNamedGoals snapshot
       Aethel.PointPackage.emitAnyProofMIR snapshot
     match result with
     | .ok mir => IO.println mir; return 0
     | .error message => IO.eprintln message; return 1
-  | ["--lower-proof-mir", path, candidate] =>
+  | [mode@"--lower-proof-mir-llvm", path, candidate]
+  | [mode@"--lower-proof-mir-llvm", path, candidate, "--no-fold-laws"]
+  | [mode@"--lower-proof-mir", path, candidate]
+  | [mode@"--lower-proof-mir-lib", path, candidate]
+  | [mode@"--lower-proof-mir", path, candidate, "--no-fold-laws"]
+  | [mode@"--lower-proof-mir-lib", path, candidate, "--no-fold-laws"] =>
     let text ← IO.FS.readFile path
     let candidateText ← IO.FS.readFile candidate
     let result : Except String String := do
       let snapshot ← Aethel.PointPackage.decode text
-      Aethel.PointPackage.checkAndLowerAnyProofMIR snapshot candidateText
+      PointPackage.checkNamedGoals snapshot
+      if mode == "--lower-proof-mir-llvm" then
+        let matched ← PointPackage.checkMIR snapshot candidateText
+        matched.lowerLLVMInput (args.length == 3)
+      else if mode == "--lower-proof-mir" && PointPackage.isCollectionSource snapshot then
+        PointCollectionELF.lower snapshot candidateText
+      else
+        PointPackage.checkAndLowerAnyProofMIR snapshot candidateText
+          (args.length == 3) (mode == "--lower-proof-mir-lib")
     match result with
     | .ok zig => IO.print zig; return 0
     | .error message => IO.eprintln message; return 1
@@ -444,10 +541,11 @@ def main (args : List String) : IO UInt32 := do
       let text ← IO.FS.readFile path
       let result : Except String String := do
         let snapshot ← Aethel.PointPackage.decode text
+        PointPackage.checkNamedGoals snapshot
         Aethel.PointPackage.admitAnyProofSource snapshot
       match result with
       | .ok name =>
-        IO.println s!"Proof source verified: {name}"
+        IO.println s!"[PROVED] Proof source verified: {name}"
         return 0
       | .error message =>
         IO.eprintln message

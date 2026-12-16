@@ -1,0 +1,3 @@
+pub fn advance(position: fix64, displacement: fix64) -> Result(fix64, MathError) {
+  Fixed.checked_add(position, displacement)
+}

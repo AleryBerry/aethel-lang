@@ -1900,7 +1900,7 @@ pub fn emitOptionResultCombinator(
         const inner_ty = recv_ty.option;
         if (std.mem.eql(u8, cname, "unwrap_or")) {
             try self.w.writeByte('(');
-            try self.emitExpr(recv_expr);
+            try @import("expr.zig").emitOptionValue(self, recv_expr);
             try self.w.writeAll(" orelse ");
             try self.emitCoercedExpr(arg_val, inner_ty);
             try self.w.writeByte(')');
@@ -1912,19 +1912,26 @@ pub fn emitOptionResultCombinator(
             self.indent += 1;
             try self.writeIndent();
             try self.w.writeAll("if (");
-            try self.emitExpr(recv_expr);
+            try @import("expr.zig").emitOptionValue(self, recv_expr);
             try self.w.print(") |__val_{d}| {{\n", .{lbl});
             self.indent += 1;
             try self.writeIndent();
-            try self.w.print("break :blk_{d} @as(?", .{lbl});
-            if (out_inner != null and out_inner.?.* != .err) {
-                try self.emitTy(out_inner.?);
+            try self.w.print("break :blk_{d} ", .{lbl});
+            if (@import("types.zig").isOptionalIdentity(res_ty)) {
+                try self.emitTy(res_ty.?);
+                try self.w.writeAll(".some(");
             } else {
-                try self.w.print("@TypeOf(aethelCall(", .{});
-                try self.emitExpr(arg_val);
-                try self.w.print(", .{{ __val_{d} }}))", .{lbl});
+                try self.w.writeAll("@as(?");
+                if (out_inner != null and out_inner.?.* != .err) {
+                    try self.emitTy(out_inner.?);
+                } else {
+                    try self.w.print("@TypeOf(aethelCall(", .{});
+                    try self.emitExpr(arg_val);
+                    try self.w.print(", .{{ __val_{d} }}))", .{lbl});
+                }
+                try self.w.writeAll(", ");
             }
-            try self.w.writeAll(", aethelCall(");
+            try self.w.writeAll("aethelCall(");
             try self.emitExpr(arg_val);
             try self.w.print(", .{{ __val_{d} }}));\n", .{lbl});
             self.indent -= 1;
@@ -1932,7 +1939,9 @@ pub fn emitOptionResultCombinator(
             try self.w.writeAll("} else {\n");
             self.indent += 1;
             try self.writeIndent();
-            try self.w.print("break :blk_{d} null;\n", .{lbl});
+            try self.w.print("break :blk_{d} ", .{lbl});
+            try @import("expr.zig").emitNone(self, res_ty);
+            try self.w.writeAll(";\n");
             self.indent -= 1;
             try self.writeIndent();
             try self.w.writeAll("}\n");
@@ -1946,7 +1955,7 @@ pub fn emitOptionResultCombinator(
             self.indent += 1;
             try self.writeIndent();
             try self.w.writeAll("if (");
-            try self.emitExpr(recv_expr);
+            try @import("expr.zig").emitOptionValue(self, recv_expr);
             try self.w.print(") |__val_{d}| {{\n", .{lbl});
             self.indent += 1;
             try self.writeIndent();
@@ -1958,7 +1967,9 @@ pub fn emitOptionResultCombinator(
             try self.w.writeAll("} else {\n");
             self.indent += 1;
             try self.writeIndent();
-            try self.w.print("break :blk_{d} null;\n", .{lbl});
+            try self.w.print("break :blk_{d} ", .{lbl});
+            try @import("expr.zig").emitNone(self, res_ty);
+            try self.w.writeAll(";\n");
             self.indent -= 1;
             try self.writeIndent();
             try self.w.writeAll("}\n");
@@ -1973,7 +1984,7 @@ pub fn emitOptionResultCombinator(
             self.indent += 1;
             try self.writeIndent();
             try self.w.writeAll("if (");
-            try self.emitExpr(recv_expr);
+            try @import("expr.zig").emitOptionValue(self, recv_expr);
             try self.w.print(") |__val_{d}| {{\n", .{lbl});
             self.indent += 1;
             try self.writeIndent();
@@ -2098,7 +2109,7 @@ pub fn emitFusedMapUnwrapOr(
         try self.w.writeAll("// Categorical fusion: Option.map |> unwrap_or\n");
         try self.writeIndent();
         try self.w.writeAll("if (");
-        try self.emitExpr(base_expr);
+        try @import("expr.zig").emitOptionValue(self, base_expr);
         try self.w.print(") |__val_{d}| {{\n", .{lbl});
         self.indent += 1;
         try self.writeIndent();

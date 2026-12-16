@@ -1,0 +1,13 @@
+fn main() -> u8 {
+  let dt: fix64 = Fixed.ratio(1, 4);
+  let dvx: fix64 = 2.0 * dt;
+  let dvy: fix64 = -10.0 * dt;
+  let vx: fix64 = 3.0 + dvx;
+  let vy: fix64 = -1.0 + dvy;
+  let dx: fix64 = vx * dt;
+  let dy: fix64 = vy * dt;
+  let x: fix64 = 10.0 + dx;
+  let y: fix64 = 4.0 + dy;
+  let total: fix64 = x + y;
+  return Fixed.byte(total, 4);
+}

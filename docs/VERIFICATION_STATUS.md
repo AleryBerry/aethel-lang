@@ -1,5 +1,12 @@
 # Verification status
 
+## Recent updates (audited in `Audit.lean` & `scripts/verify.sh`)
+
+- **Newly gated Lean modules & theorems**: `Aethel.Native.FixedRuntimeArm` (`check_sound`), `Aethel.Native.CollectionTrace` (`admitted_collectionTrace`), `Aethel.Entities.Pool.Layout` (`metadata_valid`, `column_valid`, `zigOrder_perm`, `zigOrder_sorted`, `zigOrder_ordered`, `place_checkCache`, `place_bounds` for descending-alignment 64-byte-padded column order), `Aethel.Entities.PoolAllocation` (exact `requested_capacity` grant without `extraRows`), `Aethel.Entities.PoolRuntimeImage` (`Image.Valid`, `step_preserves_valid`, `trace_preserves_valid`), `Aethel.Entities.PoolByteCodecs` (`SlotWord` 64-bit little-endian codec round-trip/bounds), `Aethel.Entities.PoolByteRefinement` (`Backing.check_sound`, `Trace.preserves_representation`, `spawn_index_lt`, `despawn_len_pos`), `Aethel.Native.FixedKernel`, and `Aethel.Source.EntityMIR` (`PoolOp`, `PoolStep`, `PoolTrace`, `poolStep_preserves_valid`, `poolTrace_preserves_valid`, `checkStaticAdmit_iff_spec`, `checkStaticAdmit_sound_pool_valid`).
+- **Modularized `PointPermutation`**: Split into `WidthExamples`, `PermCore`, `CollParser`, `ExactBuilder`, `Admit`, and `Aethel.Tests.PointPermutationTests` (all gated by `scripts/verify.sh`).
+- **Zig runtime cache/alignment upgrade**: `aethel-zig/src/runtime/pool.zig` now uses an 8-byte `packed struct(u64)` `Slot`, 64-byte-aligned `slots` and `dense_to_slot` arrays, and explicit 64-byte-aligned SoA column storage (verified by `aethel-zig/src/runtime/pool_layout_test.zig`), and `aethel-zig/src/codegen/collections.zig` lowers `.ids` and `.as_collection`.
+- The point-law suite passed with `--extended`, including collection drivers, composition, negative checks, MIR and linked-entry tampering, and finite descent.
+
 The sequential formal gate is closed for the Lean reference checker. For each admitted sequential reference program, Lean proves a finite, safe byte-machine run that agrees with the checked source semantics. The mixed record-return and packed continuation is also covered.
 
 The production compiler submits versioned MIR to Lean before native lowering by default. This validation is an implemented compiler gate. The opt-in direct LLVM profile also checks the final executable for a narrow class of closed byte-record programs.
@@ -26,7 +33,7 @@ The source files under `aethel-lean/Aethel/` contain the definitions and theorem
 
 ### Compile-time proof statements
 
-`examples/point_laws` exercises explicitly imported `apply`, inline `assert`, `if`/`else` control-flow joins, mutable scalar SSA reassignment, and `unreachable` branch refutation through `verify`, `build`, and `run`. Lean elaborates a single scalar function in the entry module, checks its proof sites, refutes `unreachable` branches via `LawAutoProver.refuteHyps` (or reports concrete counterexample witnesses via `PointLaws.findReachableWitness`), and compares a supplied proof MIR against its canonical artifact. The native route emits a candidate from the Zig AST and lowers the matched, erased operations through generated Zig. Both frontends independently inline earlier same-file scalar helpers with a single expression. The supported operations are saturating subtraction (`-|`), checked subtraction (`-`), saturating addition (`+|`), checked addition (`+`), `min`, `max`, and compound boolean branch guards (`!`, `&&`, `||`, comparisons), with same-width scalar parameters and local or literal arguments. The native entry is `fn main() -> u8`. Source verification also supports scalar parameters. Machine-code correspondence for this format remains separate work.
+`examples/point_laws` exercises explicitly imported `apply`, inline `assert`, `if`/`else` control-flow joins, mutable scalar SSA reassignment, and `unreachable` branch refutation through `verify`, `build`, and `run`. Lean elaborates a single scalar function in the entry module, checks its proof sites, refutes `unreachable` branches via `LawAutoProver.refuteHyps` (or reports concrete counterexample witnesses via `PointLaws.findReachableWitness`), and compares a supplied proof MIR against its canonical artifact. The native route emits a candidate from the Zig AST and lowers the matched, erased operations through generated Zig. Both frontends independently inline earlier same-file scalar helpers with a single expression. The supported operations are saturating subtraction (`-|`), checked subtraction (`-`), saturating addition (`+|`), checked addition (`+`), `min`, `max`, and compound boolean branch guards (`!`, `&&`, `||`, comparisons), with same-width scalar parameters and local or literal arguments. The native entry is `fn main() -> u8`. Source verification also supports scalar parameters. The closed executable profile below checks its exit status against the linked instructions.
 
 A byte-record program can also assert a direct comparison between two fields of its live record between literal writes. Zig emits the runtime record MIR and assertion positions. Lean rederives both from source, checks each assertion on the reached state, and submits the erased body to the existing validated record lowering. Named record laws can compare direct fields with one optional guard. Lean proves the declaration and checks the instantiated guard at each application. An entry file can selectively import a record and use a public law from that record’s defining module through a qualified name, alias, or selective law import. Lean checks the defining module as part of the type identity. Historical snapshots have model support and no source spelling yet.
 
@@ -34,21 +41,160 @@ The collection proof model checks symbolic index, slice, and capacity inequaliti
 
 `aethel verify` discovers fixed collection laws in `LAWS.aethel` or accepts an explicit `--laws` file. It passes those source snapshots to Lean through `aethel-check --source-law`, which accepts `law order() { always sorted(field) }` and `law content() { always perm(field, old(field)) }` for closed fixed collection programs. These laws compare the initial and final live column bytes from the checked execution. Regression coverage includes an odd-length AoSoA tail as well as AoS and SoA.
 
+### Domain checks and native point laws
+
+`DomainVerify.checkIntervalDomain_sound` covers every environment inside a
+supplied box. Bisection covers both halves, and conjunction requires proof
+of both operands. `mod_partition_sound` establishes quotient and remainder
+coverage for a positive modulus. It does not automate the residue proofs.
+The tests include bounds for Collatz arithmetic, a restricted square-root
+midpoint and steps of integer logarithm and population count. These checks
+establish arithmetic bounds, leaving full algorithm correctness separate.
+
+For the recognized parity and affine loop, `Descent.recognizeFlow_evaluates`
+connects the descent semantics to the elaborated body. Admission uses
+`DomainVerify.partition_sound` to combine the bounded descent certificate,
+returning execution and checked result width and postconditions for each
+positive, in-range input satisfying the preconditions. `falsifyFlow_sound`
+checks input preconditions and a finite overflow path that rules out a
+bounded run. The 32-bit Collatz regression finds overflow at input 159487.
+Search exhaustion is inconclusive. The positive 32-bit domain with 64-bit
+working arithmetic uses the separate finite descent certificate.
+
+`Realizes.contract` and `Realizes.extend` require an executable result witness,
+a derivation for the actual function body, the result width bound and every
+postcondition for calls satisfying the preconditions. Extending an existing
+environment requires a fresh function name and valid earlier summaries.
+`optimizeByLaws_equiv` assumes the preconditions and existence of a returning
+execution satisfying the postconditions. `Flow.preserves_widths` applies to
+continuations under `WidthSafe` and a width-correct initial environment.
+
+For a closed scalar `fn main() -> u8`, `PointX86.correspondence` links the
+admitted source, canonical MIR, a returning `Flow.Evaluates` derivation and
+the linked x86-64 Linux exit instructions. Bounded execution search rejects
+unsupported operations and exhausted budgets. `PointELF.correspondence`
+additionally requires successful ZigLite lowering. Its simulation conclusion
+assumes `FlowSafe` and agreement of the initial scalar and function
+environments. The machine exit conclusion holds for every accepted image
+independently of these simulation hypotheses. This checks a specialized
+entry point. It gives no general compiler correctness guarantee for generated
+Zig, library exports, or arbitrary machine code.
+
+For a closed record with assertion sites, `PointRecordELF.correspondence`
+checks the exact proof artifact, regenerates the erased record and uses the
+reference checker to connect its byte-machine execution to the linked exit
+status. The theorem concerns the erased record. The separate assertion
+checker validates the sites before erasure. Record proof packages require
+an executable entry and cannot be exported with `--lib`.
+
+For closed collection entries, `PointCollectionELF.correspondence` connects
+the canonical proof MIR to an independent `ArrFlow.Evaluates` derivation
+from a zero and empty initial state, a result below 256 and the linked exit
+instructions. The executable returns the specialized byte. The checker
+reconstructs the derivation with a finite search budget. This does not
+establish native execution of dynamic collection operations or the memory
+layout of a general collection library.
+
+## Entity pool verification
+
+`Aethel.Entities.Pool` now uses an exact generational-handle-to-dense-row map
+for reads, alongside sparse slot state and the forward/reverse dense arrays.
+The concrete pool proves spawn-to-read and handle freshness; the spawn-to-read
+proof is factored through a row-lookup lemma and passes the bounded Lean check.
+The literal encoding bounds have separate proofs tying them to the declared
+bit widths, which keeps width arithmetic out of the spawn proof's kernel path.
+`Audit.lean` includes these theorems and the four abstract reference-store laws;
+their reported dependencies are standard Lean axioms
+(`propext` and `Quot.sound`). Entity component regressions cover packing,
+spawn/read, empty-store foreign handles, capacity, stale handles after despawn,
+generation-advancing slot reuse, and swap-pop compaction. These tests are component checks.
+
+`PoolLaws` and `PoolSpawn` establish the row and issuance invariants for
+empty stores and preserve them through spawn and despawn, including when
+swap removal relocates the last dense row. The theorem
+`Aethel.Entities.Pool.reachable_wellFormed` covers raw transitions.
+The verified store packages a raw store with this invariant. Its four audited
+laws establish read-after-spawn, freshness, preservation of other handles,
+and permanent invalidation after removal, including subsequent slot reuse.
+The audit also checks bounded packed-handle round trips.
+
+`PoolRuntime` strengthens the invariants to relate sparse lookup to the
+logical handle map, proves `brand_range` and `gen_bound`, and establishes
+`packedResolve_eq` for packed 64-bit handle resolution.
+`PoolRuntimeImage` defines a representable runtime `Image` with explicit
+`freeHead`/`freeNext` chains and proves `step_preserves_valid` and
+`trace_preserves_valid`. `PoolByteCodecs` provides little-endian codecs for
+scalars, packed handles, and 64-bit `SlotWord`s with round-trip and bounds
+proofs. `PoolByteRefinement` defines `Pool.Byte.Backing`, `Backing.check_sound`,
+and `Trace.preserves_representation` over `Core.State` byte storage, while
+`PoolAllocation` models exact `requested_capacity` allocation. These results
+establish logical and byte-state refinement in Lean; machine-code
+correspondence and compiled Zig execution remain separate.
+
+## Entity source admission
+
+The `aethel.entity.v1` path elaborates a restricted sequential pool program
+in Lean and emits a typed operation tree with the package snapshot. It
+supports the pool example and the follow benchmark, including bounded
+literal ranges, lookup through optional identities and nested projections.
+`EntityMIR` defines an independent `denote` semantics over `Runtime.Image`
+and static no-runtime-error admission (`checkStaticAdmit`, `checkIntRanges`,
+`checkVecBounds`, `checkSpawnCapacity`), with `checkStaticAdmit_iff_spec` and
+`checkStaticAdmit_sound_pool_valid` proving that admitted programs never reach an
+error/trap state and form valid `PoolTrace`s. The theorem `validate_iff`
+establishes exact equality with the canonical encoding. Correctness of
+source elaboration, native lowering and linked machine code remains separate.
+Run `python3 scripts/test_entity_mir.py` after building the CLI and checker
+to exercise default execution and rejection of altered operations and sources.
+
 ## Production validation
 
 `aethel build` and `aethel run` validate by default. The compiler snapshots the entry source and the candidate MIR in a private build directory. Lean checks the candidate against that source. A validation failure or unsupported format stops the build.
 
 The Zig emitters in `aethel-zig/src/verify/` produce candidate MIR and certificates. Native lowering consumes admitted artifacts for record, pure, collection, ownership, and Rust-call programs. For packed and mixed programs, Lean derives a physical byte plan from the admitted artifact. Standalone packed programs currently use Lean's typed packed frontend to emit the candidate.
 
-Proof-bearing collection entry modules are routed through Lean for canonical proof MIR when the Zig scalar point-MIR emitter declines them. A caller-supplied `--validated-mir` remains an untrusted candidate and is compared against Lean's source-derived collection MIR before lowering. The collection emitter lowers array initialization, reads, writes, swaps, copies, and structured `for`/`while` flows to Zig. Scalar-state loops, array-backed loops with checked reads (including a read-only loop read covered by native build/run), array writes, scalar multiplication, helper-only collection fallback, and mutable-array copy-back each have native build/run regressions. A tampered collection MIR candidate is rejected before an executable is produced. A branch-write probe is rejected before proof MIR generation with “cannot write to immutable slice,” despite accepting the same write linearly. An immutable-array helper call fails its body bound obligation with `arr_0.len = 0`. The collection parser builds scalar and array loop update lists, parses `while`, retains function postconditions, and represents earlier-helper calls with explicit call nodes, call-site precondition checks, and mutable-array copy-back. The composed `find_index` regression checks the caller-side use of the helper's exact prefix postcondition, `always forall k in 0..result => arr[k] != target`, through `assert { always forall k in 0..found => data[k] != 10 }`.
+Proof-bearing collection entry modules are routed through Lean for canonical proof MIR when the Zig scalar point-MIR emitter declines them. A caller-supplied `--validated-mir` remains an untrusted candidate and is compared against Lean's source-derived collection MIR before lowering. The ZigLite collection emitter handles array initialization, reads, writes, swaps, copies, and structured `for`/`while` flows. Closed native entries use the independently checked specialization described above. Scalar-state loops, array-backed loops with checked reads (including a read-only loop read covered by native build/run), array writes, scalar multiplication, helper-only collection fallback, and mutable-array copy-back each have native build/run regressions. A tampered collection MIR candidate is rejected before an executable is produced. A branch-write probe is rejected before proof MIR generation with “cannot write to immutable slice,” despite accepting the same write linearly. An immutable-array helper call fails its body bound obligation with `arr_0.len = 0`. The collection parser builds scalar and array loop update lists, parses `while`, retains function postconditions, and represents earlier-helper calls with explicit call nodes, call-site precondition checks, and mutable-array copy-back. The composed `find_index` regression checks the caller-side use of the helper's exact prefix postcondition, `always forall k in 0..result => arr[k] != target`, through `assert { always forall k in 0..found => data[k] != 10 }`.
 
-On the latest verified snapshot, `bash scripts/verify.sh` passed: the source audit checked 178 Lean files with no proof holes or project axioms, `lake build` completed 351 jobs, `lake exe aethel-check` passed 250 Lean litmus fixtures, source verification passed 164 accepted and 150 rejected fixtures, and the 1,368-declaration dependency audit allowed only standard Lean axioms. Zig 0.17.0 `zig build` and `zig build test` passed. `python3 scripts/verify_litmus_source.py` passed with 170 results and 137 rejections. The full `scripts/test_point_laws.py` suite passed its positive and negative checks and native drivers for `clamp_all`, `count_above`, `bounded_search`, `bubble_pass`, and multi-function composition, including the caller-side `find_index` prefix-law assertion, violated-`when` call-site check, and tampered MIR rejection. Source verification also passed MIR emission/matching/tamper checks and validated native lowering across 334 corpus programs plus both mixed programs; altered source MIR and packed layouts were rejected. Separately, the exact-target build `lake build Aethel.Entities.StoreSpec Aethel.Tests.EntityTests` completed successfully (3 jobs). `#print axioms` reported only `propext` and `Quot.sound` for the four `StoreSpec` reference laws, and only `propext` for each of the eight named `EntityTests` counterexamples. These entity modules are not imported by `Audit.lean` or `scripts/verify.sh`, so their successful builds and axiom findings are not part of the 1,368-declaration audit. These compiler checks do not extend the theorem establishing machine-code correspondence, and the full program checker and safety gate remain open.
+`lowerArr_correct` proves a forward simulation to ZigLite for an accepted
+lowering and successful collection run. It assumes initial state agreement,
+`ArrLowerShape` and `ArrFlowLowerValid`. The fragment includes array mutations,
+branches, and loops with stable range upper bounds and no body writes to cached
+bounds. Helper calls are restricted to argument-free constant returns without
+array outputs. Returns preserve the control value. Normal continuations also
+preserve state agreement. This theorem concerns ZigLite semantics. Rendering
+and compilation of general Zig code remain outside it.
+
+The collection proof model now defines `ArrWidthCtx`, `fitsWidth`, and
+`WellTypedArrState` separately from Nat-valued `ArrVal`. The invariant constrains
+typed scalars and only in-bounds cells of typed arrays. Proved operation-level
+lemmas cover array initialization, in-bounds reads, writes, swaps, and copies,
+with explicit fit, width-compatibility, and bounds premises; the parser records
+per-SSA scalar/array widths and copy edges in each parsed function. Its local
+unsigned literal inference follows the first element's minimum width for the
+supported range, rejects unknown/incompatible widths, and checks width growth
+for supported arithmetic expressions. Parser regression guards cover literal
+inference, reads/writes, calls, SSA copies, and arithmetic boundaries.
+
+`ArrFlow.runAux_preserves_wellTyped` composes the logical width results
+given acceptance, width contracts, a well-typed input satisfying the facts
+and a successful run. `ArrAccepted.runAux_iff_evaluates` also needs
+`GuardedExits` so measure exhaustion cannot masquerade as loop termination,
+including inside helpers. Deriving these premises for every parsed program
+remains open. These theorems alone establish neither physical memory safety
+nor native correspondence.
+
+The current `bash scripts/verify.sh` run audited 240 Lean files and 1,536
+declarations. Source verification passed 164 accepted and 150 rejected
+fixtures. The dependency audit includes the abstract `StoreSpec` laws,
+selected pool and entity counterexamples, the point-law proofs and linked
+entry checks. The source litmus gate counts full programs separately below.
+Zig 0.17.0 build and unit tests and the direct LLVM native suite also passed.
 
 For a mixed program, the generated executable runs the producer and checks its handoff byte. It keeps the producer storage live while executing the derived packed byte accesses, then checks the final packed image before reporting the admitted result. Rust calls use the admitted call order, import names, and byte-slice arguments. Their implementations remain subject to foreign contracts.
 
 Use `--validated-mir <file.mir>` to submit a saved candidate. Use `--unchecked` explicitly for development outside the reference scope. By default, validated builds use the zvm-managed Zig 0.17.0 self-hosted backend with `-fno-llvm -fno-lld`.
 
-The validated native regression matched 334 accepted corpus programs and two mixed cases. It also checked that altered source MIR and packed layouts fail before producing an executable. These tests exercise the bridge and do not establish a theorem about generated machine code.
+The validated native regression matched 335 accepted corpus programs and two mixed cases across resumed runs. Host contention required a 180-second harness timeout for the remaining cases. Compiler proof deadlines were unchanged. It also checked that altered source MIR and packed layouts fail before producing an executable. These tests exercise the bridge and do not establish a theorem about generated machine code.
 
 ## Trust boundary and open work
 
@@ -60,9 +206,34 @@ With `--backend llvm`, Lean checks the linked static x86-64 Linux ELF against th
 
 For Rust calls, provide a standalone Rust source with `--rust` and an access contract with `--rust-model`. Each supported call lends one exclusive byte through a pointer and a length of one. Lean compares the native call, its byte effects, and its return against the source call and model. The checked leaf can store an immediate byte through that pointer and return. The checker follows the actual linked call target.
 
-The proofs assume the specified ELF loading behavior, an aligned entry stack with 136 writable private bytes below its stack pointer, and the Linux exit syscall. Record and scratch storage fit within 128 byte slots. The dependency audit includes `RetainedRecord.correspondence` and `RetainedForeign.correspondence`. Packed and mixed layouts, other Rust ABI shapes, and general Zig-generated executables still need machine-code correspondence.
+The proofs assume the specified ELF loading behavior, an aligned entry stack with 136 writable private bytes below its stack pointer, and the Linux exit syscall. Record and scratch storage fit within 128 byte slots. The dependency audit includes `RetainedRecord.correspondence` and `RetainedForeign.correspondence`. Other packed layouts, mixed layouts, other Rust ABI shapes, and general Zig-generated executables still need machine-code correspondence.
 
-The 250 Lean litmus fixtures include component and predicate checks. Full-language source litmus programs are tracked separately. Component tests do not count toward the planned 250-plus full-language programs.
+The direct LLVM x86-64 Linux profile also admits one packed update.
+The two unsigned four-bit fields start at 3 and 10. The executable initializes
+slot zero at entry RSP minus one, reads 0xA3, writes 0xA6 and reads it back.
+It returns the unchanged upper field, 10. `RetainedPacked.correspondence`
+connects the matched source and MIR, kernel byte accesses, and linked ELF
+execution. `PackedPair.update_fields` proves that masking and setting the low
+nibble to six preserves the upper nibble for every byte. The executable
+checker restricts the layout, values and operation sequence to this example.
+The native tests reject a changed store or missing load even when the binary
+still exits with 10.
+
+## Full-language source litmus gate
+
+The source regression gate passes with 322 standalone scenarios in 12 domains
+(575 complete programs). The reviewed grouping in `tests/litmus-source/scenarios.json`
+counts related parameter variations once and runs every variation. New entries
+need a distinct semantic purpose and an explicit expectation. The audit checks
+unique membership, complete coverage, both verdicts in each domain and a
+minimum of 250 standalone scenarios. Semantic grouping requires human review.
+The 250 Lean component fixtures contribute no credit.
+
+Seven foreign-call and 22 scoped-parallel scenarios run separately from the
+threshold. Across all 623 files, Lean checked 335 results and 288 rejections.
+The Zig frontend matched the source-only expectations. One valid signature
+has an invalid external write model that only Lean receives. This gate
+measures regression coverage within the supported language fragments.
 
 ## Scoped record invariants
 
@@ -86,13 +257,47 @@ This builds Lean, runs regressions, and audits theorem dependencies. Select Zig 
 python3 scripts/test_source_verification.py aethel-lean/.lake/build/bin/aethel-check --validated-native aethel-zig/zig-out/bin/aethel
 ```
 
-Run `python3 scripts/verify_litmus_source.py` for the source litmus suite. The checker also accepts versioned MIR and exposes its other commands through `--help`. See [the engineering plan](ENGINEERING_PLAN.md) for the broader implementation sequence.
+The Lean script includes the source litmus gate. Run `python3 scripts/verify_litmus_source.py --compiler aethel-zig/zig-out/bin/aethel` to compare frontend verdicts. Use `--domain stale-facts` to select one domain. The checker also accepts versioned MIR and exposes its other commands through `--help`. See [the engineering plan](ENGINEERING_PLAN.md) for the broader implementation sequence.
+
+Run the point-law suite with the extended proof deadline for each compiler
+`verify`, `build`, and `run` invocation. The default 30-second deadline can
+expire during `clamp_all` verification.
+
+```sh
+python3 scripts/test_point_laws.py --extended aethel-zig/zig-out/bin/aethel aethel-lean/.lake/build/bin/aethel-check
+```
 
 Test the direct LLVM profile with Clang 17.0.0 and LLD 17.0.0 on `PATH`.
 
 ```sh
 python3 scripts/test_llvm_native.py aethel-zig/zig-out/bin/aethel aethel-lean/.lake/build/bin/aethel-check
 ```
+
+## Scalar companion proofs
+
+The scalar companion driver re-elaborates the package and checks the full source
+snapshot in the generated theorem type. It audits the elaborated terms and any
+executable result witnesses with Lean's transitive axiom collector. The local
+checker accepts proofs of the exact fact context and conclusion at assertions,
+arithmetic obligations, calls, returns, and loop entry, back edges and decreases.
+`proveWith_sound` connects this check to semantic entailment. Structural and
+typing checks still run. The ordinary no-proof path supplies empty evidence.
+
+For a nonrecursive contracted function containing an unmeasured loop outside
+the finite descent path, `Realizes.contract` establishes a finite
+`Flow.Evaluates` return, width and postconditions. `Realizes.extend` carries
+that return into the checked environment used by callers. The witness must
+work for every base function environment under the source preconditions.
+This is stronger than assuming just the preceding callees' contracts. Entry
+functions with unmeasured loops and recursive functions with unmeasured loops
+remain unsupported. Local goals use symbolic contexts that may be stronger
+proof obligations than the reachable executions alone.
+
+The CLI regression in `scripts/test_point_laws.py` checks a nonlinear decrease,
+an unmeasured countdown proved by induction, stale bodies and contracts,
+disallowed dependencies and Zig library emission. These tests are component
+regressions. They do not prove collection companion admission, scalar-to-Zig
+correspondence, byte refinement, or linked machine safety.
 
 ## Pointwise Law Verification & Counterexample Refutation (Milestones 1–5)
 
@@ -104,3 +309,58 @@ python3 scripts/test_llvm_native.py aethel-zig/zig-out/bin/aethel aethel-lean/.l
   - Symbolic `ArrVal` / `ArrTerm` / `ArrExpr` / `ArrProp` model with McCarthy read-over-write simplification (`simplifyArrProp_holds`), congruence-preserving scalar abstraction (`proveArrScalar_sound`), bounded range quantifier instantiation & extension (`instantiateForalls_sound`, `proveForallRange_sound`), and permutation closure (`provePerm_sound`, `ArrVal.swap_perm`).
   - Proof-carrying `ArrFlow` / `ArrAccepted` enforces mandatory `idx < arr.len` bounds on every read, write, and `swap`, frames disjoint writes/swaps (`disjointWriteFacts_holds`, `disjointSwapFacts_holds`), and refines to physical byte collections (`arrBounds_refines_byteCollection`, `ArrAccepted.bounds_and_asserts_safe`).
   - `admitCollectionProofSource` and unified `PointMIR.lean` entrypoints verify slice/array programs, `forall k in lo..hi => ...`, `swap(arr, i, j)`, and `perm(arr, old(arr))`.
+
+## Deterministic Q32.32 scalar
+
+Import `Aethel.Math.Fix64` in Lean. The copyable `Aethel.Fix64` value
+represents a signed 64-bit integer divided by 2^32. All bit patterns are
+valid. The wire representation is eight little-endian bytes. The arithmetic
+contract is `aethel-fix64-v1`. Conversion from SG raw values requires rescaling.
+
+`Fix64.fromRaw` and `toRaw` use Int64. Checked constructors `fromInt`,
+`fromRatio` and `parse` return the same explicit error type as `add`,
+`sub`, `mul`, `div`, `neg`, `abs` and `sqrt`. Each operation rounds once
+to nearest with even ties before range checking. The alternatives
+`addSat`, `subSat` and `mulSat` clamp the rounded result. Integer output
+uses `floor`, `ceil`, `trunc` or `round`. Decimal input accepts an optional
+sign, digits and an optional point followed by digits. Output is exact.
+
+Lean checks scalar packing, overflow, nearest-even arithmetic, saturation,
+nearest square root, negative square-root rejection and inverse byte codecs.
+Decimal round trips have example coverage. These component tests do not
+count as full-language programs. The byte codec alone establishes no
+machine memory safety. The closed source profile below has separate evidence.
+
+### Closed fix64 programs and the direct LLVM backend
+
+See [the motion example](../examples/fixed_motion/README.md). The Lean
+frontend parses immutable bindings, exact decimal ratios, scalar operations,
+dot products and lengths. It rejects arithmetic errors before emission.
+`FixedProgram.evaluate_sound` proves successful evaluation has a derivation
+in the independent arithmetic and byte observation semantics of the parsed
+program. `nearest_unique` and `root_unique` prove uniqueness of the specified
+rounding results. Tokenization and decimal digit decoding define the input
+boundary. There is no separate proof against a textual grammar.
+
+The v16 constant record contains the original source, contract version and
+observed byte. Admission regenerates the canonical artifact from the private
+source snapshot. Both backends fold the program before lowering.
+`FixedProgram.Accepted.correspondence` connects the parsed program to
+execution of the actual linked exit instructions under the existing
+x86-64 Linux ELF model. `Accepted.same_status` proves two accepted images
+of the same source agree on the result. This proof applies only to the
+direct LLVM path. Zig-generated binaries have regression coverage.
+
+`FixedMotion.step_correct` proves the checked two-axis semi-implicit Euler
+update satisfies the rounded displacement equations. `rollback_replay`
+proves a successful checkpoint can resume the same ordered inputs.
+The motion library operates in Lean. Source programs can spell out the
+same arithmetic, and the fixture checks each output byte of both position
+coordinates and the signed vertical velocity. Dynamic state, loops, general
+records containing fix64, native runtime arithmetic and ARM machine-code
+correspondence remain open.
+
+Run `python3 research/fix64/conformance.py --lean` for the separate
+differential test. The C research probe needs 128-bit integer support.
+Native vectors and the fixed-order replay test exercise particular builds.
+They do not prove compiler correctness or general simulation determinism.

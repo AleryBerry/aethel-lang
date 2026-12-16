@@ -1,3 +1,4 @@
+import Aethel.Laws.PointLaws
 import Lean.Data.Json.FromToJson
 import Lean.Data.Json.Parser
 import Aethel.Source.SourceSyntax
@@ -26,6 +27,8 @@ structure CheckedSnapshot where
   currentVersion : snapshot.version = 1
   uniqueKeys : (snapshot.modules.map Source.key).Nodup
   hasEntry : snapshot.entry ∈ snapshot.modules.map Source.key
+  /-- Kernel-checked companions are provided in memory. JSON can never supply proofs. -/
+  evidence : List {d : PointLaws.Declaration // d.Valid}
 
 /-- This decodes the transport envelope. Admission also needs to check imports
     and elaborate the source and MIR. -/
@@ -36,7 +39,7 @@ def decode (input : String) : Except String CheckedSnapshot := do
     if keys.any String.isEmpty then throw "empty proof package module key"
     if unique : keys.Nodup then
       if entry : snapshot.entry ∈ keys then
-        return ⟨snapshot, version, unique, entry⟩
+        return ⟨snapshot, version, unique, entry, []⟩
       else throw "missing proof package entry module"
     else throw "duplicate proof package module key"
   else throw "unsupported proof package snapshot version"
@@ -106,8 +109,12 @@ private def tokenizeProof : List Char → List Char → List String
   | '-' :: '>' :: chars, word => emitProofToken word ("->" :: tokenizeProof chars [])
   | '-' :: '|' :: chars, word => emitProofToken word ("-|" :: tokenizeProof chars [])
   | '+' :: '|' :: chars, word => emitProofToken word ("+|" :: tokenizeProof chars [])
+  | '*' :: '|' :: chars, word => emitProofToken word ("*|" :: tokenizeProof chars [])
   | '-' :: '%' :: chars, word => emitProofToken word ("-%" :: tokenizeProof chars [])
   | '+' :: '%' :: chars, word => emitProofToken word ("+%" :: tokenizeProof chars [])
+  | '*' :: '%' :: chars, word => emitProofToken word ("*%" :: tokenizeProof chars [])
+  | '<' :: '<' :: chars, word => emitProofToken word ("<<" :: tokenizeProof chars [])
+  | '>' :: '>' :: chars, word => emitProofToken word (">>" :: tokenizeProof chars [])
   | '=' :: '=' :: chars, word => emitProofToken word ("==" :: tokenizeProof chars [])
   | '!' :: '=' :: chars, word => emitProofToken word ("!=" :: tokenizeProof chars [])
   | '<' :: '=' :: chars, word => emitProofToken word ("<=" :: tokenizeProof chars [])
@@ -120,7 +127,7 @@ private def tokenizeProof : List Char → List Char → List String
   | c :: chars, word =>
     if c.isWhitespace then
       emitProofToken word (tokenizeProof chars [])
-    else if "{}[]().,:=;<>+-*!".contains c then
+    else if "{}[]().,:=;<>+-*!/%&|^".contains c then
       emitProofToken word (String.singleton c :: tokenizeProof chars [])
     else
       tokenizeProof chars (c :: word)
@@ -178,6 +185,7 @@ private def collectLaws (key : String) : Nat → Nat → List String → Except 
   | fuel + 1, 0, "pub" :: "law" :: name :: rest => do
     let (law, tail) ← parseLawSource key true name rest
     return law :: (← collectLaws key fuel 0 tail)
+  | fuel + 1, 0, "law" :: "{" :: rest => collectLaws key fuel 1 rest
   | fuel + 1, 0, "law" :: name :: rest => do
     let (law, tail) ← parseLawSource key false name rest
     return law :: (← collectLaws key fuel 0 tail)
@@ -227,7 +235,7 @@ private def resolveExample (source : String) (qualifier : Option String) (law : 
     ⟨"Backup", "pub law damage(hp: u32) { always hp <= hp }"⟩,
     ⟨"main", source⟩]⟩
   let checked : CheckedSnapshot := ⟨snapshot, rfl, by change (["Combat", "Backup", "main"] : List String).Nodup; decide,
-    by change "main" ∈ (["Combat", "Backup", "main"] : List String); decide⟩
+    by change "main" ∈ (["Combat", "Backup", "main"] : List String); decide, []⟩
   match checked.resolveLaw "main" qualifier law with
   | .ok found => found.moduleKey == "Combat" && found.name == law
   | .error _ => false

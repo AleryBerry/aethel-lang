@@ -1,11 +1,113 @@
+import Aethel.Native.PointCollectionELF
+import Aethel.Laws.ZigArrCorrect
+import Aethel.Native.PointRecordELF
+import Aethel.Laws.DomainVerify
+import Aethel.Laws.LawOptimize
+import Aethel.Native.PointELF
+import Aethel.Laws.ArrAdequacy
+import Aethel.Math.FixedDeterminism
+import Aethel.Native.FixedExit
+import Aethel.Math.Fix64
+import Aethel.Laws.StrictFloat
+import Aethel.Entities.PoolRuntime
+import Aethel.Source.EntityMIR
 import Aethel.Native.Correspondence
+import Aethel.Native.RetainedPacked
+import Aethel.Native.GeneralPacked
+import Aethel.Native.RetainedMixed
 import Aethel.Source.SequentialVerification
 import Aethel.Layout.RecordInvariant
 import Aethel
 import Aethel.Tests.LitmusCorpus
+import Aethel.Entities.Pool
+import Aethel.Entities.PoolVerified
+import Aethel.Laws.ZigLite
+import Aethel.Tests.EntityTests
+import Aethel.Laws.LawEvidence
+import Aethel.Laws.Descent
+import Aethel.Entities.PoolAllocation
+import Aethel.Entities.PoolLayout
+import Aethel.Entities.PoolRuntimeImage
+import Aethel.Entities.PoolByteCodecs
+import Aethel.Entities.PoolByteRefinement
+import Aethel.Native.CollectionTrace
+import Aethel.Native.FixedKernel
+import Aethel.Native.FixedRuntimeArm
+
+#print axioms Aethel.Native.FixedRuntimeArm.check_sound
+#print axioms Aethel.CollectionTrace.admitted_collectionTrace
+#print axioms Aethel.Entities.Pool.Layout.metadata_valid
+#print axioms Aethel.Entities.Pool.Layout.column_valid
+#print axioms Aethel.EntityMIR.poolStep_preserves_valid
+#print axioms Aethel.EntityMIR.poolTrace_preserves_valid
+
+#print axioms Aethel.EntityMIR.validate_iff
+#print axioms Aethel.PointLaws.signedInterpret_eq_bitvec_toInt
+#print axioms Aethel.PointLaws.Width.signedRank_order
+#print axioms Aethel.StrictFloat.nearestEven_fraction
+#print axioms Aethel.StrictFloat.toInt?_spec
+#print axioms Aethel.StrictFloat.nan_unordered
+#print axioms Aethel.StrictFloat.nan_arithmetic
+#print axioms Aethel.StrictFloat.eval_valid
+#print axioms Aethel.StrictFloat.signedZero
+#print axioms Aethel.StrictFloat.third64
+#print axioms Aethel.StrictFloat.contraction_changes_result
+#print axioms Aethel.StrictFloat.gradual_underflow
+#print axioms Aethel.StrictFloat.exceptional_results
+#print axioms Aethel.StrictFloat.conversion_boundaries
+#print axioms Aethel.Entities.Pool.Runtime.despawn_refines
+#print axioms Aethel.Entities.Pool.Runtime.resolve_eq
+#print axioms Aethel.Entities.Pool.Runtime.get_refines
+#print axioms Aethel.Entities.Pool.Runtime.empty_valid
+#print axioms Aethel.Entities.Pool.Runtime.available_iff
+#print axioms Aethel.Entities.Pool.Runtime.full_refines
+#print axioms Aethel.Entities.Pool.Runtime.spawn_valid
+#print axioms Aethel.Entities.Pool.Runtime.spawn_refines
+#print axioms Aethel.Entities.Pool.Runtime.reachable_valid
+#print axioms Aethel.Entities.Pool.Runtime.pop_linked
+#print axioms Aethel.Entities.Pool.Runtime.initial_linked
+#print axioms Aethel.Entities.Pool.Runtime.push_linked
+#print axioms Aethel.PointPackage.splitFinite_sound
+#print axioms Aethel.Descent.check_sound
+#print axioms Aethel.Descent.range_sound
+#print axioms Aethel.Descent.Finishes.runs
+#print axioms Aethel.Descent.Runs.unique
+#print axioms Aethel.Tests.EntityTests.stale_handle_reuse_aba
+#print axioms Aethel.Tests.EntityTests.self_follow_alias
+#print axioms Aethel.Tests.EntityTests.despawn_during_iteration
+#print axioms Aethel.Tests.EntityTests.compaction_moves_target
+#print axioms Aethel.Tests.EntityTests.cyclic_follow_order_dependence
+#print axioms Aethel.Tests.EntityTests.generation_saturation
+#print axioms Aethel.Tests.EntityTests.foreign_world_handle
+#print axioms Aethel.Tests.EntityTests.stale_epoch_cache
 
 -- Run through `lake env lean Audit.lean`; the verification script rejects
 -- nonstandard axioms in these exported proof dependencies.
+#print axioms Aethel.Entities.Pool.unpack_packHandle
+#print axioms Aethel.Entities.Pool.spawn_frame_on_wf
+#print axioms Aethel.Entities.Pool.empty_wellFormed
+#print axioms Aethel.Entities.Pool.rowsExact_unique_handle
+#print axioms Aethel.Entities.Pool.despawn_success_get_none
+#print axioms Aethel.Entities.Pool.spawn_wellFormed
+#print axioms Aethel.Entities.Pool.reachable_wellFormed
+#print axioms Aethel.Entities.Pool.despawn_wellFormed
+#print axioms Aethel.Entities.Pool.verified_spawn_get
+#print axioms Aethel.Entities.Pool.verified_fresh
+#print axioms Aethel.Entities.Pool.verified_frame
+#print axioms Aethel.Entities.Pool.verified_despawn_kills
+#print axioms Aethel.PointPackage.lowerExpr_correct
+#print axioms Aethel.PointPackage.lowerArr_return_preserves
+#print axioms Aethel.PointPackage.lowerArr_bind_executes_assignment
+#print axioms Aethel.Entities.Pool.spawn_satisfies_spawn_get
+#print axioms Aethel.Entities.Pool.spawn_satisfies_fresh
+#print axioms Aethel.Entities.Pool.slotLimit_matches_width
+#print axioms Aethel.Entities.Pool.generationLimit_matches_width
+#print axioms Aethel.Entities.Pool.brandLimit_matches_width
+#print axioms Aethel.Entities.Pool.brandShift_matches_width
+#print axioms Aethel.Entities.ref_satisfies_spawn_get
+#print axioms Aethel.Entities.ref_satisfies_despawn_kills
+#print axioms Aethel.Entities.ref_satisfies_frame
+#print axioms Aethel.Entities.ref_satisfies_fresh
 #print axioms Aethel.Regex.nullable_correct
 #print axioms Aethel.Regex.deriv_correct
 #print axioms Aethel.Regex.accepts_correct
@@ -1290,7 +1392,6 @@ import Aethel.Tests.LitmusCorpus
 
 #print axioms Aethel.Structured.BranchFacts.natUpper_sound
 
-#print axioms Aethel.SourceVerification.SliceEndpoint.dispatch_executes
 #print axioms Aethel.Functional.Term.eval_natToByte_exact
 
 #print axioms Aethel.MeasuredRecursion.Evaluates.then
@@ -1330,6 +1431,12 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.NativeReference.recordTrace_sound
 #print axioms Aethel.NativeReference.rustTrace_sound
 #print axioms Aethel.NativeLinuxX86.RetainedRecord.correspondence
+#print axioms Aethel.NativeLinuxX86.RetainedPacked.correspondence
+#print axioms Aethel.NativeLinuxX86.GeneralPacked.correspondence
+#print axioms Aethel.NativeLinuxX86.GeneralPacked.replay_complete
+#print axioms Aethel.NativeLinuxX86.MixedStack.separate
+#print axioms Aethel.NativeLinuxX86.RetainedMixed.correspondence
+#print axioms Aethel.NativeLinuxX86.PackedPair.update_fields
 #print axioms Aethel.NativeLinuxX86.RetainedForeign.correspondence
 
 #print axioms Aethel.PointLaws.Code.check_entry_sound
@@ -1384,6 +1491,14 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.PointCollections.runArrFor_return_inv
 #print axioms Aethel.PointCollections.arrBounds_refines_byteCollection
 #print axioms Aethel.PointCollections.ArrVal.swap_perm
+#print axioms Aethel.PointCollections.ArrVal.ofList_fits
+#print axioms Aethel.PointCollections.ArrVal.write_fits
+#print axioms Aethel.PointCollections.ArrVal.swap_fits
+#print axioms Aethel.PointCollections.arrayInit_runAux_preserves_wellTyped
+#print axioms Aethel.PointCollections.arrayRead_preserves_wellTyped
+#print axioms Aethel.PointCollections.arrayWrite_preserves_wellTyped
+#print axioms Aethel.PointCollections.arraySwap_preserves_wellTyped
+#print axioms Aethel.PointCollections.arrayCopy_preserves_wellTyped
 #print axioms Aethel.SourceVerification.CollectionLawKind.check_sound
 #print axioms Aethel.SourceVerification.ColumnObservation.acceptedLaw
 
@@ -1398,7 +1513,6 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.PointPackage.Flow.erase_runAuxWith
 #print axioms Aethel.PointPackage.AcceptedBlock.traceSafe_and_cont_with
 #print axioms Aethel.PointPackage.AcceptedBlock.unreachable_never_reached_with
-#print axioms Aethel.PointPackage.AcceptedBlock.ret_holds_with
 #print axioms Aethel.PointPackage.AcceptedBlock.ret_holds_rec
 #print axioms Aethel.ComparisonLaws.sumEquality_law
 #print axioms Aethel.ComparisonLaws.sumCompare_law
@@ -1409,3 +1523,90 @@ import Aethel.Tests.LitmusCorpus
 #print axioms Aethel.ContainerTrace.check_sound
 #print axioms Aethel.ContainerTrace.snapshotContents_agree
 #print axioms Aethel.ContainerTrace.snapshotProbePath
+#print axioms Aethel.Fixed64.pack_ok_iff
+#print axioms Aethel.Fixed64.pack_overflow_iff
+#print axioms Aethel.Fixed64.roundEven_correct
+#print axioms Aethel.Fixed64.add_ok_iff
+#print axioms Aethel.Fixed64.sub_ok_iff
+#print axioms Aethel.Fixed64.abs_ok_iff
+#print axioms Aethel.Fixed64.neg_ok_iff
+#print axioms Aethel.Fixed64.mul_ok_iff
+#print axioms Aethel.Fixed64.div_ok_iff
+#print axioms Aethel.Fixed64.mul_nearest
+#print axioms Aethel.Fixed64.div_nearest
+#print axioms Aethel.Fixed64.saturate_correct
+#print axioms Aethel.Fixed64.nearestSqrt_correct
+#print axioms Aethel.Fixed64.sqrt_correct
+#print axioms Aethel.Fixed64.decode_encode
+#print axioms Aethel.Fixed64.encode_decode
+#print axioms Aethel.Fix64.roundtrip
+#print axioms Aethel.Fixed64.sqrt_negative
+#print axioms Aethel.Fixed64.nearestSqrt_fits
+#print axioms Aethel.Fixed64.round_correct
+#print axioms Aethel.Fixed64.fromInt_ok_iff
+#print axioms Aethel.Fixed64.fromRatio_ok_iff
+#print axioms Aethel.Fixed64.nearest_unique
+#print axioms Aethel.Fixed64.root_unique
+#print axioms Aethel.FixedProgram.evaluate_sound
+#print axioms Aethel.FixedProgram.Accepted.correspondence
+#print axioms Aethel.FixedProgram.Accepted.same_status
+#print axioms Aethel.FixedMotion.integrate_correct
+#print axioms Aethel.FixedMotion.step_correct
+#print axioms Aethel.FixedMotion.replay_append
+#print axioms Aethel.FixedMotion.rollback_replay
+#print axioms Aethel.FixedMotion.dot_correct
+#print axioms Aethel.FixedMotion.lengthSquared_correct
+#print axioms Aethel.FixedMotion.length_correct
+#print axioms Aethel.Entities.Pool.Layout.insertDesc_perm
+#print axioms Aethel.Entities.Pool.Layout.zigOrder_perm
+#print axioms Aethel.Entities.Pool.Layout.insertDesc_sorted
+#print axioms Aethel.Entities.Pool.Layout.zigOrder_sorted
+#print axioms Aethel.Entities.Pool.Layout.zigOrder_ordered
+#print axioms Aethel.Entities.Pool.Layout.place_checkCache
+#print axioms Aethel.Entities.Pool.Layout.place_bounds
+#print axioms Aethel.Entities.Pool.Runtime.packedResolve_eq
+#print axioms Aethel.Entities.Pool.Runtime.valid_representable
+#print axioms Aethel.Entities.Pool.Runtime.Image.initial_valid
+#print axioms Aethel.Entities.Pool.Runtime.Image.spawn_valid
+#print axioms Aethel.Entities.Pool.Runtime.Image.despawn_valid
+#print axioms Aethel.Entities.Pool.Runtime.Image.step_preserves_valid
+#print axioms Aethel.Entities.Pool.Runtime.Image.trace_preserves_valid
+#print axioms Aethel.Entities.Pool.Byte.encodeLE_length
+#print axioms Aethel.Entities.Pool.Byte.decodeLE_encodeLE
+#print axioms Aethel.Entities.Pool.Byte.SlotWord.toNat_lt
+#print axioms Aethel.Entities.Pool.Byte.SlotWord.ofNat_toNat
+#print axioms Aethel.Entities.Pool.Byte.Backing.check_sound
+#print axioms Aethel.Entities.Pool.Byte.Trace.preserves_representation
+#print axioms Aethel.Entities.Pool.Byte.spawn_index_lt
+#print axioms Aethel.Entities.Pool.Byte.despawn_len_pos
+#print axioms Aethel.EntityMIR.checkStaticAdmit_iff_spec
+#print axioms Aethel.EntityMIR.checkStaticAdmit_sound_pool_valid
+
+#print axioms Aethel.PointX86.correspondence
+#print axioms Aethel.DomainVerify.partition_sound
+#print axioms Aethel.DomainVerify.checkIntervalDomain_sound
+#print axioms Aethel.DomainVerify.falsifyFlow_sound
+#print axioms Aethel.LawAutoProver.evalInterval_sound
+#print axioms Aethel.PointPackage.Flow.preserves_widths
+#print axioms Aethel.PointPackage.optimizeByLaws_equiv
+#print axioms Aethel.PointPackage.lowerFlow_correct
+#print axioms Aethel.PointPackage.lowerFlowExpr_correct
+#print axioms Aethel.Descent.recognizeFlow_evaluates
+#print axioms Aethel.PointCollections.ArrFlow.Evaluates.deterministic
+#print axioms Aethel.PointCollections.ArrFlow.runAux_preserves_wellTyped
+#print axioms Aethel.PointELF.correspondence
+#print axioms Aethel.DomainVerify.cut_covers
+#print axioms Aethel.DomainVerify.provePost_sound
+#print axioms Aethel.DomainVerify.intervalGoal_sound
+#print axioms Aethel.DomainVerify.Overflow.not_runs
+#print axioms Aethel.PointPackage.proveWith_sound
+#print axioms Aethel.PointPackage.Realizes.contract
+#print axioms Aethel.PointPackage.Realizes.extend
+#print axioms Aethel.PointPackage.pruneDeadBranches_equiv
+#print axioms Aethel.PointPackage.lowerFlowProp_correct
+#print axioms Aethel.PointCollections.ArrFlow.evaluates_of_runAux
+#print axioms Aethel.PointCollections.ArrAccepted.runAux_iff_evaluates
+#print axioms Aethel.PointRecordELF.correspondence
+#print axioms Aethel.PointPackage.lowerArr_correct
+#print axioms Aethel.DomainVerify.mod_partition_sound
+#print axioms Aethel.PointCollectionELF.correspondence

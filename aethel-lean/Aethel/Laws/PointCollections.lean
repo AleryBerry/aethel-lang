@@ -233,6 +233,373 @@ theorem ArrVal.swap_perm (v : ArrVal) {i j : Nat}
 abbrev ArrEnv := Nat → ArrVal
 abbrev ArrState := Env × ArrEnv
 
+structure ArrWidthCtx where
+  scalarBits : Nat → Option Nat
+  arrayBits : Nat → Option Nat
+
+def ArrWidthEntriesCompatible (entries : List (Nat × Nat)) : Prop :=
+  ∀ id bits₁ bits₂, (id, bits₁) ∈ entries → (id, bits₂) ∈ entries → bits₁ = bits₂
+
+def arrWidthEntriesAgree : List (Nat × Nat) → Bool
+  | [] => true
+  | (id, bits) :: rest =>
+    rest.all (fun (otherId, otherBits) => decide (id ≠ otherId ∨ bits = otherBits)) &&
+      arrWidthEntriesAgree rest
+
+theorem arrWidthEntriesAgree_sound (entries : List (Nat × Nat))
+    (hAgree : arrWidthEntriesAgree entries = true) :
+    ArrWidthEntriesCompatible entries := by
+  induction entries with
+  | nil =>
+    simp [ArrWidthEntriesCompatible]
+  | cons head rest ih =>
+    rcases head with ⟨headId, headBits⟩
+    simp only [arrWidthEntriesAgree, Bool.and_eq_true] at hAgree
+    have hRest := ih hAgree.2
+    intro key bits₁ bits₂ h₁ h₂
+    rcases List.mem_cons.mp h₁ with hHead₁ | hTail₁
+    · cases hHead₁
+      rcases List.mem_cons.mp h₂ with hHead₂ | hTail₂
+      · cases hHead₂
+        rfl
+      · have hPair := List.all_eq_true.mp hAgree.1 (headId, bits₂) hTail₂
+        have hSame := of_decide_eq_true hPair
+        rcases hSame with hNe | hBits
+        · exact False.elim (hNe rfl)
+        · exact hBits
+    · rcases List.mem_cons.mp h₂ with hHead₂ | hTail₂
+      · cases hHead₂
+        have hPair := List.all_eq_true.mp hAgree.1 (headId, bits₁) hTail₁
+        have hSame := of_decide_eq_true hPair
+        rcases hSame with hNe | hBits
+        · exact False.elim (hNe rfl)
+        · exact hBits.symm
+      · exact hRest key bits₁ bits₂ hTail₁ hTail₂
+
+structure ArrWidthArtifact where
+  scalarEntries : List (Nat × Nat)
+  arrayEntries : List (Nat × Nat)
+  scalarCompatible : ArrWidthEntriesCompatible scalarEntries
+  arrayCompatible : ArrWidthEntriesCompatible arrayEntries
+
+def ArrWidthArtifact.toCtx (artifact : ArrWidthArtifact) : ArrWidthCtx :=
+  { scalarBits := fun id => (artifact.scalarEntries.find? (·.1 == id)).map Prod.snd
+    arrayBits := fun id => (artifact.arrayEntries.find? (·.1 == id)).map Prod.snd }
+
+private theorem widthEntry_lookup_of_mem (entries : List (Nat × Nat))
+    (hCompatible : ArrWidthEntriesCompatible entries) {id bits : Nat}
+    (hMem : (id, bits) ∈ entries) :
+    (entries.find? (·.1 == id)).map Prod.snd = some bits := by
+  induction entries with
+  | nil => cases hMem
+  | cons head rest ih =>
+    rcases head with ⟨headId, headBits⟩
+    by_cases hSame : headId = id
+    · have hHead : (id, headBits) ∈ (headId, headBits) :: rest := by simp [hSame]
+      have hBits := hCompatible id headBits bits hHead hMem
+      simp [hSame, hBits]
+    · have hMemRest : (id, bits) ∈ rest := by
+        rcases List.mem_cons.mp hMem with hHead | hTail
+        · have hKeyEq : id = headId := congrArg Prod.fst hHead
+          exact False.elim (hSame hKeyEq.symm)
+        · exact hTail
+      have hCompatibleRest : ArrWidthEntriesCompatible rest := by
+        intro key bits₁ bits₂ h₁ h₂
+        exact hCompatible key bits₁ bits₂
+          (List.mem_cons_of_mem _ h₁) (List.mem_cons_of_mem _ h₂)
+      simp only [List.find?_cons, beq_false_of_ne hSame]
+      exact ih hCompatibleRest hMemRest
+
+theorem ArrWidthArtifact.scalarBits_of_entry (artifact : ArrWidthArtifact)
+    {id bits : Nat} (hEntry : (id, bits) ∈ artifact.scalarEntries) :
+    artifact.toCtx.scalarBits id = some bits := by
+  exact widthEntry_lookup_of_mem artifact.scalarEntries artifact.scalarCompatible hEntry
+
+theorem ArrWidthArtifact.arrayBits_of_entry (artifact : ArrWidthArtifact)
+    {id bits : Nat} (hEntry : (id, bits) ∈ artifact.arrayEntries) :
+    artifact.toCtx.arrayBits id = some bits := by
+  exact widthEntry_lookup_of_mem artifact.arrayEntries artifact.arrayCompatible hEntry
+
+theorem ArrWidthArtifact.scalarBits_supported (artifact : ArrWidthArtifact) {id bits : Nat}
+    (hBits : artifact.toCtx.scalarBits id = some bits) :
+    (id, bits) ∈ artifact.scalarEntries := by
+  cases hFind : artifact.scalarEntries.find? (·.1 == id) with
+  | none => simp [ArrWidthArtifact.toCtx, hFind] at hBits
+  | some pair =>
+    rcases pair with ⟨key, value⟩
+    have hValue : value = bits := by
+      simpa [ArrWidthArtifact.toCtx, hFind] using hBits
+    have hKeyPred : (key == id) = true := by
+      exact List.find?_some (p := fun p : Nat × Nat => p.1 == id) hFind
+    have hKey : key = id := beq_iff_eq.mp hKeyPred
+    subst key
+    subst value
+    exact List.mem_of_find?_eq_some hFind
+
+theorem ArrWidthArtifact.arrayBits_supported (artifact : ArrWidthArtifact) {id bits : Nat}
+    (hBits : artifact.toCtx.arrayBits id = some bits) :
+    (id, bits) ∈ artifact.arrayEntries := by
+  cases hFind : artifact.arrayEntries.find? (·.1 == id) with
+  | none => simp [ArrWidthArtifact.toCtx, hFind] at hBits
+  | some pair =>
+    rcases pair with ⟨key, value⟩
+    have hValue : value = bits := by
+      simpa [ArrWidthArtifact.toCtx, hFind] using hBits
+    have hKeyPred : (key == id) = true := by
+      exact List.find?_some (p := fun p : Nat × Nat => p.1 == id) hFind
+    have hKey : key = id := beq_iff_eq.mp hKeyPred
+    subst key
+    subst value
+    exact List.mem_of_find?_eq_some hFind
+
+structure ArrFunctionWidthEvidence (artifact : ArrWidthArtifact)
+    (scalarEntries arrayEntries : List (Nat × Nat)) : Prop where
+  scalarEntriesInArtifact :
+    ∀ id bits, (id, bits) ∈ scalarEntries → (id, bits) ∈ artifact.scalarEntries
+  arrayEntriesInArtifact :
+    ∀ id bits, (id, bits) ∈ arrayEntries → (id, bits) ∈ artifact.arrayEntries
+
+theorem ArrFunctionWidthEvidence.scalarLookup
+    {artifact : ArrWidthArtifact} {scalarEntries arrayEntries : List (Nat × Nat)}
+    (evidence : ArrFunctionWidthEvidence artifact scalarEntries arrayEntries)
+    {id bits : Nat} (hEntry : (id, bits) ∈ scalarEntries) :
+    artifact.toCtx.scalarBits id = some bits :=
+  artifact.scalarBits_of_entry (evidence.scalarEntriesInArtifact id bits hEntry)
+
+theorem ArrWidthArtifact.toCtx_eq_of_entries_eq {a b : ArrWidthArtifact}
+    (hScalar : a.scalarEntries = b.scalarEntries)
+    (hArray : a.arrayEntries = b.arrayEntries) :
+    a.toCtx = b.toCtx := by
+  cases a
+  cases b
+  simp only [] at hScalar hArray
+  subst hScalar
+  subst hArray
+  rfl
+
+theorem ArrFunctionWidthEvidence.arrayLookup
+    {artifact : ArrWidthArtifact} {scalarEntries arrayEntries : List (Nat × Nat)}
+    (evidence : ArrFunctionWidthEvidence artifact scalarEntries arrayEntries)
+    {id bits : Nat} (hEntry : (id, bits) ∈ arrayEntries) :
+    artifact.toCtx.arrayBits id = some bits :=
+  artifact.arrayBits_of_entry (evidence.arrayEntriesInArtifact id bits hEntry)
+
+def fitsWidth (bits value : Nat) : Prop :=
+  value < 2 ^ bits
+
+def ArrVal.Fits (v : ArrVal) (bits : Nat) : Prop :=
+  ∀ idx, idx < v.len → fitsWidth bits (v.data idx)
+
+def ArrVal.ofList (vals : List Nat) : ArrVal :=
+  { len := vals.length, data := fun k => vals[k]?.getD 0 }
+
+theorem ArrVal.ofList_fits (vals : List Nat) (bits : Nat)
+    (hFits : ∀ value ∈ vals, fitsWidth bits value) :
+    (ArrVal.ofList vals).Fits bits := by
+  induction vals with
+  | nil =>
+    intro idx hIdx
+    change idx < 0 at hIdx
+    omega
+  | cons value tail ih =>
+    intro idx hIdx
+    change idx < (value :: tail).length at hIdx
+    by_cases hZero : idx = 0
+    · subst idx
+      have hValue := hFits value (by simp)
+      simpa [ArrVal.Fits, ArrVal.ofList] using hValue
+    · obtain ⟨j, hj⟩ : ∃ j, idx = j + 1 := by
+        refine ⟨idx - 1, ?_⟩
+        omega
+      subst idx
+      have hTailBound : j < tail.length := by
+        simp only [List.length_cons] at hIdx
+        omega
+      have hTailFits : ∀ v ∈ tail, fitsWidth bits v := by
+        intro v hv
+        exact hFits v (List.mem_cons_of_mem value hv)
+      have hTail := ih hTailFits j hTailBound
+      simpa [ArrVal.Fits, ArrVal.ofList] using hTail
+
+example (bits : Nat) (vals : List Nat)
+    (hFits : ∀ value ∈ vals, fitsWidth bits value) :
+    (ArrVal.ofList vals).Fits bits :=
+  ArrVal.ofList_fits vals bits hFits
+
+def WellTypedArrState (widths : ArrWidthCtx) (st : ArrState) : Prop :=
+  (∀ id bits, widths.scalarBits id = some bits → fitsWidth bits (st.1 id)) ∧
+  (∀ id bits idx, widths.arrayBits id = some bits →
+    idx < (st.2 id).len → fitsWidth bits ((st.2 id).data idx))
+
+def ArrState.setScalar (st : ArrState) (id value : Nat) : ArrState :=
+  (fun k => if k = id then value else st.1 k, st.2)
+
+def ArrState.setArray (st : ArrState) (id : Nat) (value : ArrVal) : ArrState :=
+  (st.1, fun k => if k = id then value else st.2 k)
+
+theorem arrayInit_values_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (arrId bits : Nat) (vals : List Nat) (hTyped : WellTypedArrState widths st)
+    (hWidth : widths.arrayBits arrId = some bits)
+    (hFits : ∀ value ∈ vals, fitsWidth bits value) :
+    WellTypedArrState widths (st.setArray arrId (ArrVal.ofList vals)) := by
+  constructor
+  · intro id width hScalarWidth
+    simp only [ArrState.setArray]
+    exact hTyped.1 id width hScalarWidth
+  · intro id width idx hArrayWidth hBound
+    by_cases hId : id = arrId
+    · subst id
+      rw [hWidth] at hArrayWidth
+      cases hArrayWidth
+      simp only [ArrState.setArray] at hBound ⊢
+      exact ArrVal.ofList_fits vals bits hFits idx hBound
+    · simp [ArrState.setArray, hId] at hBound ⊢
+      exact hTyped.2 id width idx hArrayWidth hBound
+
+theorem wellTypedArrState_read_range (widths : ArrWidthCtx) (st : ArrState)
+    (arrayId idx bits : Nat) (hTyped : WellTypedArrState widths st)
+    (hWidth : widths.arrayBits arrayId = some bits)
+    (hBound : idx < (st.2 arrayId).len) :
+    fitsWidth bits ((st.2 arrayId).data idx) :=
+  hTyped.2 arrayId bits idx hWidth hBound
+
+theorem wellTypedArrState_array_fits (widths : ArrWidthCtx) (st : ArrState)
+    (id bits : Nat) (hTyped : WellTypedArrState widths st)
+    (hWidth : widths.arrayBits id = some bits) :
+    (st.2 id).Fits bits :=
+  fun idx hBound => hTyped.2 id bits idx hWidth hBound
+
+theorem ArrVal.write_fits (v : ArrVal) (bits idx value : Nat)
+    (hFits : v.Fits bits) (hValue : fitsWidth bits value) :
+    (v.write idx value).Fits bits := by
+  intro k hk
+  simp only [ArrVal.write]
+  by_cases hEq : k = idx
+  · simp [hEq]
+    exact hValue
+  · simp [hEq]
+    exact hFits k hk
+
+theorem ArrVal.swap_fits (v : ArrVal) (bits i j : Nat)
+    (hFits : v.Fits bits) (hi : i < v.len) (hj : j < v.len) :
+    (v.swap i j).Fits bits := by
+  intro k hk
+  simp only [ArrVal.swap]
+  by_cases hI : k = i
+  · subst k
+    simp
+    exact hFits j hj
+  · by_cases hJ : k = j
+    · subst k
+      simp [hI]
+      exact hFits i hi
+    · simp [hI, hJ]
+      exact hFits k hk
+
+theorem arrayRead_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (dst src idx bits : Nat) (hTyped : WellTypedArrState widths st)
+    (hDstWidth : widths.scalarBits dst = some bits)
+    (hSrcWidth : widths.arrayBits src = some bits)
+    (hBound : idx < (st.2 src).len) :
+    WellTypedArrState widths (st.setScalar dst ((st.2 src).data idx)) := by
+  constructor
+  · intro id width hWidth
+    by_cases hId : id = dst
+    · subst id
+      have hSrc := hTyped.2 src bits idx hSrcWidth hBound
+      rw [hDstWidth] at hWidth
+      cases hWidth
+      simp [ArrState.setScalar]
+      exact hSrc
+    · simp [ArrState.setScalar, hId]
+      exact hTyped.1 id width hWidth
+  · intro id width k hWidth hBound'
+    simp only [ArrState.setScalar]
+    exact hTyped.2 id width k hWidth hBound'
+
+theorem arrayWrite_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (dst src idx value bits : Nat) (hTyped : WellTypedArrState widths st)
+    (hDstWidth : widths.arrayBits dst = some bits)
+    (hSrcWidth : widths.arrayBits src = some bits)
+    (_hBound : idx < (st.2 src).len)
+    (hValue : fitsWidth bits value) :
+    WellTypedArrState widths (st.setArray dst ((st.2 src).write idx value)) := by
+  constructor
+  · intro id width hWidth
+    simp only [ArrState.setArray]
+    exact hTyped.1 id width hWidth
+  · intro id width k hWidth hBound'
+    by_cases hId : id = dst
+    · subst id
+      have hSourceFits := wellTypedArrState_array_fits widths st src bits hTyped hSrcWidth
+      rw [hDstWidth] at hWidth
+      cases hWidth
+      simp only [ArrState.setArray] at hBound' ⊢
+      exact ArrVal.write_fits (st.2 src) bits idx value hSourceFits hValue k hBound'
+    · simp [ArrState.setArray, hId] at hBound' ⊢
+      exact hTyped.2 id width k hWidth hBound'
+
+theorem arraySwap_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (dst src i j bits : Nat) (hTyped : WellTypedArrState widths st)
+    (hDstWidth : widths.arrayBits dst = some bits)
+    (hSrcWidth : widths.arrayBits src = some bits)
+    (hi : i < (st.2 src).len) (hj : j < (st.2 src).len) :
+    WellTypedArrState widths (st.setArray dst ((st.2 src).swap i j)) := by
+  constructor
+  · intro id width hWidth
+    simp only [ArrState.setArray]
+    exact hTyped.1 id width hWidth
+  · intro id width k hWidth hBound'
+    by_cases hId : id = dst
+    · subst id
+      have hSourceFits := wellTypedArrState_array_fits widths st src bits hTyped hSrcWidth
+      rw [hDstWidth] at hWidth
+      cases hWidth
+      simp only [ArrState.setArray] at hBound' ⊢
+      exact ArrVal.swap_fits (st.2 src) bits i j hSourceFits hi hj k hBound'
+    · simp [ArrState.setArray, hId] at hBound' ⊢
+      exact hTyped.2 id width k hWidth hBound'
+
+theorem arrayCopy_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (dst src bits : Nat) (hTyped : WellTypedArrState widths st)
+    (hDstWidth : widths.arrayBits dst = some bits)
+    (hSrcWidth : widths.arrayBits src = some bits) :
+    WellTypedArrState widths (st.setArray dst (st.2 src)) := by
+  constructor
+  · intro id width hWidth
+    simp only [ArrState.setArray]
+    exact hTyped.1 id width hWidth
+  · intro id width k hWidth hBound
+    by_cases hId : id = dst
+    · subst id
+      rw [hDstWidth] at hWidth
+      cases hWidth
+      simp only [ArrState.setArray] at hBound ⊢
+      exact hTyped.2 src bits k hSrcWidth hBound
+    · simp [ArrState.setArray, hId] at hBound ⊢
+      exact hTyped.2 id width k hWidth hBound
+
+example : fitsWidth 8 255 := by change 255 < 2 ^ 8; decide
+
+example : ¬ fitsWidth 8 256 := by change ¬ 256 < 2 ^ 8; decide
+
+example (v : ArrVal) (bits idx value : Nat)
+    (hFits : v.Fits bits) (hValue : fitsWidth bits value) :
+    (v.write idx value).Fits bits :=
+  ArrVal.write_fits v bits idx value hFits hValue
+
+example (v : ArrVal) (bits i j : Nat)
+    (hFits : v.Fits bits) (hi : i < v.len) (hj : j < v.len) :
+    (v.swap i j).Fits bits :=
+  ArrVal.swap_fits v bits i j hFits hi hj
+
+example (widths : ArrWidthCtx) (st : ArrState) (src idx bits : Nat)
+    (hTyped : WellTypedArrState widths st)
+    (hWidth : widths.arrayBits src = some bits)
+    (hBound : idx < (st.2 src).len) :
+    fitsWidth bits ((st.2 src).data idx) :=
+  wellTypedArrState_read_range widths st src idx bits hTyped hWidth hBound
+
 mutual
 inductive ArrTerm where
   | var (id : Nat)
@@ -286,6 +653,19 @@ def ArrExpr.eval : ArrExpr → ArrState → Nat
   | .max a b, st => Nat.max (a.eval st) (b.eval st)
 end
 
+def ArrExpr.fitsOn (_widths : ArrWidthCtx) (st : ArrState) (bits : Nat) (e : ArrExpr) : Prop :=
+  fitsWidth bits (e.eval st)
+
+theorem arrayInit_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (arrId bits : Nat) (elems : List ArrExpr)
+    (hTyped : WellTypedArrState widths st)
+    (hWidth : widths.arrayBits arrId = some bits)
+    (hFits : ∀ value ∈ elems.map (·.eval st), fitsWidth bits value) :
+    WellTypedArrState widths
+      (st.setArray arrId (ArrVal.ofList (elems.map (·.eval st)))) :=
+  arrayInit_values_preserves_wellTyped widths st arrId bits
+    (elems.map (·.eval st)) hTyped hWidth hFits
+
 def ArrProp.Holds : ArrProp → ArrState → Prop
   | .tt, _ => True
   | .ff, _ => False
@@ -301,6 +681,11 @@ def ArrProp.Holds : ArrProp → ArrState → Prop
     ∀ idx, lo.eval (env, aenv) ≤ idx → idx < hi.eval (env, aenv) →
       body.Holds (fun id' => if id' = k then idx else env id', aenv)
   | .perm a b, (_, aenv) => (aenv a).toArray.Perm (aenv b).toArray
+
+theorem ArrExpr.fitsOn_iff_widthGoal (widths : ArrWidthCtx) (st : ArrState)
+    (bits : Nat) (e : ArrExpr) :
+    e.fitsOn widths st bits ↔
+      (ArrProp.lt e (.const (2 ^ bits))).Holds st := Iff.rfl
 
 def ArrProp.evalBool : ArrProp → ArrState → Bool
   | .tt, _ => true
@@ -1520,29 +1905,42 @@ def ArrFlow.erase : ArrFlow → ArrFlow
   | .call callee scalarArgs arrayArgs resultId outputs _ _ body next =>
     .call callee scalarArgs arrayArgs resultId outputs [] [] body.erase next.erase
 
-private def updateEnv (env : Env) (id val : Nat) : Env :=
+def updateEnv (env : Env) (id val : Nat) : Env :=
   fun k => if k = id then val else env k
 
-private def updateArrEnv (aenv : ArrEnv) (id : Nat) (v : ArrVal) : ArrEnv :=
+def updateArrEnv (aenv : ArrEnv) (id : Nat) (v : ArrVal) : ArrEnv :=
   fun k => if k = id then v else aenv k
 
-private def arrCallInputState (scalarArgs : List (Nat × ArrExpr))
+theorem arrayInit_runAux_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (arrId bits : Nat) (elems : List ArrExpr)
+    (hTyped : WellTypedArrState widths st)
+    (hWidth : widths.arrayBits arrId = some bits)
+    (hFits : ∀ value ∈ elems.map (·.eval st), fitsWidth bits value) :
+    WellTypedArrState widths
+      (st.1, updateArrEnv st.2 arrId
+        (ArrVal.ofList (elems.map (·.eval st)))) := by
+  have hInit := arrayInit_preserves_wellTyped widths st arrId bits elems hTyped hWidth hFits
+  change WellTypedArrState widths
+    (st.1, fun k => if k = arrId then ArrVal.ofList (elems.map (·.eval st)) else st.2 k)
+  exact hInit
+
+def arrCallInputState (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (st : ArrState) : ArrState :=
   (scalarArgs.foldl (fun env (id, value) => updateEnv env id (value.eval st)) st.1,
     arrayArgs.foldl (fun aenv (id, src) => updateArrEnv aenv id (st.2 src)) st.2)
 
-private def arrCallOutputState (resultId : Nat) (arrayOutputs : List (Nat × Nat))
+def arrCallOutputState (resultId : Nat) (arrayOutputs : List (Nat × Nat))
     (result : Nat) (_caller callee : ArrState) : ArrState :=
   (updateEnv callee.1 resultId result,
     arrayOutputs.foldl (fun aenv (dst, src) => updateArrEnv aenv dst (callee.2 src)) callee.2)
 
-private def applyArrScalarUpdates (updates : List (Nat × ArrExpr)) (st : ArrState) : Env :=
+def applyArrScalarUpdates (updates : List (Nat × ArrExpr)) (st : ArrState) : Env :=
   let vals := updates.map fun (id, e) => (id, e.eval st)
   fun k => match vals.find? (fun p => p.1 == k) with
     | some (_, v) => v
     | none => st.1 k
 
-private def applyArrEnvUpdates (arrUpdates : List (Nat × Nat)) (aenv : ArrEnv) : ArrEnv :=
+def applyArrEnvUpdates (arrUpdates : List (Nat × Nat)) (aenv : ArrEnv) : ArrEnv :=
   fun k => match arrUpdates.find? (fun p => p.1 == k) with
     | some (_, src) => aenv src
     | none => aenv k
@@ -1736,6 +2134,314 @@ def ArrFlow.runAux (fuel : Nat) (st : ArrState) : ArrFlow → Option (ArrState �
     | some (calleeSt, some result) =>
       next.runAux fuel (arrCallOutputState resultId outputs result st calleeSt)
 
+/-! ### Independent big-step semantics for collection flows
+
+This relation specifies successful finite executions directly. In particular,
+it does not define loop behavior through `runAux` or its evaluator budget.
+-/
+mutual
+  inductive ArrFlow.Evaluates : ArrFlow → ArrState → ArrState → Option Nat → Prop where
+    | ret {st value} :
+        ArrFlow.Evaluates (.ret value) st st (some (value.eval st))
+    | cont {st} :
+        ArrFlow.Evaluates .cont st st none
+    | bind {id value next st out result} :
+        ArrFlow.Evaluates next
+          (updateEnv st.1 id (value.eval st), st.2) out result →
+        ArrFlow.Evaluates (.bind id value next) st out result
+    | branch_true {guard yes no st out result} :
+        guard.evalBool st = true →
+        ArrFlow.Evaluates yes st out result →
+        ArrFlow.Evaluates (.branch guard yes no) st out result
+    | branch_false {guard yes no st out result} :
+        guard.evalBool st = false →
+        ArrFlow.Evaluates no st out result →
+        ArrFlow.Evaluates (.branch guard yes no) st out result
+    | ifJoin_true_ret {guard yes no next st out value} :
+        guard.evalBool st = true →
+        ArrFlow.Evaluates yes st out (some value) →
+        ArrFlow.Evaluates (.ifJoin guard yes no next) st out (some value)
+    | ifJoin_false_ret {guard yes no next st out value} :
+        guard.evalBool st = false →
+        ArrFlow.Evaluates no st out (some value) →
+        ArrFlow.Evaluates (.ifJoin guard yes no next) st out (some value)
+    | ifJoin_true_cont {guard yes no next st mid out result} :
+        guard.evalBool st = true →
+        ArrFlow.Evaluates yes st mid none →
+        ArrFlow.Evaluates next mid out result →
+        ArrFlow.Evaluates (.ifJoin guard yes no next) st out result
+    | ifJoin_false_cont {guard yes no next st mid out result} :
+        guard.evalBool st = false →
+        ArrFlow.Evaluates no st mid none →
+        ArrFlow.Evaluates next mid out result →
+        ArrFlow.Evaluates (.ifJoin guard yes no next) st out result
+    | whileLoop_false {guard invs measure body updates arrUpdates next st out result} :
+        guard.evalBool st = false →
+        ArrFlow.Evaluates next st out result →
+        ArrFlow.Evaluates
+          (.whileLoop guard invs measure body updates arrUpdates next) st out result
+    | whileLoop_step_ret {guard invs measure body updates arrUpdates next st mid value} :
+        guard.evalBool st = true →
+        ArrFlow.Evaluates body st mid (some value) →
+        ArrFlow.Evaluates
+          (.whileLoop guard invs measure body updates arrUpdates next) st mid (some value)
+    | whileLoop_step_cont
+        {guard invs measure body updates arrUpdates next st bodyOut out result} :
+        guard.evalBool st = true →
+        ArrFlow.Evaluates body st bodyOut none →
+        ArrFlow.Evaluates
+          (.whileLoop guard invs measure body updates arrUpdates next)
+          (applyArrScalarUpdates updates bodyOut, applyArrEnvUpdates arrUpdates bodyOut.2)
+          out result →
+        ArrFlow.Evaluates
+          (.whileLoop guard invs measure body updates arrUpdates next) st out result
+    | forRange_ret {idx lo hi invs body updates arrUpdates next st out value} :
+        ArrFlow.ForEvaluates idx body updates arrUpdates (hi.eval st - lo.eval st)
+          (updateEnv st.1 idx (lo.eval st), st.2) out (some value) →
+        ArrFlow.Evaluates (.forRange idx lo hi invs body updates arrUpdates next)
+          st out (some value)
+    | forRange_cont {idx lo hi invs body updates arrUpdates next st mid out result} :
+        ArrFlow.ForEvaluates idx body updates arrUpdates (hi.eval st - lo.eval st)
+          (updateEnv st.1 idx (lo.eval st), st.2) mid none →
+        ArrFlow.Evaluates next mid out result →
+        ArrFlow.Evaluates (.forRange idx lo hi invs body updates arrUpdates next)
+          st out result
+    | obligations {goals next st out result} :
+        ArrFlow.Evaluates next st out result →
+        ArrFlow.Evaluates (.obligations goals next) st out result
+    | assert {clauses next st out result} :
+        ArrFlow.Evaluates next st out result →
+        ArrFlow.Evaluates (.assert clauses next) st out result
+    | arrayInit {arrId elems next st out result} :
+        ArrFlow.Evaluates next
+          (st.1, updateArrEnv st.2 arrId (ArrVal.ofList (elems.map (·.eval st))))
+          out result →
+        ArrFlow.Evaluates (.arrayInit arrId elems next) st out result
+    | arrayRead {dstId arrId idx next st out result}
+        (hBound : idx.eval st < (st.2 arrId).len) :
+        ArrFlow.Evaluates next
+          (updateEnv st.1 dstId ((st.2 arrId).data (idx.eval st)), st.2)
+          out result →
+        ArrFlow.Evaluates (.arrayRead dstId arrId idx next) st out result
+    | arrayWrite {dstArrId srcArrId idx value next st out result}
+        (hBound : idx.eval st < (st.2 srcArrId).len) :
+        ArrFlow.Evaluates next
+          (st.1, updateArrEnv st.2 dstArrId
+            ((st.2 srcArrId).write (idx.eval st) (value.eval st)))
+          out result →
+        ArrFlow.Evaluates (.arrayWrite dstArrId srcArrId idx value next) st out result
+    | arraySwap {dstArrId srcArrId i j next st out result}
+        (hIBound : i.eval st < (st.2 srcArrId).len)
+        (hJBound : j.eval st < (st.2 srcArrId).len) :
+        ArrFlow.Evaluates next
+          (st.1, updateArrEnv st.2 dstArrId
+            ((st.2 srcArrId).swap (i.eval st) (j.eval st)))
+          out result →
+        ArrFlow.Evaluates (.arraySwap dstArrId srcArrId i j next) st out result
+    | arrayCopy {dstArrId srcArrId next st out result} :
+        ArrFlow.Evaluates next
+          (st.1, updateArrEnv st.2 dstArrId (st.2 srcArrId))
+          out result →
+        ArrFlow.Evaluates (.arrayCopy dstArrId srcArrId next) st out result
+    | call_body_cont
+        {callee scalarArgs arrayArgs resultId outputs pres posts body next st calleeOut out result} :
+        ArrFlow.Evaluates body (arrCallInputState scalarArgs arrayArgs st) calleeOut none →
+        ArrFlow.Evaluates next st out result →
+        ArrFlow.Evaluates
+          (.call callee scalarArgs arrayArgs resultId outputs pres posts body next) st out result
+    | call_body_ret
+        {callee scalarArgs arrayArgs resultId outputs pres posts body next st calleeOut value out result} :
+        ArrFlow.Evaluates body (arrCallInputState scalarArgs arrayArgs st) calleeOut (some value) →
+        ArrFlow.Evaluates next
+          (arrCallOutputState resultId outputs value st calleeOut) out result →
+        ArrFlow.Evaluates
+          (.call callee scalarArgs arrayArgs resultId outputs pres posts body next) st out result
+
+  inductive ArrFlow.ForEvaluates :
+      Nat → ArrFlow → List (Nat × ArrExpr) → List (Nat × Nat) →
+        Nat → ArrState → ArrState → Option Nat → Prop where
+    | zero {idx body updates arrUpdates st} :
+        ArrFlow.ForEvaluates idx body updates arrUpdates 0 st st none
+    | step_ret {idx body updates arrUpdates steps st bodyOut value} :
+        ArrFlow.Evaluates body st bodyOut (some value) →
+        ArrFlow.ForEvaluates idx body updates arrUpdates (steps + 1) st bodyOut (some value)
+    | step_cont {idx body updates arrUpdates steps st bodyOut out result} :
+        ArrFlow.Evaluates body st bodyOut none →
+        ArrFlow.ForEvaluates idx body updates arrUpdates steps
+          (applyArrScalarUpdates ((idx, .add (.var idx) (.const 1)) :: updates) bodyOut,
+            applyArrEnvUpdates arrUpdates bodyOut.2)
+          out result →
+        ArrFlow.ForEvaluates idx body updates arrUpdates (steps + 1) st out result
+end
+
+theorem ArrFlow.Evaluates.deterministic
+    {flow : ArrFlow} {input out₁ out₂ : ArrState} {result₁ result₂ : Option Nat}
+    (h₁ : ArrFlow.Evaluates flow input out₁ result₁)
+    (h₂ : ArrFlow.Evaluates flow input out₂ result₂) :
+    out₁ = out₂ ∧ result₁ = result₂ := by
+  have hDet : ∀ {flow : ArrFlow} {input out₁ : ArrState} {result₁ : Option Nat},
+      ArrFlow.Evaluates flow input out₁ result₁ →
+      ∀ out₂ result₂, ArrFlow.Evaluates flow input out₂ result₂ →
+        out₁ = out₂ ∧ result₁ = result₂ := by
+    intro flow input out₁ result₁ hEval
+    exact @ArrFlow.Evaluates.rec
+      (motive_1 := fun flow input out₁ result₁ _ =>
+        ∀ out₂ result₂, ArrFlow.Evaluates flow input out₂ result₂ →
+          out₁ = out₂ ∧ result₁ = result₂)
+      (motive_2 := fun idx body updates arrUpdates steps input out₁ result₁ _ =>
+        ∀ out₂ result₂, ArrFlow.ForEvaluates idx body updates arrUpdates steps input out₂ result₂ →
+          out₁ = out₂ ∧ result₁ = result₂)
+      (ret := fun out₂ result₂ h₂ => by
+        cases h₂
+        exact ⟨rfl, rfl⟩)
+      (cont := fun out₂ result₂ h₂ => by
+        cases h₂
+        exact ⟨rfl, rfl⟩)
+      (bind := fun _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | bind h => exact ih out₂ result₂ h)
+      (branch_true := fun hGuard _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | branch_true _ h => exact ih out₂ result₂ h
+        | branch_false hFalse _ => simp [hGuard] at hFalse)
+      (branch_false := fun hGuard _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | branch_true hTrue _ => simp [hGuard] at hTrue
+        | branch_false _ h => exact ih out₂ result₂ h)
+      (ifJoin_true_ret := fun hGuard _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | ifJoin_true_ret _ h => exact ih out₂ _ h
+        | ifJoin_false_ret hFalse _ => simp [hGuard] at hFalse
+        | ifJoin_true_cont _ h _ =>
+          have hEq := ih _ _ h
+          cases hEq.2
+        | ifJoin_false_cont hFalse _ _ => simp [hGuard] at hFalse)
+      (ifJoin_false_ret := fun hGuard _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | ifJoin_true_ret hTrue _ => simp [hGuard] at hTrue
+        | ifJoin_false_ret _ h => exact ih out₂ _ h
+        | ifJoin_true_cont hTrue _ _ => simp [hGuard] at hTrue
+        | ifJoin_false_cont _ h _ =>
+          have hEq := ih _ _ h
+          cases hEq.2)
+      (ifJoin_true_cont := fun hGuard _ _ ihYes ihNext out₂ result₂ h₂ => by
+        cases h₂ with
+        | ifJoin_true_ret _ h =>
+          have hEq := ihYes _ _ h
+          cases hEq.2
+        | ifJoin_false_ret hFalse _ => simp [hGuard] at hFalse
+        | ifJoin_true_cont _ hYes hNext =>
+          have hMid := ihYes _ _ hYes
+          cases hMid.1
+          exact ihNext out₂ result₂ hNext
+        | ifJoin_false_cont hFalse _ _ => simp [hGuard] at hFalse)
+      (ifJoin_false_cont := fun hGuard _ _ ihNo ihNext out₂ result₂ h₂ => by
+        cases h₂ with
+        | ifJoin_true_ret hTrue _ => simp [hGuard] at hTrue
+        | ifJoin_false_ret _ h =>
+          have hEq := ihNo _ _ h
+          cases hEq.2
+        | ifJoin_true_cont hTrue _ _ => simp [hGuard] at hTrue
+        | ifJoin_false_cont _ hNo hNext =>
+          have hMid := ihNo _ _ hNo
+          cases hMid.1
+          exact ihNext out₂ result₂ hNext)
+      (whileLoop_false := fun hGuard _ ihNext out₂ result₂ h₂ => by
+        cases h₂ with
+        | whileLoop_false _ h => exact ihNext out₂ result₂ h
+        | whileLoop_step_ret hTrue _ => simp [hGuard] at hTrue
+        | whileLoop_step_cont hTrue _ _ => simp [hGuard] at hTrue)
+      (whileLoop_step_ret := fun hGuard _ ihBody out₂ result₂ h₂ => by
+        cases h₂ with
+        | whileLoop_false hFalse _ => simp [hGuard] at hFalse
+        | whileLoop_step_ret _ h => exact ihBody out₂ _ h
+        | whileLoop_step_cont _ hBody _ =>
+          have hEq := ihBody _ _ hBody
+          cases hEq.2)
+      (whileLoop_step_cont := fun hGuard _ _ ihBody ihLoop out₂ result₂ h₂ => by
+        cases h₂ with
+        | whileLoop_false hFalse _ => simp [hGuard] at hFalse
+        | whileLoop_step_ret _ hBody =>
+          have hEq := ihBody _ _ hBody
+          cases hEq.2
+        | whileLoop_step_cont _ hBody hLoop =>
+          have hBodyEq := ihBody _ _ hBody
+          cases hBodyEq.1
+          exact ihLoop out₂ result₂ hLoop)
+      (forRange_ret := fun _ ihFor out₂ result₂ h₂ => by
+        cases h₂ with
+        | forRange_ret h => exact ihFor out₂ _ h
+        | forRange_cont hFor _ =>
+          have hEq := ihFor _ _ hFor
+          cases hEq.2)
+      (forRange_cont := fun _ _ ihFor ihNext out₂ result₂ h₂ => by
+        cases h₂ with
+        | forRange_ret hFor =>
+          have hEq := ihFor _ _ hFor
+          cases hEq.2
+        | forRange_cont hFor hNext =>
+          have hMid := ihFor _ _ hFor
+          cases hMid.1
+          exact ihNext out₂ result₂ hNext)
+      (obligations := fun _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | obligations h => exact ih out₂ result₂ h)
+      (assert := fun _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | assert h => exact ih out₂ result₂ h)
+      (arrayInit := fun _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | arrayInit h => exact ih out₂ result₂ h)
+      (arrayRead := fun _ _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | arrayRead _ h => exact ih out₂ result₂ h)
+      (arrayWrite := fun _ _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | arrayWrite _ h => exact ih out₂ result₂ h)
+      (arraySwap := fun _ _ _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | arraySwap _ _ h => exact ih out₂ result₂ h)
+      (arrayCopy := fun _ ih out₂ result₂ h₂ => by
+        cases h₂ with
+        | arrayCopy h => exact ih out₂ result₂ h)
+      (call_body_cont := fun _ _ ihBody ihNext out₂ result₂ h₂ => by
+        cases h₂ with
+        | call_body_cont hBody hNext => exact ihNext out₂ result₂ hNext
+        | call_body_ret hBody _ =>
+          have hEq := ihBody _ _ hBody
+          cases hEq.2)
+      (call_body_ret := fun _ _ ihBody ihNext out₂ result₂ h₂ => by
+        cases h₂ with
+        | call_body_cont hBody _ =>
+          have hEq := ihBody _ _ hBody
+          cases hEq.2
+        | call_body_ret hBody hNext =>
+          have hBodyEq := ihBody _ _ hBody
+          cases hBodyEq.1
+          injection hBodyEq.2 with hValue
+          subst hValue
+          exact ihNext out₂ result₂ hNext)
+      (zero := fun out₂ result₂ h₂ => by
+        cases h₂
+        exact ⟨rfl, rfl⟩)
+      (step_ret := fun _ ihBody out₂ result₂ h₂ => by
+        cases h₂ with
+        | step_ret h => exact ihBody out₂ _ h
+        | step_cont hBody _ =>
+          have hEq := ihBody _ _ hBody
+          cases hEq.2)
+      (step_cont := fun _ _ ihBody ihRest out₂ result₂ h₂ => by
+        cases h₂ with
+        | step_ret hBody =>
+          have hEq := ihBody _ _ hBody
+          cases hEq.2
+        | step_cont hBody hRest =>
+          have hBodyEq := ihBody _ _ hBody
+          cases hBodyEq.1
+          exact ihRest out₂ result₂ hRest)
+      flow input out₁ result₁ hEval
+  exact hDet h₁ out₂ result₂ h₂
+
 def ArrFlow.runCallAux (fuel : Nat) (st : ArrState) (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (resultId : Nat) (arrayOutputs : List (Nat × Nat))
     (body : ArrFlow) : Option ArrState :=
@@ -1744,7 +2450,52 @@ def ArrFlow.runCallAux (fuel : Nat) (st : ArrState) (scalarArgs : List (Nat × A
   | some (_, none) => some st
   | some (calleeSt, some result) => some (arrCallOutputState resultId arrayOutputs result st calleeSt)
 
-private theorem foldl_updateEnv_preserves (args : List (Nat × ArrExpr))
+private def widthObligationCounterexampleWidths : ArrWidthCtx :=
+  { scalarBits := fun id => if id == 1 then some 8 else none
+    arrayBits := fun _ => none }
+
+private def widthObligationCounterexampleState : ArrState :=
+  (fun _ => 255, fun _ => { len := 0, data := fun _ => 0 })
+
+private def widthObligationCounterexampleFlow : ArrFlow :=
+  .obligations [.lt (.var 0) (.const 255)]
+    (.bind 1 (.add (.var 0) (.const 1)) .cont)
+
+/-- Width propositions are checked by `ArrAccepted`; they are not runtime
+    guards in `runAux`. This counterexample rules out preservation from
+    `WellTypedArrState` alone and records why admission must carry the
+    proposition evidence and its input facts. -/
+theorem obligations_are_not_runtime_guards :
+    WellTypedArrState widthObligationCounterexampleWidths widthObligationCounterexampleState ∧
+      ∃ st', widthObligationCounterexampleFlow.runAux 0 widthObligationCounterexampleState =
+          some (st', none) ∧
+        ¬ WellTypedArrState widthObligationCounterexampleWidths st' := by
+  constructor
+  · constructor
+    · intro id bits hWidth
+      simp only [widthObligationCounterexampleWidths] at hWidth
+      split at hWidth
+      · cases hWidth
+        change 255 < 2 ^ 8
+        decide
+      · contradiction
+    · intro id bits idx hWidth _
+      simp only [widthObligationCounterexampleWidths] at hWidth
+      simp at hWidth
+  · refine ⟨(fun id => if id = 1 then 256 else 255,
+      widthObligationCounterexampleState.2), ?_, ?_⟩
+    · change some ((updateEnv (fun _ => 255) 1 256,
+        widthObligationCounterexampleState.2), none) =
+        some ((fun id => if id = 1 then 256 else 255,
+          widthObligationCounterexampleState.2), none)
+      rfl
+    · intro hTyped
+      have hFit := hTyped.1 1 8 (by simp [widthObligationCounterexampleWidths])
+      change 256 < 2 ^ 8 at hFit
+      have hImpossible : ¬ 256 < 2 ^ 8 := by decide
+      exact hImpossible hFit
+
+theorem foldl_updateEnv_preserves (args : List (Nat × ArrExpr))
     (env : Env) (st : ArrState) (v : Nat) (hNot : v ∉ args.map Prod.fst) :
     (args.foldl (fun env (id, value) => updateEnv env id (value.eval st)) env) v = env v := by
   induction args generalizing env with
@@ -1758,7 +2509,7 @@ private theorem foldl_updateEnv_preserves (args : List (Nat × ArrExpr))
     rw [ih (updateEnv env id (value.eval st)) hRest]
     simp [updateEnv, hNe]
 
-private theorem foldl_updateArrEnv_preserves (args : List (Nat × Nat))
+theorem foldl_updateArrEnv_preserves (args : List (Nat × Nat))
     (value : Nat → ArrVal) (aenv : ArrEnv) (a : Nat) (hNot : a ∉ args.map Prod.fst) :
     (args.foldl (fun aenv (dst, src) => updateArrEnv aenv dst (value src)) aenv) a = aenv a := by
   induction args generalizing aenv with
@@ -1772,7 +2523,7 @@ private theorem foldl_updateArrEnv_preserves (args : List (Nat × Nat))
     rw [ih (updateArrEnv aenv dst (value src)) hRest]
     simp [updateArrEnv, hNe]
 
-private theorem foldl_updateEnv_lookup (args : List (Nat × ArrExpr))
+theorem foldl_updateEnv_lookup (args : List (Nat × ArrExpr))
     (hNodup : (args.map Prod.fst).Nodup) (env : Env) (st : ArrState) (id : Nat) :
     ∀ actual, (id, actual) ∈ args →
       (args.foldl (fun env (formal, value) => updateEnv env formal (value.eval st)) env) id = actual.eval st := by
@@ -1800,7 +2551,7 @@ private theorem foldl_updateEnv_lookup (args : List (Nat × ArrExpr))
       · simpa [List.foldl_cons, updateEnv, hEq] using
           ih hNd.2 (updateEnv env formal (value.eval st)) id actual hTail
 
-private theorem foldl_updateArrEnv_lookup (args : List (Nat × Nat))
+theorem foldl_updateArrEnv_lookup (args : List (Nat × Nat))
     (hNodup : (args.map Prod.fst).Nodup) (value : Nat → ArrVal) (aenv : ArrEnv) (id : Nat) :
     ∀ src, (id, src) ∈ args →
       (args.foldl (fun aenv (dst, src) => updateArrEnv aenv dst (value src)) aenv) id = value src := by
@@ -1828,21 +2579,21 @@ private theorem foldl_updateArrEnv_lookup (args : List (Nat × Nat))
       · simpa [List.foldl_cons, updateArrEnv, hEq] using
           ih hNd.2 (updateArrEnv aenv dst (value src)) id target hTail
 
-private theorem arrCallInputState_scalar_arg (scalarArgs : List (Nat × ArrExpr))
+theorem arrCallInputState_scalar_arg (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (st : ArrState) (formal : Nat) (actual : ArrExpr)
     (hNodup : (scalarArgs.map Prod.fst).Nodup) (hMem : (formal, actual) ∈ scalarArgs) :
     (arrCallInputState scalarArgs arrayArgs st).1 formal = actual.eval st := by
   change (scalarArgs.foldl (fun env (id, value) => updateEnv env id (value.eval st)) st.1) formal = _
   exact foldl_updateEnv_lookup scalarArgs hNodup st.1 st formal actual hMem
 
-private theorem arrCallInputState_array_arg (scalarArgs : List (Nat × ArrExpr))
+theorem arrCallInputState_array_arg (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (st : ArrState) (formal actual : Nat)
     (hNodup : (arrayArgs.map Prod.fst).Nodup) (hMem : (formal, actual) ∈ arrayArgs) :
     (arrCallInputState scalarArgs arrayArgs st).2 formal = st.2 actual := by
   change (arrayArgs.foldl (fun aenv (id, src) => updateArrEnv aenv id (st.2 src)) st.2) formal = _
   exact foldl_updateArrEnv_lookup arrayArgs hNodup st.2 st.2 formal actual hMem
 
-private theorem arrCallOutputState_output_eq (resultId : Nat) (outputs : List (Nat × Nat))
+theorem arrCallOutputState_output_eq (resultId : Nat) (outputs : List (Nat × Nat))
     (result : Nat) (caller callee : ArrState) (dst src : Nat)
     (hNodup : (outputs.map Prod.fst).Nodup) (hSrcFresh : src ∉ outputs.map Prod.fst)
     (hMem : (dst, src) ∈ outputs) :
@@ -1856,26 +2607,26 @@ private theorem arrCallOutputState_output_eq (resultId : Nat) (outputs : List (N
     exact foldl_updateArrEnv_preserves outputs callee.2 callee.2 src hSrcFresh
   exact hDst.trans hSrc.symm
 
-private theorem arrCallInputState_var (scalarArgs : List (Nat × ArrExpr))
+theorem arrCallInputState_var (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (st : ArrState) (v : Nat)
     (hNot : v ∉ scalarArgs.map Prod.fst) :
     (arrCallInputState scalarArgs arrayArgs st).1 v = st.1 v := by
   change (scalarArgs.foldl (fun env (id, value) => updateEnv env id (value.eval st)) st.1) v = st.1 v
   exact foldl_updateEnv_preserves scalarArgs st.1 st v hNot
 
-private theorem arrCallInputState_arr (scalarArgs : List (Nat × ArrExpr))
+theorem arrCallInputState_arr (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (st : ArrState) (a : Nat)
     (hNot : a ∉ arrayArgs.map Prod.fst) :
     (arrCallInputState scalarArgs arrayArgs st).2 a = st.2 a := by
   change (arrayArgs.foldl (fun aenv (id, src) => updateArrEnv aenv id (st.2 src)) st.2) a = st.2 a
   exact foldl_updateArrEnv_preserves arrayArgs st.2 st.2 a hNot
 
-private theorem arrCallOutputState_var (resultId : Nat) (outputs : List (Nat × Nat))
+theorem arrCallOutputState_var (resultId : Nat) (outputs : List (Nat × Nat))
     (result : Nat) (caller callee : ArrState) (v : Nat) (hNe : v ≠ resultId) :
     (arrCallOutputState resultId outputs result caller callee).1 v = callee.1 v := by
   simp [arrCallOutputState, updateEnv, hNe]
 
-private theorem arrCallOutputState_arr (resultId : Nat) (outputs : List (Nat × Nat))
+theorem arrCallOutputState_arr (resultId : Nat) (outputs : List (Nat × Nat))
     (result : Nat) (caller callee : ArrState) (a : Nat) (hNot : a ∉ outputs.map Prod.fst) :
     (arrCallOutputState resultId outputs result caller callee).2 a = callee.2 a := by
   change (outputs.foldl (fun aenv (dst, src) => updateArrEnv aenv dst (callee.2 src)) callee.2) a = callee.2 a
@@ -2003,10 +2754,10 @@ private theorem ArrFlow.noReturnResult {flow : ArrFlow} (hNo : flow.returnExprs 
     | some callSt =>
       exact ihNext hNo fuel callSt st' r (by simpa [hCall, Option.bind] using h)
 
-private def ArrFlow.returnsThroughVar (id : Nat) (flow : ArrFlow) : Bool :=
+def ArrFlow.returnsThroughVar (id : Nat) (flow : ArrFlow) : Bool :=
   flow.returnExprs.all (fun e => e == .var id)
 
-private theorem ArrFlow.runAux_return_through_var {flow : ArrFlow} (id : Nat)
+theorem ArrFlow.runAux_return_through_var {flow : ArrFlow} (id : Nat)
     (hReturns : flow.returnsThroughVar id = true)
     (fuel : Nat) (st st' : ArrState) (result : Nat)
     (hRun : flow.runAux fuel st = some (st', some result)) : st'.1 id = result := by
@@ -2386,10 +3137,10 @@ def ArrFlow.assignedArrs : ArrFlow → List Nat
   | .call _ _ arrayArgs _ outputs _ _ body next =>
     arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst ++ next.assignedArrs
 
-private def filterArrAvoidsVars (vars : List Nat) (facts : List ArrProp) : List ArrProp :=
+def filterArrAvoidsVars (vars : List Nat) (facts : List ArrProp) : List ArrProp :=
   facts.filter (fun p => vars.all (fun v => p.avoidsVar v))
 
-private def filterArrAvoidsArrs (arrs : List Nat) (facts : List ArrProp) : List ArrProp :=
+def filterArrAvoidsArrs (arrs : List Nat) (facts : List ArrProp) : List ArrProp :=
   facts.filter (fun p => arrs.all (fun a => p.avoidsArr a))
 
 private theorem filterArrAvoidsVars_holds_step {v : Nat} {f : ArrProp} (hAv : f.avoidsVar v = true)
@@ -3115,12 +3866,12 @@ theorem writePreservesForall_holds {dst src : Nat} {idx val : ArrExpr} {facts : 
     · contradiction
   | _ => simp at hSome
 
-private def conjArrList : List ArrProp → ArrProp
+def conjArrList : List ArrProp → ArrProp
   | [] => .tt
   | [p] => p
   | p :: ps => .and p (conjArrList ps)
 
-private theorem conjArrList_holds (ps : List ArrProp) (st : ArrState)
+theorem conjArrList_holds (ps : List ArrProp) (st : ArrState)
     (hAll : ∀ p ∈ ps, p.Holds st) :
     (conjArrList ps).Holds st := by
   induction ps with
@@ -3151,14 +3902,14 @@ private theorem mem_take_subset {α : Type} (n : Nat) (xs : List α) {x : α} (h
       · exact List.mem_cons_self ..
       · exact List.mem_cons_of_mem _ (ih ys hT)
 
-private def joinArrFacts (facts : List ArrProp) (yes no : ArrFlow)
+def joinArrFacts (facts : List ArrProp) (yes no : ArrFlow)
     (outY outN : Option (List ArrProp)) : List ArrProp :=
   match outY, outN with
   | some fy, none => fy
   | none, some fn_ => fn_
   | some fy, some fn_ =>
     let sharedY := fy.filter (fun p => fn_.contains p || proveArrPoint fn_ p)
-    let sharedN := fn_.filter (fun p => fy.contains p || proveArrPoint fy p)
+    let sharedN := fn_.filter (fun p => !fy.contains p && proveArrPoint fy p)
     let branchOr := ArrProp.or
       (conjArrList ((fy.filter (fun p => p.quantifierFree && arrPropScalarAbstractable p)).take 8))
       (conjArrList ((fn_.filter (fun p => p.quantifierFree && arrPropScalarAbstractable p)).take 8))
@@ -3602,6 +4353,458 @@ inductive ArrAccepted (retEnsures : ArrExpr → List ArrProp) :
         next out) :
       ArrAccepted retEnsures facts (.forRange idx lo hi invs body updates arrUpdates next) out
 
+/-- A premise supplied by the later loop/call preservation development.
+    It is intentionally not discharged by the straight-line theorem below. -/
+def ArrFlow.WidthPreservationBoundary (widths : ArrWidthCtx) (facts : List ArrProp)
+    (flow : ArrFlow) : Prop :=
+  ∀ fuel st st' result, (∀ f ∈ facts, f.Holds st) →
+    WellTypedArrState widths st →
+    flow.runAux fuel st = some (st', result) →
+    WellTypedArrState widths st'
+
+/-- The proof-bearing local obligations include exact output contexts for
+    joins. Width fits are state-indexed, while array transfers demand identical
+    source and destination widths. Loop/call cases remain an explicit boundary. -/
+inductive ArrAccepted.LocalWidthContracts (widths : ArrWidthCtx) :
+    {retEnsures : ArrExpr → List ArrProp} → {facts : List ArrProp} →
+    {flow : ArrFlow} → {out : Option (List ArrProp)} →
+    ArrAccepted retEnsures facts flow out → Prop where
+  | ret {retEnsures facts value}
+      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      LocalWidthContracts widths (@ArrAccepted.ret retEnsures facts value hRet)
+  | cont {retEnsures facts} :
+      LocalWidthContracts widths (@ArrAccepted.cont retEnsures facts)
+  | unreachable {retEnsures facts} (hRef : refuteArrFacts facts = true) :
+      LocalWidthContracts widths (@ArrAccepted.unreachable retEnsures facts hRef)
+  | bind {retEnsures facts id value next out}
+      {hAccepted : ArrAccepted retEnsures
+        ((if value.avoidsVar id then [.eq (.var id) value] else []) ++
+          filterArrAvoidsVars [id] facts) next out}
+      (hFit : ∀ st, (∀ f ∈ facts, f.Holds st) →
+        ∃ bits, widths.scalarBits id = some bits ∧ value.fitsOn widths st bits)
+      (hNext : LocalWidthContracts widths hAccepted) :
+      LocalWidthContracts widths
+        (@ArrAccepted.bind retEnsures facts id value next out hAccepted)
+  | branch {retEnsures facts guard yes no}
+      {hDec : guard.isDecidable = true}
+      {hYes : ArrAccepted retEnsures (guard :: facts) yes none}
+      {hNo : ArrAccepted retEnsures (.not guard :: facts) no none}
+      (hYesWidth : LocalWidthContracts widths hYes)
+      (hNoWidth : LocalWidthContracts widths hNo) :
+      LocalWidthContracts widths
+        (@ArrAccepted.branch retEnsures facts guard yes no hDec hYes hNo)
+  | ifJoin {retEnsures facts guard yes no next outY outN out}
+      {hDec : guard.isDecidable = true}
+      {hYes : ArrAccepted retEnsures (guard :: facts) yes outY}
+      {hNo : ArrAccepted retEnsures (.not guard :: facts) no outN}
+      {hNext : ArrAccepted retEnsures (joinArrFacts facts yes no outY outN) next out}
+      (hYesWidth : LocalWidthContracts widths hYes)
+      (hNoWidth : LocalWidthContracts widths hNo)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
+          hDec hYes hNo hNext)
+  | obligations {retEnsures facts goals next out}
+      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.obligations retEnsures facts goals next out hGoals hNext)
+  | assert {retEnsures facts goals next out}
+      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.assert retEnsures facts goals next out hGoals hNext)
+  | arrayInit {retEnsures facts arrId elems next out}
+      {hAv : ∀ e ∈ elems, e.avoidsArr arrId = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.arrLen arrId) (.const elems.length) ::
+          (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+          filterArrAvoidsArrs [arrId] facts) next out}
+      (hFits : ∀ st, (∀ f ∈ facts, f.Holds st) →
+        ∃ bits, widths.arrayBits arrId = some bits ∧
+          ∀ e ∈ elems, e.fitsOn widths st bits)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.arrayInit retEnsures facts arrId elems next out hAv hNext)
+  | arrayRead {retEnsures facts dstId arrId idx next out}
+      {hBound : proveArrPoint facts (.lt idx (.arrLen arrId)) = true}
+      {hNext : ArrAccepted retEnsures
+        ((if idx.avoidsVar dstId then [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+          filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)) next out}
+      (hWidths : ∃ bits, widths.scalarBits dstId = some bits ∧
+        widths.arrayBits arrId = some bits)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.arrayRead retEnsures facts dstId arrId idx next out hBound hNext)
+  | arrayWrite {retEnsures facts dst src idx value next out}
+      {hNe : dst ≠ src} {hAvIdx : idx.avoidsArr dst = true}
+      {hAvVal : value.avoidsArr dst = true}
+      {hBound : proveArrPoint facts (.lt idx (.arrLen src)) = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) idx) value ::
+          disjointWriteFacts dst src idx facts ++
+          writePreservesForall dst src idx facts ++
+          filterArrAvoidsArrs [dst] (.lt idx (.arrLen src) :: facts)) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hFit : ∀ st, (∀ f ∈ facts, f.Holds st) →
+        ∃ bits, widths.arrayBits dst = some bits ∧ value.fitsOn widths st bits)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.arrayWrite retEnsures facts dst src idx value next out
+          hNe hAvIdx hAvVal hBound hNext)
+  | arraySwap {retEnsures facts dst src i j next out}
+      {hNe : dst ≠ src} {hAvI : i.avoidsArr dst = true} {hAvJ : j.avoidsArr dst = true}
+      {hBoundI : proveArrPoint facts (.lt i (.arrLen src)) = true}
+      {hBoundJ : proveArrPoint facts (.lt j (.arrLen src)) = true}
+      {hNext : ArrAccepted retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) i) (.select (.var src) j) ::
+          .eq (.select (.var dst) j) (.select (.var src) i) ::
+          disjointSwapFacts dst src i j facts ++
+          filterArrAvoidsArrs [dst] (.lt i (.arrLen src) :: .lt j (.arrLen src) :: facts)) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.arraySwap retEnsures facts dst src i j next out
+          hNe hAvI hAvJ hBoundI hBoundJ hNext)
+  | arrayCopy {retEnsures facts dst src next out}
+      {hNe : dst ≠ src}
+      {hNext : ArrAccepted retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+          filterArrAvoidsArrs [dst] facts) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.arrayCopy retEnsures facts dst src next out hNe hNext)
+  | whileLoop {retEnsures facts guard invs measure body updates arrUpdates next outBody out}
+      {hDec : guard.isDecidable = true}
+      {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
+      {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
+      {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
+      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hBody : ArrAccepted retEnsures
+        (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
+      {hPres : ∀ outB, outBody = some outB →
+        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
+        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+      {hNext : ArrAccepted retEnsures
+        (.not guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) next out}
+      (hBoundary : ArrFlow.WidthPreservationBoundary widths facts
+        (.whileLoop guard invs measure body updates arrUpdates next))
+      (hBodyWidth : LocalWidthContracts widths hBody)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.whileLoop retEnsures facts guard invs measure body updates arrUpdates
+          next outBody out hDec hMeasV hMeasA hSafe hInit hBody hPres hNext)
+  | forRange {retEnsures facts idx lo hi invs body updates arrUpdates next outBody out}
+      {hIdxNotInBody : idx ∉ body.assignedVars}
+      {hIdxNotInUpd : idx ∉ updates.map Prod.fst}
+      {hLoAvVars : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), lo.avoidsVar v = true}
+      {hHiAvVars : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), hi.avoidsVar v = true}
+      {hLoAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true}
+      {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
+      {hSafeInvs : ∀ inv ∈ invs,
+        safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
+      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hInit : ∀ inv ∈ invs,
+        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+      {hBody : ArrAccepted retEnsures
+        (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        body outBody}
+      {hPres : ∀ outB, outBody = some outB →
+        ∀ inv ∈ invs, proveArrPoint outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        next out}
+      (hBoundary : ArrFlow.WidthPreservationBoundary widths facts
+        (.forRange idx lo hi invs body updates arrUpdates next))
+      (hBodyWidth : LocalWidthContracts widths hBody)
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.forRange retEnsures facts idx lo hi invs body updates arrUpdates
+          next outBody out hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs
+          hHiAvArrs hSafeInvs hEntry hInit hBody hPres hNext)
+  | call {retEnsures facts callee scalarArgs arrayArgs resultId outputs pres posts body next out}
+      {hCall : ∀ fuel st, (∀ f ∈ facts, f.Holds st) →
+        ∃ callSt, ArrFlow.runCallAux fuel st scalarArgs arrayArgs resultId outputs body = some callSt ∧
+          (∀ p ∈ posts, p.Holds callSt) ∧
+          (∀ f ∈ filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+            (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts),
+            f.Holds callSt)}
+      {hNext : ArrAccepted retEnsures
+        (posts ++ filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+          (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts))
+        next out}
+      (hBoundary : ArrFlow.WidthPreservationBoundary widths facts
+        (.call callee scalarArgs arrayArgs resultId outputs pres posts body next))
+      (hNextWidth : LocalWidthContracts widths hNext) :
+      LocalWidthContracts widths
+        (@ArrAccepted.call retEnsures facts callee scalarArgs arrayArgs resultId outputs
+          pres posts body next out hCall hNext)
+
+/-- Local width contracts are given for every accepted output context. This
+    lets a proof use the exact facts selected by `ArrAccepted` at if-joins. -/
+def ArrFlow.LocalWidthContracts (widths : ArrWidthCtx) (facts : List ArrProp)
+    (flow : ArrFlow) : Prop :=
+  ∀ {retEnsures out} (hAccepted : ArrAccepted retEnsures facts flow out),
+    ArrAccepted.LocalWidthContracts widths hAccepted
+
+/-- The proved preservation theorem deliberately excludes loops and calls.
+    Their separate preservation obligations are represented by
+    `WidthPreservationBoundary` and are for Task 3. -/
+inductive ArrFlow.WidthSafetyFlow : ArrFlow → Prop where
+  | ret (e) : WidthSafetyFlow (.ret e)
+  | cont : WidthSafetyFlow .cont
+  | unreachable : WidthSafetyFlow .unreachable
+  | bind {id value next} : WidthSafetyFlow next → WidthSafetyFlow (.bind id value next)
+  | branch {guard yes no} : WidthSafetyFlow yes → WidthSafetyFlow no →
+      WidthSafetyFlow (.branch guard yes no)
+  | ifJoin {guard yes no next} : WidthSafetyFlow yes → WidthSafetyFlow no →
+      WidthSafetyFlow next → WidthSafetyFlow (.ifJoin guard yes no next)
+  | obligations {goals next} : WidthSafetyFlow next → WidthSafetyFlow (.obligations goals next)
+  | assert {goals next} : WidthSafetyFlow next → WidthSafetyFlow (.assert goals next)
+  | arrayInit {id elems next} : WidthSafetyFlow next →
+      WidthSafetyFlow (.arrayInit id elems next)
+  | arrayRead {dst src idx next} : WidthSafetyFlow next →
+      WidthSafetyFlow (.arrayRead dst src idx next)
+  | arrayWrite {dst src idx value next} : WidthSafetyFlow next →
+      WidthSafetyFlow (.arrayWrite dst src idx value next)
+  | arraySwap {dst src i j next} : WidthSafetyFlow next →
+      WidthSafetyFlow (.arraySwap dst src i j next)
+  | arrayCopy {dst src next} : WidthSafetyFlow next →
+      WidthSafetyFlow (.arrayCopy dst src next)
+
+inductive ArrAccepted.WidthMetadata (widths : ArrWidthCtx) :
+    {retEnsures : ArrExpr → List ArrProp} → {facts : List ArrProp} →
+    {flow : ArrFlow} → {out : Option (List ArrProp)} →
+    ArrAccepted retEnsures facts flow out → Prop where
+  | ret {retEnsures facts value}
+      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      WidthMetadata widths (@ArrAccepted.ret retEnsures facts value hRet)
+  | cont {retEnsures facts} :
+      WidthMetadata widths (@ArrAccepted.cont retEnsures facts)
+  | unreachable {retEnsures facts} (hRef : refuteArrFacts facts = true) :
+      WidthMetadata widths (@ArrAccepted.unreachable retEnsures facts hRef)
+  | bind {retEnsures facts id value next out}
+      {hAccepted : ArrAccepted retEnsures
+        ((if value.avoidsVar id then [.eq (.var id) value] else []) ++
+          filterArrAvoidsVars [id] facts) next out}
+      (hMeta : ∃ bits, widths.scalarBits id = some bits ∧
+        (ArrProp.lt value (.const (2 ^ bits)) ∈ facts ∨
+          ∃ src, value = .var src ∧ widths.scalarBits src = some bits))
+      (hNext : WidthMetadata widths hAccepted) :
+      WidthMetadata widths
+        (@ArrAccepted.bind retEnsures facts id value next out hAccepted)
+  | branch {retEnsures facts guard yes no}
+      {hDec : guard.isDecidable = true}
+      {hYes : ArrAccepted retEnsures (guard :: facts) yes none}
+      {hNo : ArrAccepted retEnsures (.not guard :: facts) no none}
+      (hYesMeta : WidthMetadata widths hYes)
+      (hNoMeta : WidthMetadata widths hNo) :
+      WidthMetadata widths
+        (@ArrAccepted.branch retEnsures facts guard yes no hDec hYes hNo)
+  | ifJoin {retEnsures facts guard yes no next outY outN out}
+      {hDec : guard.isDecidable = true}
+      {hYes : ArrAccepted retEnsures (guard :: facts) yes outY}
+      {hNo : ArrAccepted retEnsures (.not guard :: facts) no outN}
+      {hNext : ArrAccepted retEnsures (joinArrFacts facts yes no outY outN) next out}
+      (hYesMeta : WidthMetadata widths hYes)
+      (hNoMeta : WidthMetadata widths hNo)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
+          hDec hYes hNo hNext)
+  | obligations {retEnsures facts goals next out}
+      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.obligations retEnsures facts goals next out hGoals hNext)
+  | assert {retEnsures facts goals next out}
+      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.assert retEnsures facts goals next out hGoals hNext)
+  | arrayInit {retEnsures facts arrId elems next out}
+      {hAv : ∀ e ∈ elems, e.avoidsArr arrId = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.arrLen arrId) (.const elems.length) ::
+          (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+          filterArrAvoidsArrs [arrId] facts) next out}
+      (hMeta : ∃ bits, widths.arrayBits arrId = some bits ∧ ∀ e ∈ elems,
+        (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+          ∃ src, e = .var src ∧ widths.scalarBits src = some bits))
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.arrayInit retEnsures facts arrId elems next out hAv hNext)
+  | arrayRead {retEnsures facts dstId arrId idx next out}
+      {hBound : proveArrPoint facts (.lt idx (.arrLen arrId)) = true}
+      {hNext : ArrAccepted retEnsures
+        ((if idx.avoidsVar dstId then [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+          filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)) next out}
+      (hWidths : ∃ bits, widths.scalarBits dstId = some bits ∧
+        widths.arrayBits arrId = some bits)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.arrayRead retEnsures facts dstId arrId idx next out hBound hNext)
+  | arrayWrite {retEnsures facts dst src idx value next out}
+      {hNe : dst ≠ src} {hAvIdx : idx.avoidsArr dst = true}
+      {hAvVal : value.avoidsArr dst = true}
+      {hBound : proveArrPoint facts (.lt idx (.arrLen src)) = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) idx) value ::
+          disjointWriteFacts dst src idx facts ++
+          writePreservesForall dst src idx facts ++
+          filterArrAvoidsArrs [dst] (.lt idx (.arrLen src) :: facts)) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hMeta : ∃ bits, widths.arrayBits dst = some bits ∧
+        (ArrProp.lt value (.const (2 ^ bits)) ∈ facts ∨
+          ∃ srcId, value = .var srcId ∧ widths.scalarBits srcId = some bits))
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.arrayWrite retEnsures facts dst src idx value next out
+          hNe hAvIdx hAvVal hBound hNext)
+  | arraySwap {retEnsures facts dst src i j next out}
+      {hNe : dst ≠ src} {hAvI : i.avoidsArr dst = true} {hAvJ : j.avoidsArr dst = true}
+      {hBoundI : proveArrPoint facts (.lt i (.arrLen src)) = true}
+      {hBoundJ : proveArrPoint facts (.lt j (.arrLen src)) = true}
+      {hNext : ArrAccepted retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) i) (.select (.var src) j) ::
+          .eq (.select (.var dst) j) (.select (.var src) i) ::
+          disjointSwapFacts dst src i j facts ++
+          filterArrAvoidsArrs [dst] (.lt i (.arrLen src) :: .lt j (.arrLen src) :: facts)) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.arraySwap retEnsures facts dst src i j next out
+          hNe hAvI hAvJ hBoundI hBoundJ hNext)
+  | arrayCopy {retEnsures facts dst src next out}
+      {hNe : dst ≠ src}
+      {hNext : ArrAccepted retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+          filterArrAvoidsArrs [dst] facts) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.arrayCopy retEnsures facts dst src next out hNe hNext)
+  | whileLoop {retEnsures facts guard invs measure body updates arrUpdates next outBody out}
+      {hDec : guard.isDecidable = true}
+      {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
+      {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
+      {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
+      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hBody : ArrAccepted retEnsures
+        (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
+      {hPres : ∀ outB, outBody = some outB →
+        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
+        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+      {hNext : ArrAccepted retEnsures
+        (.not guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) next out}
+      (hScalarMeta : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ updates → ∀ bits,
+        widths.scalarBits id = some bits →
+        (∃ src, e = .var src ∧ widths.scalarBits src = some bits) ∨
+        (∀ outB, outBody = some outB → ArrProp.lt e (.const (2 ^ bits)) ∈ outB))
+      (hArrEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+        widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+      (hBodyMeta : WidthMetadata widths hBody)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.whileLoop retEnsures facts guard invs measure body updates arrUpdates
+          next outBody out hDec hMeasV hMeasA hSafe hInit hBody hPres hNext)
+  | forRange {retEnsures facts idx lo hi invs body updates arrUpdates next outBody out}
+      {hIdxNotInBody : idx ∉ body.assignedVars}
+      {hIdxNotInUpd : idx ∉ updates.map Prod.fst}
+      {hLoAvVars : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), lo.avoidsVar v = true}
+      {hHiAvVars : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), hi.avoidsVar v = true}
+      {hLoAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true}
+      {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
+      {hSafeInvs : ∀ inv ∈ invs,
+        safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
+      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hInit : ∀ inv ∈ invs,
+        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+      {hBody : ArrAccepted retEnsures
+        (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        body outBody}
+      {hPres : ∀ outB, outBody = some outB →
+        ∀ inv ∈ invs, proveArrPoint outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        next out}
+      (hIdxMeta : ∀ bits, widths.scalarBits idx = some bits →
+        (ArrProp.lt lo (.const (2 ^ bits)) ∈ facts ∨
+          ∃ src, lo = .var src ∧ widths.scalarBits src = some bits))
+      (hScalarMeta : ∀ (id : Nat) (e : ArrExpr),
+        (id, e) ∈ ((idx, .add (.var idx) (.const 1)) :: updates) → ∀ bits,
+        widths.scalarBits id = some bits →
+        (∃ src, e = .var src ∧ widths.scalarBits src = some bits) ∨
+        (∀ outB, outBody = some outB → ArrProp.lt e (.const (2 ^ bits)) ∈ outB))
+      (hArrEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+        widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+      (hBodyMeta : WidthMetadata widths hBody)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.forRange retEnsures facts idx lo hi invs body updates arrUpdates
+          next outBody out hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs
+          hHiAvArrs hSafeInvs hEntry hInit hBody hPres hNext)
+  | call {retEnsures facts callee scalarArgs arrayArgs resultId outputs pres posts body next out}
+      {hCall : ∀ fuel st, (∀ f ∈ facts, f.Holds st) →
+        ∃ callSt, ArrFlow.runCallAux fuel st scalarArgs arrayArgs resultId outputs body = some callSt ∧
+          (∀ p ∈ posts, p.Holds callSt) ∧
+          (∀ f ∈ filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+            (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts),
+            f.Holds callSt)}
+      {hNext : ArrAccepted retEnsures
+        (posts ++ filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+          (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts))
+        next out}
+      (hScalarMeta : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ scalarArgs → ∀ bits,
+        widths.scalarBits id = some bits →
+        (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+          ∃ src, e = .var src ∧ widths.scalarBits src = some bits))
+      (hArrayEq : ∀ (id src : Nat), (id, src) ∈ arrayArgs → ∀ bits,
+        widths.arrayBits id = some bits → widths.arrayBits src = some bits)
+      (hOutputsEq : ∀ (dst src : Nat), (dst, src) ∈ outputs → ∀ bits,
+        widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+      (hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (result : Option Nat),
+        (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) =
+          some (st', result) → WellTypedArrState widths st')
+      (hResultFit : ∀ (fuel : Nat) (st st' : ArrState) (result : Nat),
+        (∀ f ∈ facts, f.Holds st) →
+        body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) = some (st', some result) →
+        ∀ bits, widths.scalarBits resultId = some bits → fitsWidth bits result)
+      (hNextMeta : WidthMetadata widths hNext) :
+      WidthMetadata widths
+        (@ArrAccepted.call retEnsures facts callee scalarArgs arrayArgs resultId outputs
+          pres posts body next out hCall hNext)
+
 structure ArrFunctionCertificate where
   name : String
   scalarParams : List Nat
@@ -3613,6 +4816,13 @@ structure ArrFunctionCertificate where
   facts : List ArrProp
   flow : ArrFlow
   out : Option (List ArrProp)
+  widths : ArrWidthArtifact
+  scalarWidthEntries : List (Nat × Nat)
+  arrayWidthEntries : List (Nat × Nat)
+  widthEntryEvidence :
+    ArrFunctionWidthEvidence widths scalarWidthEntries arrayWidthEntries
+  scalarCopies : List (Nat × Nat)
+  arrayCopies : List (Nat × Nat)
   accepted : ArrAccepted (fun _ => postconditions) facts flow out
   runSafe : ∀ fuel st, (∀ f ∈ facts, f.Holds st) →
     flow.runAux fuel st ≠ none ∧
@@ -3620,6 +4830,7 @@ structure ArrFunctionCertificate where
         ∃ outFacts, out = some outFacts ∧ ∀ f ∈ outFacts, f.Holds st')
   returnPosts : ∀ fuel st st' result, (∀ f ∈ facts, f.Holds st) →
     flow.runAux fuel st = some (st', some result) → ∀ p ∈ postconditions, p.Holds st'
+  widthMetadata : ArrAccepted.WidthMetadata widths.toCtx accepted
 
 def instantiateArrCallArrayArgs (args : List (Nat × Nat)) (p : ArrProp) : ArrProp :=
   args.foldr (fun (formal, actual) p => substArrId formal actual p) p
@@ -3745,7 +4956,7 @@ private theorem arrProp_holds_frame {vars arrs : List Nat} {p : ArrProp}
       simp only [filterArrAvoidsVars, List.mem_filter, List.mem_singleton]
       exact ⟨trivial, List.all_eq_true.mpr hVarAv⟩)
 
-private theorem arrCallInputState_preserves_prop (p : ArrProp) (st : ArrState)
+theorem arrCallInputState_preserves_prop (p : ArrProp) (st : ArrState)
     (scalarArgs : List (Nat × ArrExpr)) (arrayArgs : List (Nat × Nat))
     (hVar : ∀ id ∈ scalarArgs.map Prod.fst, p.avoidsVar id = true)
     (hArr : ∀ id ∈ arrayArgs.map Prod.fst, p.avoidsArr id = true)
@@ -3778,7 +4989,7 @@ private theorem arrCallInputState_preserves_prop (p : ArrProp) (st : ArrState)
         exact ⟨trivial, List.all_eq_true.mpr hVar⟩)
   simpa [input] using hInputVar
 
-private theorem eval_expr_congr_list {e : ArrExpr} {vars arrs : List Nat} {stA stB : ArrState}
+theorem eval_expr_congr_list {e : ArrExpr} {vars arrs : List Nat} {stA stB : ArrState}
     (hV : ∀ v ∈ vars, e.avoidsVar v = true) (hA : ∀ a ∈ arrs, e.avoidsArr a = true)
     (hEqV : ∀ v, v ∉ vars → stA.1 v = stB.1 v) (hEqA : ∀ a, a ∉ arrs → stA.2 a = stB.2 a) :
     e.eval stB = e.eval stA := by
@@ -3798,18 +5009,18 @@ private theorem eval_expr_congr_list {e : ArrExpr} {vars arrs : List Nat} {stA s
         List.all_eq_true]
         intro v hv; simp [p, ArrProp.avoidsVar, ArrExpr.avoidsVar, hV v hv])
 
-private def arrCallPreFrameSafe (scalarArgs : List (Nat × ArrExpr))
+def arrCallPreFrameSafe (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (pres : List ArrProp) : Bool :=
   pres.all fun p =>
     (scalarArgs.map Prod.fst).all p.avoidsVar &&
     (arrayArgs.map Prod.fst).all p.avoidsArr
 
-private def arrCallPreSubstSafe (scalarArgs : List (Nat × ArrExpr))
+def arrCallPreSubstSafe (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (facts : List ArrProp) : Bool :=
   facts.all fun p =>
     arrCallScalarSubstSafe scalarArgs (instantiateArrCallArrayArgs arrayArgs p)
 
-private def arrCallActualsSafe (scalarArgs : List (Nat × ArrExpr))
+def arrCallActualsSafe (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) : Bool :=
   scalarArgs.all (fun (_, e) =>
     (scalarArgs.map Prod.fst).all e.avoidsVar &&
@@ -3817,12 +5028,12 @@ private def arrCallActualsSafe (scalarArgs : List (Nat × ArrExpr))
   arrayArgs.all (fun (formal, actual) =>
     decide (actual = formal ∨ actual ∉ arrayArgs.map Prod.fst))
 
-private def arrCallArgsSafe (scalarArgs : List (Nat × ArrExpr))
+def arrCallArgsSafe (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) : Bool :=
   decide ((scalarArgs.map Prod.fst).Nodup ∧ (arrayArgs.map Prod.fst).Nodup) &&
     arrCallActualsSafe scalarArgs arrayArgs
 
-private def arrCallArgsStable (scalarArgs : List (Nat × ArrExpr))
+def arrCallArgsStable (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (resultId : Nat) (outputs : List (Nat × Nat))
     (body : ArrFlow) : Bool :=
   scalarArgs.all (fun (_, e) =>
@@ -3831,23 +5042,23 @@ private def arrCallArgsStable (scalarArgs : List (Nat × ArrExpr))
   arrayArgs.all (fun (_, actual) =>
     !(body.assignedArrs ++ outputs.map Prod.fst).contains actual)
 
-private def arrCallScalarParamsSafe (scalarArgs : List (Nat × ArrExpr))
+def arrCallScalarParamsSafe (scalarArgs : List (Nat × ArrExpr))
     (resultId : Nat) (body : ArrFlow) : Bool :=
   scalarArgs.all (fun (formal, _) => formal != resultId && !(body.assignedVars.contains formal))
 
-private def arrCallArrayParamsSafe (arrayArgs outputs : List (Nat × Nat))
+def arrCallArrayParamsSafe (arrayArgs outputs : List (Nat × Nat))
     (body : ArrFlow) : Bool :=
   arrayArgs.all (fun (formal, _) =>
     !(body.assignedArrs.contains formal) && !(outputs.map Prod.fst).contains formal)
 
-private def arrCallOutputTargetsSafe (outputs : List (Nat × Nat)) (body : ArrFlow) : Bool :=
+def arrCallOutputTargetsSafe (outputs : List (Nat × Nat)) (body : ArrFlow) : Bool :=
   outputs.all (fun (dst, _) => !(body.assignedArrs.contains dst))
 
-private def arrCallOutputAliasesSafe (outputs : List (Nat × Nat)) : Bool :=
+def arrCallOutputAliasesSafe (outputs : List (Nat × Nat)) : Bool :=
   decide (outputs.map Prod.fst).Nodup &&
   outputs.all (fun (_, src) => !(outputs.map Prod.fst).contains src)
 
-private def arrCallPostSafe (resultParam resultId : Nat)
+def arrCallPostSafe (resultParam resultId : Nat)
     (scalarArgs : List (Nat × ArrExpr)) (arrayArgs outputs : List (Nat × Nat))
     (posts : List ArrProp) : Bool :=
   posts.all fun p =>
@@ -3857,12 +5068,12 @@ private def arrCallPostSafe (resultParam resultId : Nat)
         (instantiateArrCallArrayArgs arrayArgs
           (instantiateArrCallArrayArgs (outputs.map fun (dst, src) => (src, dst)) withResult))
 
-private def arrCallPostFrameSafe (resultId : Nat) (outputs : List (Nat × Nat))
+def arrCallPostFrameSafe (resultId : Nat) (outputs : List (Nat × Nat))
     (posts : List ArrProp) : Bool :=
   posts.all fun p =>
     p.avoidsVar resultId && (outputs.map Prod.fst).all p.avoidsArr
 
-private theorem instantiateArrCallProp_holds (scalarArgs : List (Nat × ArrExpr))
+theorem instantiateArrCallProp_holds (scalarArgs : List (Nat × ArrExpr))
     (arrayArgs : List (Nat × Nat)) (p : ArrProp) (st : ArrState)
     (hSafe : arrCallScalarSubstSafe scalarArgs (instantiateArrCallArrayArgs arrayArgs p) = true)
     (hScalarEq : ∀ formal actual, (formal, actual) ∈ scalarArgs → st.1 formal = actual.eval st)
@@ -4555,7 +5766,7 @@ private theorem zipIdx_mem {α : Type _} {l : List α} {e : α} {i : Nat}
         simpa using hGet
   simpa using h1 l 0 h
 
-private theorem joinArrFacts_holds_yes {facts : List ArrProp} {yes no : ArrFlow}
+theorem joinArrFacts_holds_yes {facts : List ArrProp} {yes no : ArrFlow}
     {outY outN : Option (List ArrProp)} {fy : List ArrProp} {st st1 : ArrState}
     (hOY : outY = some fy)
     (hValid : ∀ f ∈ facts, f.Holds st)
@@ -4578,13 +5789,8 @@ private theorem joinArrFacts_holds_yes {facts : List ArrProp} {yes no : ArrFlow}
       have hp' := List.mem_filter.mp (mem_take_subset 8 _ hp)
       exact hFy p hp'.1
     · exact hFy f hf1
-    · cases hContains : fy.contains f with
-      | true =>
-        have hfMem : f ∈ fy := List.contains_iff_mem.mp hContains
-        exact hFy f hfMem
-      | false =>
-        simp only [hContains, Bool.false_or] at hKeep
-        exact proveArrPoint_sound fy f st1 hKeep hFy
+    · simp only [Bool.and_eq_true] at hKeep
+      exact proveArrPoint_sound fy f st1 hKeep.2 hFy
     · exact filterArrAvoidsArrs_holds (arrs := yes.assignedArrs ++ no.assignedArrs)
         (env := st1.1) (ae1 := st.2) (ae2 := st1.2)
         (filterArrAvoidsVars_holds (vars := yes.assignedVars ++ no.assignedVars)
@@ -4592,7 +5798,7 @@ private theorem joinArrFacts_holds_yes {facts : List ArrProp} {yes no : ArrFlow}
           (fun k hk => hVY k (fun h => hk (List.mem_append_left _ h))))
         (fun k hk => hAY k (fun h => hk (List.mem_append_left _ h))) f hFr
 
-private theorem joinArrFacts_holds_no {facts : List ArrProp} {yes no : ArrFlow}
+theorem joinArrFacts_holds_no {facts : List ArrProp} {yes no : ArrFlow}
     {outY outN : Option (List ArrProp)} {fn_ : List ArrProp} {st st1 : ArrState}
     (hON : outN = some fn_)
     (hValid : ∀ f ∈ facts, f.Holds st)
@@ -5476,6 +6682,3209 @@ theorem ArrAccepted.safe_and_cont
       hIdxNotIn hIdxNotUpd hLoV hHiV hLoA hHiA
       hSafe hEntry hInit hPres ihB ihNext hValid
     exact ⟨hFor.1, hFor.2.1⟩
+
+set_option maxHeartbeats 800000 in
+/-- Preservation for admitted straight-line and branch/join collection flows.
+    Local contracts provide state-indexed fit evidence and exact array-width
+    equalities. Loop and call constructors are excluded by `WidthSafetyFlow`;
+    their explicit boundary premise is reserved for Task 3. -/
+theorem ArrAccepted.wellTyped_preservation_in_width_safety_flow
+    {widths : ArrWidthCtx} {retEnsures : ArrExpr → List ArrProp}
+    {facts : List ArrProp} {flow : ArrFlow} {out : Option (List ArrProp)}
+    (accepted : ArrAccepted retEnsures facts flow out)
+    (hShape : ArrFlow.WidthSafetyFlow flow)
+    (hContracts : ArrFlow.LocalWidthContracts widths facts flow)
+    (fuel : Nat) (st st' : ArrState) (result : Option Nat)
+    (hTyped : WellTypedArrState widths st)
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : flow.runAux fuel st = some (st', result)) :
+  WellTypedArrState widths st' := by
+  have hLocal := hContracts accepted
+  clear hContracts
+  induction hLocal generalizing fuel st st' result with
+  | @ret facts value hRet =>
+      simp only [ArrFlow.runAux] at hRun
+      cases hRun
+      exact hTyped
+  | @cont facts =>
+      simp only [ArrFlow.runAux] at hRun
+      cases hRun
+      exact hTyped
+  | @unreachable facts hRef =>
+      simp [ArrFlow.runAux] at hRun
+  | @bind facts id value next out hAccepted hFit hLocalNext ih =>
+      cases hShape with
+      | bind hShapeNext =>
+        obtain ⟨bits, hWidth, hValue⟩ := hFit st hValid
+        have hTypedStep : WellTypedArrState widths
+            (updateEnv st.1 id (value.eval st), st.2) := by
+          constructor
+          · intro key width hKeyWidth
+            by_cases hKey : key = id
+            · subst key
+              rw [hWidth] at hKeyWidth
+              cases hKeyWidth
+              simpa [ArrExpr.fitsOn, updateEnv] using hValue
+            · simpa [ArrState.setScalar, updateEnv, hKey] using hTyped.1 key width hKeyWidth
+          · intro key width idx hArrayWidth hBound
+            exact hTyped.2 key width idx hArrayWidth hBound
+        have hValidNext : ∀ f ∈
+            (if value.avoidsVar id then [.eq (.var id) value] else []) ++
+              filterArrAvoidsVars [id] facts,
+            f.Holds (updateEnv st.1 id (value.eval st), st.2) := by
+          intro f hf
+          rcases List.mem_append.mp hf with hEq | hFr
+          · by_cases hAv : value.avoidsVar id = true
+            · simp [hAv] at hEq
+              subst f
+              simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte]
+              exact (ArrTerm.eval_congr_var.eval_congr_var_expr hAv
+                (fun k hk => by simp [updateEnv, hk])).symm
+            · simp [hAv] at hEq
+          · exact filterArrAvoidsVars_holds hValid
+              (fun k hk => by
+                have hNe : k ≠ id := by simpa using hk
+                simp only [updateEnv]
+                split <;> first | contradiction | rfl) f hFr
+        have hRunNext : next.runAux fuel
+            (updateEnv st.1 id (value.eval st), st.2) = some (st', result) := by
+          simpa [ArrFlow.runAux] using hRun
+        exact ih hShapeNext fuel (updateEnv st.1 id (value.eval st), st.2) st' result
+          hTypedStep hValidNext hRunNext
+  | @branch facts guard yes no hDec hYes hNo hLocalYes hLocalNo ihYes ihNo =>
+      cases hShape with
+      | branch hShapeYes hShapeNo =>
+        simp only [ArrFlow.runAux] at hRun
+        by_cases hGuard : guard.evalBool st = true
+        · simp only [hGuard, ↓reduceIte] at hRun
+          have hGuardValid : guard.Holds st :=
+            (ArrProp.evalBool_eq_true_iff guard st hDec).mp hGuard
+          exact ihYes hShapeYes fuel st st' result hTyped
+            (fun f hf => by
+              rcases List.mem_cons.mp hf with rfl | hf
+              · exact hGuardValid
+              · exact hValid f hf)
+            hRun
+        · simp only [hGuard, Bool.false_eq_true, ↓reduceIte] at hRun
+          have hGuardValid : (ArrProp.not guard).Holds st := by
+            intro h
+            exact hGuard ((ArrProp.evalBool_eq_true_iff guard st hDec).mpr h)
+          exact ihNo hShapeNo fuel st st' result hTyped
+            (fun f hf => by
+              rcases List.mem_cons.mp hf with rfl | hf
+              · exact hGuardValid
+              · exact hValid f hf)
+            hRun
+  | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext hLocalYes hLocalNo hLocalNext ihYes ihNo ihNext =>
+      cases hShape with
+      | ifJoin hShapeYes hShapeNo hShapeNext =>
+        simp only [ArrFlow.runAux] at hRun
+        by_cases hGuard : guard.evalBool st = true
+        · simp only [hGuard, ↓reduceIte] at hRun
+          have hGuardValid : guard.Holds st :=
+            (ArrProp.evalBool_eq_true_iff guard st hDec).mp hGuard
+          have hValidYes : ∀ f ∈ guard :: facts, f.Holds st := by
+            intro f hf
+            rcases List.mem_cons.mp hf with rfl | hf
+            · exact hGuardValid
+            · exact hValid f hf
+          cases hRunYes : yes.runAux fuel st with
+          | none => simp [hRunYes] at hRun
+          | some p =>
+            rcases p with ⟨stY, retY⟩
+            cases retY with
+            | some rY =>
+              have hRunYes' : yes.runAux fuel st = some (stY, some rY) := hRunYes
+              have hEq : (stY, some rY) = (st', result) := by
+                simpa [hRunYes] using hRun
+              have hState : stY = st' := congrArg Prod.fst hEq
+              subst stY
+              exact ihYes hShapeYes fuel st st' (some rY) hTyped hValidYes
+                hRunYes'
+            | none =>
+              have hBranchTyped : WellTypedArrState widths stY :=
+                ihYes hShapeYes fuel st stY none hTyped hValidYes hRunYes
+              obtain ⟨factsY, hOutY, hFactsY⟩ :=
+                hYes.safe_and_cont fuel st hValidYes |>.2 stY hRunYes
+              obtain ⟨hVarsY, hArrsY⟩ :=
+                ArrFlow.runAux_preserves_unassigned fuel st stY none yes hRunYes
+              have hValidNext : ∀ f ∈ joinArrFacts facts yes no outY outN, f.Holds stY :=
+                joinArrFacts_holds_yes hOutY hValid hFactsY hVarsY hArrsY
+              have hRunNext : next.runAux fuel stY = some (st', result) := by
+                simpa [hRunYes] using hRun
+              exact ihNext hShapeNext fuel stY st' result hBranchTyped hValidNext hRunNext
+
+        · simp only [hGuard, Bool.false_eq_true, ↓reduceIte] at hRun
+          have hGuardValid : (ArrProp.not guard).Holds st := by
+            intro h
+            exact hGuard ((ArrProp.evalBool_eq_true_iff guard st hDec).mpr h)
+          have hValidNo : ∀ f ∈ ArrProp.not guard :: facts, f.Holds st := by
+            intro f hf
+            rcases List.mem_cons.mp hf with rfl | hf
+            · exact hGuardValid
+            · exact hValid f hf
+          cases hRunNo : no.runAux fuel st with
+          | none => simp [hRunNo] at hRun
+          | some p =>
+            rcases p with ⟨stN, retN⟩
+            cases retN with
+            | some rN =>
+              have hRunNo' : no.runAux fuel st = some (stN, some rN) := hRunNo
+              have hEq : (stN, some rN) = (st', result) := by
+                simpa [hRunNo] using hRun
+              have hState : stN = st' := congrArg Prod.fst hEq
+              subst stN
+              exact ihNo hShapeNo fuel st st' (some rN) hTyped hValidNo
+                hRunNo'
+            | none =>
+              have hBranchTyped : WellTypedArrState widths stN :=
+                ihNo hShapeNo fuel st stN none hTyped hValidNo hRunNo
+              obtain ⟨factsN, hOutN, hFactsN⟩ :=
+                hNo.safe_and_cont fuel st hValidNo |>.2 stN hRunNo
+              obtain ⟨hVarsN, hArrsN⟩ :=
+                ArrFlow.runAux_preserves_unassigned fuel st stN none no hRunNo
+              have hValidNext : ∀ f ∈ joinArrFacts facts yes no outY outN, f.Holds stN :=
+                joinArrFacts_holds_no hOutN hValid hFactsN hVarsN hArrsN
+              have hRunNext : next.runAux fuel stN = some (st', result) := by
+                simpa [hRunNo] using hRun
+              exact ihNext hShapeNext fuel stN st' result hBranchTyped hValidNext hRunNext
+
+  | @obligations facts goals next out hGoals hNext hLocalNext ih =>
+      cases hShape with
+      | obligations hShapeNext =>
+        have hValidNext : ∀ f ∈ goals ++ facts, f.Holds st := by
+          intro f hf
+          rcases List.mem_append.mp hf with hG | hF
+          · exact proveArrPoint_sound facts f st (hGoals f hG) hValid
+          · exact hValid f hF
+        have hRunNext : next.runAux fuel st = some (st', result) := by
+          simpa [ArrFlow.runAux] using hRun
+        exact ih hShapeNext fuel st st' result hTyped hValidNext hRunNext
+  | @assert facts goals next out hGoals hNext hLocalNext ih =>
+      cases hShape with
+      | assert hShapeNext =>
+        have hValidNext : ∀ f ∈ goals ++ facts, f.Holds st := by
+          intro f hf
+          rcases List.mem_append.mp hf with hG | hF
+          · exact proveArrPoint_sound facts f st (hGoals f hG) hValid
+          · exact hValid f hF
+        have hRunNext : next.runAux fuel st = some (st', result) := by
+          simpa [ArrFlow.runAux] using hRun
+        exact ih hShapeNext fuel st st' result hTyped hValidNext hRunNext
+  | @arrayInit facts arrId elems next out hAv hNext hFits hLocalNext ih =>
+      cases hShape with
+      | arrayInit hShapeNext =>
+        obtain ⟨bits, hWidth, hFits⟩ := hFits st hValid
+        have hTypedStep := arrayInit_runAux_preserves_wellTyped widths st arrId bits elems
+          hTyped hWidth (by
+            intro value hValue
+            obtain ⟨e, he, rfl⟩ := List.mem_map.mp hValue
+            exact hFits e he)
+        let vals := elems.map (·.eval st)
+        let av : ArrVal := { len := vals.length, data := fun k => vals[k]?.getD 0 }
+        let stInit := (st.1, updateArrEnv st.2 arrId av)
+        have hValidNext : ∀ f ∈
+            (.eq (.arrLen arrId) (.const elems.length) ::
+              (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+              filterArrAvoidsArrs [arrId] facts), f.Holds stInit := by
+          intro f hf
+          rcases List.mem_cons.mp hf with hLen | hTail
+          · subst f
+            simp [ArrProp.Holds, ArrExpr.eval, stInit, updateArrEnv, av, vals]
+          · rcases List.mem_append.mp hTail with hElem | hFrame
+            · obtain ⟨⟨e, i⟩, hMem, rfl⟩ := List.mem_map.mp hElem
+              obtain ⟨hMemE, hGetE⟩ := zipIdx_mem hMem
+              have hAvE := hAv e hMemE
+              simp only [ArrProp.Holds, ArrExpr.eval, ArrTerm.eval, stInit, updateArrEnv,
+                ↓reduceIte]
+              have hEq : vals[i]? = some (e.eval st) := by
+                simp [vals, List.getElem?_map, hGetE]
+              have hData : av.data i = e.eval st := by
+                show vals[i]?.getD 0 = e.eval st
+                rw [hEq]
+                rfl
+              rw [hData]
+              exact (ArrTerm.eval_congr_arr.eval_congr_arr_expr hAvE
+                (fun a ha => by simp [updateArrEnv, ha])).symm
+            · exact filterArrAvoidsArrs_holds hValid
+                (fun a ha => by
+                  have hNe : a ≠ arrId := fun h => ha (by simp [h])
+                  simp [updateArrEnv, hNe]) f hFrame
+        have hRunNext : next.runAux fuel stInit = some (st', result) := by
+          simpa [ArrFlow.runAux, stInit, av, vals] using hRun
+        exact ih hShapeNext fuel stInit st' result hTypedStep hValidNext hRunNext
+  | @arrayRead facts dstId arrId idx next out hBound hNext hWidths hLocalNext ih =>
+      cases hShape with
+      | arrayRead hShapeNext =>
+        obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+        have hLt : idx.eval st < (st.2 arrId).len :=
+          proveArrPoint_sound facts (.lt idx (.arrLen arrId)) st hBound hValid
+        have hTypedStep :=
+          arrayRead_preserves_wellTyped widths st dstId arrId (idx.eval st) bits
+            hTyped hDstWidth hSrcWidth hLt
+        let stRead := (updateEnv st.1 dstId ((st.2 arrId).data (idx.eval st)), st.2)
+        have hValidNext : ∀ f ∈
+            ((if idx.avoidsVar dstId then
+                [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+              filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)),
+            f.Holds stRead := by
+          intro f hf
+          rcases List.mem_append.mp hf with hEq | hRest
+          · by_cases hAv : idx.avoidsVar dstId = true
+            · simp [hAv] at hEq
+              subst f
+              have hIdx : idx.eval stRead = idx.eval st :=
+                ArrTerm.eval_congr_var.eval_congr_var_expr hAv
+                  (fun k hk => by simp [updateEnv, hk])
+              simp [ArrProp.Holds, ArrExpr.eval, ArrTerm.eval, stRead, updateEnv, hIdx]
+            · simp [hAv] at hEq
+          · exact filterArrAvoidsVars_holds
+              (fun g hg => by
+                rcases List.mem_cons.mp hg with rfl | hF
+                · exact hLt
+                · exact hValid g hF)
+              (fun k hk => by
+                have hNe : k ≠ dstId := by simpa using hk
+                simp [updateEnv, hNe]) f hRest
+        have hRunNext : next.runAux fuel stRead = some (st', result) := by
+          simpa [ArrFlow.runAux, hLt, stRead] using hRun
+        exact ih hShapeNext fuel stRead st' result hTypedStep hValidNext hRunNext
+  | @arrayWrite facts dst src idx value next out hNe hAvIdx hAvVal hBound hNext hWidths hFit hLocalNext ih =>
+      cases hShape with
+      | arrayWrite hShapeNext =>
+        obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+        obtain ⟨fitBits, hFitWidth, hValue⟩ := hFit st hValid
+        have hBitsEq : fitBits = bits :=
+          Option.some.inj (hFitWidth.symm.trans hDstWidth)
+        subst fitBits
+        have hLt : idx.eval st < (st.2 src).len :=
+          proveArrPoint_sound facts (.lt idx (.arrLen src)) st hBound hValid
+        have hTypedStep := arrayWrite_preserves_wellTyped widths st dst src
+          (idx.eval st) (value.eval st) bits hTyped hDstWidth hSrcWidth hLt hValue
+        let stWrite :=
+          (st.1, updateArrEnv st.2 dst ((st.2 src).write (idx.eval st) (value.eval st)))
+        have hValidNext := arrayWrite_facts_holds hNe hAvIdx hAvVal hLt hValid
+        have hRunNext : next.runAux fuel stWrite = some (st', result) := by
+          simpa [ArrFlow.runAux, hLt, stWrite] using hRun
+        exact ih hShapeNext fuel stWrite st' result hTypedStep hValidNext hRunNext
+  | @arraySwap facts dst src i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext hWidths hLocalNext ih =>
+      cases hShape with
+      | arraySwap hShapeNext =>
+        obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+        have hLtI : i.eval st < (st.2 src).len :=
+          proveArrPoint_sound facts (.lt i (.arrLen src)) st hBoundI hValid
+        have hLtJ : j.eval st < (st.2 src).len :=
+          proveArrPoint_sound facts (.lt j (.arrLen src)) st hBoundJ hValid
+        have hTypedStep := arraySwap_preserves_wellTyped widths st dst src
+          (i.eval st) (j.eval st) bits hTyped hDstWidth hSrcWidth hLtI hLtJ
+        let stSwap :=
+          (st.1, updateArrEnv st.2 dst ((st.2 src).swap (i.eval st) (j.eval st)))
+        have hValidNext := arraySwap_facts_holds hNe hAvI hAvJ hLtI hLtJ hValid
+        have hRunNext : next.runAux fuel stSwap = some (st', result) := by
+          simpa [ArrFlow.runAux, hLtI, hLtJ, stSwap] using hRun
+        exact ih hShapeNext fuel stSwap st' result hTypedStep hValidNext hRunNext
+  | @arrayCopy facts dst src next out hNe hNext hWidths hLocalNext ih =>
+      cases hShape with
+      | arrayCopy hShapeNext =>
+        obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+        have hTypedStep := arrayCopy_preserves_wellTyped widths st dst src bits
+          hTyped hDstWidth hSrcWidth
+        let aenv' := updateArrEnv st.2 dst (st.2 src)
+        let stCopy := (st.1, aenv')
+        have hEqDst : aenv' dst = aenv' src := by
+          simp [aenv', updateArrEnv, hNe.symm]
+        have hOther : ∀ k, k ∉ [dst] → st.2 k = aenv' k := by
+          intro k hk
+          have hNe' : k ≠ dst := fun h => hk (by simp [h])
+          simp [aenv', updateArrEnv, hNe']
+        have hValidNext : ∀ f ∈
+            (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+              ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+              filterArrAvoidsArrs [dst] facts), f.Holds stCopy := by
+          intro f hf
+          rcases List.mem_cons.mp hf with hPerm | hTail
+          · subst f
+            simp only [ArrProp.Holds, stCopy, aenv', updateArrEnv, ↓reduceIte, hNe.symm]
+            exact Array.Perm.refl _
+          · rcases List.mem_cons.mp hTail with hLen | hTail'
+            · subst f
+              simp [ArrProp.Holds, ArrExpr.eval, stCopy, aenv', updateArrEnv, hNe.symm]
+            · rcases List.mem_append.mp hTail' with hSub | hFr
+              · obtain ⟨orig, hOrig, rfl⟩ := List.mem_map.mp hSub
+                have hOrigH := filterArrAvoidsArrs_holds (arrs := [dst])
+                  (env := st.1) (ae1 := st.2) (ae2 := aenv') hValid hOther orig hOrig
+                exact (substArrId_holds src dst orig stCopy hEqDst).mpr hOrigH
+              · exact filterArrAvoidsArrs_holds (arrs := [dst])
+                  (env := st.1) (ae1 := st.2) (ae2 := aenv') hValid hOther f hFr
+        have hRunNext : next.runAux fuel stCopy = some (st', result) := by
+          simpa [ArrFlow.runAux, stCopy, aenv'] using hRun
+        exact ih hShapeNext fuel stCopy st' result hTypedStep hValidNext hRunNext
+  | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out hCall hNext hBoundary hLocalNext ihNext =>
+    cases hShape
+  | @whileLoop facts guard invs measure body updates arrUpdates next outBody out
+      hDec hMeasV hMeasA hSafe hInit hBody hPres hNext hBoundary hBodyWidth hNextWidth
+      ihBody ihNext =>
+    cases hShape
+  | @forRange facts idx lo hi invs body updates arrUpdates next outBody out
+      hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs hEntry
+      hInit hBody hPres hNext hBoundary hBodyWidth hNextWidth ihBody ihNext =>
+    cases hShape
+
+
+/-! ### Task 3: loop/call width contracts and full-flow preservation -/
+
+theorem updateEnv_preserves_wellTyped (widths : ArrWidthCtx) (st : ArrState)
+    (id value : Nat) (hTyped : WellTypedArrState widths st)
+    (hFit : ∀ bits, widths.scalarBits id = some bits → fitsWidth bits value) :
+    WellTypedArrState widths (updateEnv st.1 id value, st.2) := by
+  constructor
+  · intro key bits hWidth
+    by_cases hKey : key = id
+    · subst key
+      simpa [updateEnv] using hFit bits hWidth
+    · simpa [updateEnv, hKey] using hTyped.1 key bits hWidth
+  · intro key bits idx hWidth hBound
+    exact hTyped.2 key bits idx hWidth hBound
+
+theorem applyArrScalarUpdates_preserves_wellTyped (widths : ArrWidthCtx)
+    (updates : List (Nat × ArrExpr)) (st : ArrState)
+    (hTyped : WellTypedArrState widths st)
+    (hFit : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ updates → ∀ bits,
+      widths.scalarBits id = some bits → e.fitsOn widths st bits) :
+    WellTypedArrState widths (applyArrScalarUpdates updates st, st.2) := by
+  constructor
+  · intro id bits hWidth
+    change fitsWidth bits (applyArrScalarUpdates updates st id)
+    rw [applyArrScalarUpdates_eq_find]
+    unfold lookupVarUpd
+    cases hFind : updates.find? (fun p => p.1 == id) with
+    | none =>
+      simp only [ArrExpr.eval]
+      exact hTyped.1 id bits hWidth
+    | some p =>
+      have hMem : p ∈ updates := List.mem_of_find?_eq_some hFind
+      have hIdEq : p.1 = id :=
+        beq_iff_eq.mp (List.find?_some (p := fun q : Nat × ArrExpr => q.1 == id) hFind)
+      obtain ⟨k, e⟩ := p
+      simp only [] at hIdEq
+      subst k
+      simp only []
+      exact hFit id e hMem bits hWidth
+  · intro id bits idx hWidth hBound
+    exact hTyped.2 id bits idx hWidth hBound
+
+theorem applyArrEnvUpdates_preserves_wellTyped (widths : ArrWidthCtx)
+    (arrUpdates : List (Nat × Nat)) (st : ArrState)
+    (hTyped : WellTypedArrState widths st)
+    (hEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+      widths.arrayBits dst = some bits → widths.arrayBits src = some bits) :
+    WellTypedArrState widths (st.1, applyArrEnvUpdates arrUpdates st.2) := by
+  constructor
+  · intro id bits hWidth
+    exact hTyped.1 id bits hWidth
+  · intro id bits idx hWidth hBound
+    change idx < (applyArrEnvUpdates arrUpdates st.2 id).len at hBound
+    change fitsWidth bits ((applyArrEnvUpdates arrUpdates st.2 id).data idx)
+    rw [applyArrEnvUpdates_eq_find] at hBound ⊢
+    unfold lookupArrUpd at hBound ⊢
+    cases hFind : arrUpdates.find? (fun p => p.1 == id) with
+    | none =>
+      rw [hFind] at hBound
+      exact hTyped.2 id bits idx hWidth hBound
+    | some p =>
+      have hMem : p ∈ arrUpdates := List.mem_of_find?_eq_some hFind
+      have hIdEq : p.1 = id :=
+        beq_iff_eq.mp (List.find?_some (p := fun q : Nat × Nat => q.1 == id) hFind)
+      obtain ⟨k, src⟩ := p
+      simp only [] at hIdEq
+      subst k
+      rw [hFind] at hBound
+      exact hTyped.2 src bits idx (hEq id src hMem bits hWidth) hBound
+
+theorem arrCallInputState_preserves_wellTyped (widths : ArrWidthCtx)
+    (scalarArgs : List (Nat × ArrExpr)) (arrayArgs : List (Nat × Nat)) (st : ArrState)
+    (hTyped : WellTypedArrState widths st)
+    (hScalar : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ scalarArgs → ∀ bits,
+      widths.scalarBits id = some bits → e.fitsOn widths st bits)
+    (hArray : ∀ (id src : Nat), (id, src) ∈ arrayArgs → ∀ bits,
+      widths.arrayBits id = some bits → widths.arrayBits src = some bits) :
+    WellTypedArrState widths (arrCallInputState scalarArgs arrayArgs st) := by
+  have hScalarFold : ∀ (args : List (Nat × ArrExpr)) (env : Env),
+      (∀ (id : Nat) (e : ArrExpr), (id, e) ∈ args → ∀ bits,
+        widths.scalarBits id = some bits → e.fitsOn widths st bits) →
+      (∀ (id : Nat) (bits : Nat), widths.scalarBits id = some bits →
+        fitsWidth bits (env id)) →
+      ∀ (id : Nat) (bits : Nat), widths.scalarBits id = some bits →
+        fitsWidth bits ((args.foldl
+          (fun env (p : Nat × ArrExpr) => updateEnv env p.1 (p.2.eval st)) env) id) := by
+    intro args
+    induction args with
+    | nil =>
+      intro env _ hEnv id bits hWidth
+      exact hEnv id bits hWidth
+    | cons pair rest ih =>
+      obtain ⟨i, v⟩ := pair
+      intro env hFit hEnv id bits hWidth
+      have hEnv' : ∀ (key : Nat) (b : Nat), widths.scalarBits key = some b →
+          fitsWidth b ((updateEnv env i (v.eval st)) key) := by
+        intro key b hKeyWidth
+        by_cases hKey : key = i
+        · subst key
+          have hFitCard := hFit i v (by simp) b hKeyWidth
+          simpa [updateEnv, ArrExpr.fitsOn] using hFitCard
+        · simpa [updateEnv, hKey] using hEnv key b hKeyWidth
+      have hRestFit : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ rest → ∀ bits,
+          widths.scalarBits id = some bits → e.fitsOn widths st bits :=
+        fun id e hMem => hFit id e (List.mem_cons_of_mem _ hMem)
+      exact ih (updateEnv env i (v.eval st)) hRestFit hEnv' id bits hWidth
+  have hArrayFold : ∀ (args : List (Nat × Nat)) (aenv : ArrEnv),
+      (∀ (id src : Nat), (id, src) ∈ args → ∀ bits,
+        widths.arrayBits id = some bits → widths.arrayBits src = some bits) →
+      (∀ (id : Nat) (bits : Nat), widths.arrayBits id = some bits →
+        (aenv id).Fits bits) →
+      ∀ (id : Nat) (bits : Nat), widths.arrayBits id = some bits →
+        ((args.foldl (fun aenv (p : Nat × Nat) => updateArrEnv aenv p.1 (st.2 p.2)) aenv) id).Fits bits := by
+    intro args
+    induction args with
+    | nil =>
+      intro aenv _ hEnv id bits hWidth
+      exact hEnv id bits hWidth
+    | cons pair rest ih =>
+      obtain ⟨dst, src⟩ := pair
+      intro aenv hEq hEnv id bits hWidth
+      have hEnv' : ∀ (key : Nat) (b : Nat), widths.arrayBits key = some b →
+          ((updateArrEnv aenv dst (st.2 src)) key).Fits b := by
+        intro key b hKeyWidth
+        by_cases hKey : key = dst
+        · subst key
+          simp only [updateArrEnv, ↓reduceIte]
+          exact fun idx hBound => hTyped.2 src b idx (hEq dst src (by simp) b hKeyWidth) hBound
+        · simpa [updateArrEnv, hKey] using hEnv key b hKeyWidth
+      have hRestEq : ∀ (id src : Nat), (id, src) ∈ rest → ∀ bits,
+          widths.arrayBits id = some bits → widths.arrayBits src = some bits :=
+        fun id src hMem => hEq id src (List.mem_cons_of_mem _ hMem)
+      exact ih (updateArrEnv aenv dst (st.2 src)) hRestEq hEnv' id bits hWidth
+  constructor
+  · intro id bits hWidth
+    exact hScalarFold scalarArgs st.1 hScalar hTyped.1 id bits hWidth
+  · intro id bits idx hWidth hBound
+    exact hArrayFold arrayArgs st.2 hArray
+      (fun key b hKeyWidth => fun j hj => hTyped.2 key b j hKeyWidth hj)
+      id bits hWidth idx hBound
+
+theorem arrCallOutputState_preserves_wellTyped (widths : ArrWidthCtx)
+    (resultId : Nat) (outputs : List (Nat × Nat)) (result : Nat)
+    (caller callee : ArrState) (hCallee : WellTypedArrState widths callee)
+    (hResult : ∀ bits, widths.scalarBits resultId = some bits →
+      fitsWidth bits result)
+    (hOutputs : ∀ (dst src : Nat), (dst, src) ∈ outputs → ∀ bits,
+      widths.arrayBits dst = some bits → widths.arrayBits src = some bits) :
+    WellTypedArrState widths (arrCallOutputState resultId outputs result caller callee) := by
+  have hScalar : WellTypedArrState widths (updateEnv callee.1 resultId result, callee.2) :=
+    updateEnv_preserves_wellTyped widths callee resultId result hCallee hResult
+  have hArrayFold : ∀ (args : List (Nat × Nat)) (aenv : ArrEnv),
+      (∀ (id src : Nat), (id, src) ∈ args → ∀ bits,
+        widths.arrayBits id = some bits → widths.arrayBits src = some bits) →
+      (∀ (id : Nat) (bits : Nat), widths.arrayBits id = some bits →
+        (aenv id).Fits bits) →
+      ∀ (id : Nat) (bits : Nat), widths.arrayBits id = some bits →
+        ((args.foldl (fun aenv (p : Nat × Nat) => updateArrEnv aenv p.1 (callee.2 p.2)) aenv) id).Fits bits := by
+    intro args
+    induction args with
+    | nil =>
+      intro aenv _ hEnv id bits hWidth
+      exact hEnv id bits hWidth
+    | cons pair rest ih =>
+      obtain ⟨dst, src⟩ := pair
+      intro aenv hEq hEnv id bits hWidth
+      have hEnv' : ∀ (key : Nat) (b : Nat), widths.arrayBits key = some b →
+          ((updateArrEnv aenv dst (callee.2 src)) key).Fits b := by
+        intro key b hKeyWidth
+        by_cases hKey : key = dst
+        · subst key
+          simp only [updateArrEnv, ↓reduceIte]
+          exact fun idx hBound => hCallee.2 src b idx (hEq dst src (by simp) b hKeyWidth) hBound
+        · simpa [updateArrEnv, hKey] using hEnv key b hKeyWidth
+      have hRestEq : ∀ (id src : Nat), (id, src) ∈ rest → ∀ bits,
+          widths.arrayBits id = some bits → widths.arrayBits src = some bits :=
+        fun id src hMem => hEq id src (List.mem_cons_of_mem _ hMem)
+      exact ih (updateArrEnv aenv dst (callee.2 src)) hRestEq hEnv' id bits hWidth
+  have hArrayFits : ∀ (id : Nat) (bits : Nat), widths.arrayBits id = some bits →
+      ((arrCallOutputState resultId outputs result caller callee).2 id).Fits bits :=
+    fun id bits hWidth => hArrayFold outputs callee.2 hOutputs
+      (fun key b hKeyWidth => fun j hj => hCallee.2 key b j hKeyWidth hj) id bits hWidth
+  constructor
+  · intro id bits hWidth
+    by_cases hId : id = resultId
+    · subst id
+      have hVal : (arrCallOutputState resultId outputs result caller callee).1 resultId =
+          result := by
+        simp [arrCallOutputState, updateEnv]
+      rw [hVal]
+      exact hResult bits hWidth
+    · have hVal : (arrCallOutputState resultId outputs result caller callee).1 id = callee.1 id := by
+        simp [arrCallOutputState, updateEnv, hId]
+      rw [hVal]
+      exact hCallee.1 id bits hWidth
+  · intro id bits idx hWidth hBound
+    exact hArrayFits id bits hWidth idx hBound
+
+
+theorem runArrWhile_preserves_wellTyped {widths : ArrWidthCtx} {facts : List ArrProp}
+    {guard : ArrProp} {invs : List ArrProp} {measure : ArrExpr} {body : ArrFlow}
+    {updates : List (Nat × ArrExpr)} {arrUpdates : List (Nat × Nat)}
+    {outBody : Option (List ArrProp)}
+    (hDec : guard.isDecidable = true)
+    (_hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true)
+    (_hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true)
+    (hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true)
+    (hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true)
+    (hPres : ∀ outB, outBody = some outB →
+      (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
+      proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true)
+    (hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (r : Option Nat),
+      (∀ f ∈ (guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)),
+        f.Holds st) →
+      WellTypedArrState widths st →
+      body.runAux fuel st = some (st', r) → WellTypedArrState widths st')
+    (hBodySafe : ∀ (fuel : Nat) (st : ArrState),
+      (∀ f ∈ (guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)),
+        f.Holds st) →
+      body.runAux fuel st ≠ none ∧
+      (∀ st', body.runAux fuel st = some (st', none) →
+        ∃ outB, outBody = some outB ∧ ∀ f ∈ outB, f.Holds st'))
+    (hScalarFit : ∀ st, WellTypedArrState widths st →
+      (∀ outB, outBody = some outB → ∀ f ∈ outB, f.Holds st) →
+      (∃ outB, outBody = some outB) →
+      ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ updates → ∀ bits,
+        widths.scalarBits id = some bits → e.fitsOn widths st bits)
+    (hArrEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+      widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+    (fuel : Nat) (st st' : ArrState) (result : Option Nat)
+    (hTyped : WellTypedArrState widths st)
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : runArrWhile guard (body.runAux fuel) updates arrUpdates
+      (measure.eval st + 1) st = some (st', result)) :
+    WellTypedArrState widths st' := by
+  let modVars := body.assignedVars ++ updates.map Prod.fst
+  let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
+  let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
+  have hInit0 : ∀ inv ∈ invs, inv.Holds st :=
+    fun inv hInv => proveArrPoint_sound _ _ st (hInit inv hInv) hValid
+  have hFr0 : ∀ f ∈ frameFacts, f.Holds st := fun f hf =>
+    filterArrAvoidsArrs_holds (arrs := modArrs) (env := st.1) (ae1 := st.2) (ae2 := st.2)
+      (filterArrAvoidsVars_holds (vars := modVars) (env1 := st.1) (env2 := st.1)
+        (aenv := st.2) hValid (fun _ _ => rfl)) (fun _ _ => rfl) f hf
+  have key : ∀ (steps : Nat) (stCur : ArrState),
+      (∀ inv ∈ invs, inv.Holds stCur) →
+      (∀ f ∈ frameFacts, f.Holds stCur) →
+      WellTypedArrState widths stCur →
+      runArrWhile guard (body.runAux fuel) updates arrUpdates steps stCur =
+        some (st', result) →
+      WellTypedArrState widths st' := by
+    intro steps
+    induction steps with
+    | zero =>
+      intro stCur _ _ hTypedCur hRunCur
+      simp only [runArrWhile, Option.some.injEq, Prod.mk.injEq] at hRunCur
+      obtain ⟨rfl, -⟩ := hRunCur
+      exact hTypedCur
+    | succ s ih =>
+      intro stCur hInvs hFr hTypedCur hRunCur
+      simp only [runArrWhile] at hRunCur
+      by_cases hG : guard.evalBool stCur = true
+      · simp only [hG, ↓reduceIte] at hRunCur
+        have hG' : guard.Holds stCur :=
+          (ArrProp.evalBool_eq_true_iff guard stCur hDec).mp hG
+        have hLoopValid : ∀ f ∈ (guard :: invs ++ frameFacts), f.Holds stCur := by
+          intro f hf
+          rcases List.mem_cons.mp hf with rfl | hf1
+          · exact hG'
+          · rcases List.mem_append.mp hf1 with hI | hF
+            · exact hInvs f hI
+            · exact hFr f hF
+        cases hRunB : body.runAux fuel stCur with
+        | none => exact False.elim ((hBodySafe fuel stCur hLoopValid).1 hRunB)
+        | some p =>
+          rcases p with ⟨st1, r1⟩
+          cases r1 with
+          | some v =>
+            have hT1 : WellTypedArrState widths st1 :=
+              hBodyPres fuel stCur st1 (some v) hLoopValid hTypedCur hRunB
+            have hEq : (st1, some v) = (st', result) := by
+              simpa [hRunB] using hRunCur
+            obtain ⟨rfl, -⟩ := Prod.mk.inj hEq
+            exact hT1
+          | none =>
+            obtain ⟨outB, hOB, hOutB⟩ := (hBodySafe fuel stCur hLoopValid).2 st1 hRunB
+            have hT1 : WellTypedArrState widths st1 :=
+              hBodyPres fuel stCur st1 none hLoopValid hTypedCur hRunB
+            obtain ⟨hVB, hAB⟩ :=
+              ArrFlow.runAux_preserves_unassigned fuel stCur st1 none body hRunB
+            let stNext : ArrState :=
+              (applyArrScalarUpdates updates st1, applyArrEnvUpdates arrUpdates st1.2)
+            have hOutValid : ∀ oB, outBody = some oB → ∀ f ∈ oB, f.Holds st1 := by
+              intro oB hEq
+              have hEqB : oB = outB := Option.some.inj (hEq.symm.trans hOB)
+              subst oB
+              exact hOutB
+            have hTNext : WellTypedArrState widths stNext := by
+              have h1 := applyArrScalarUpdates_preserves_wellTyped widths updates st1 hT1
+                (hScalarFit st1 hT1 hOutValid ⟨outB, hOB⟩)
+              have h2 := applyArrEnvUpdates_preserves_wellTyped widths arrUpdates st1 hT1 hArrEq
+              exact ⟨h1.1, h2.2⟩
+            have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
+              intro inv hInv
+              have hPrv := proveArrPoint_sound _ _ st1 ((hPres outB hOB).1 inv hInv) hOutB
+              exact (substLoopProp_holds updates arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
+            have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
+              intro f hf
+              have hAvA : (modArrs.all (fun a => f.avoidsArr a)) = true :=
+                (List.mem_filter.mp hf).2
+              have hAvV : (modVars.all (fun v => f.avoidsVar v)) = true :=
+                (List.mem_filter.mp (List.mem_filter.mp hf).1).2
+              have hEqV : ∀ v, v ∉ modVars → stCur.1 v = stNext.1 v := by
+                intro v hv
+                have hvB : v ∉ body.assignedVars :=
+                  fun h => hv (List.mem_append_left _ h)
+                have hvU : v ∉ updates.map Prod.fst :=
+                  fun h => hv (List.mem_append_right _ h)
+                exact (hVB v hvB).trans
+                  (applyArrScalarUpdates_eq_of_not_mem updates st1 v hvU).symm
+              have hEqA : ∀ a, a ∉ modArrs → stCur.2 a = stNext.2 a := by
+                intro a ha
+                have haB : a ∉ body.assignedArrs :=
+                  fun h => ha (List.mem_append_left _ h)
+                have haU : a ∉ arrUpdates.map Prod.fst :=
+                  fun h => ha (List.mem_append_right _ h)
+                exact (hAB a haB).trans
+                  (applyArrEnvUpdates_eq_of_not_mem arrUpdates st1.2 a haU).symm
+              have h1 : f.Holds (stCur.1, stNext.2) :=
+                filterArrAvoidsArrs_holds (facts := [f]) (arrs := modArrs)
+                  (env := stCur.1) (ae1 := stCur.2) (ae2 := stNext.2)
+                  (fun g hg => by
+                    simp only [List.mem_singleton] at hg
+                    subst hg
+                    exact hFr _ hf)
+                  hEqA f (by
+                    simp only [filterArrAvoidsArrs, List.mem_filter, List.mem_singleton,
+                      true_and]
+                    exact hAvA)
+              exact filterArrAvoidsVars_holds (facts := [f]) (vars := modVars)
+                (env1 := stCur.1) (env2 := stNext.1) (aenv := stNext.2)
+                (fun g hg => by
+                  simp only [List.mem_singleton] at hg
+                  subst hg
+                  exact h1)
+                hEqV f (by
+                  simp only [filterArrAvoidsVars, List.mem_filter, List.mem_singleton,
+                    true_and]
+                  exact hAvV)
+            have hRec : runArrWhile guard (body.runAux fuel) updates arrUpdates s stNext =
+                some (st', result) := by
+              simpa [hRunB, stNext] using hRunCur
+            exact ih stNext hInvsNext hFrNext hTNext hRec
+      · simp only [hG, Bool.false_eq_true, ↓reduceIte] at hRunCur
+        simp only [Option.some.injEq, Prod.mk.injEq] at hRunCur
+        obtain ⟨rfl, -⟩ := hRunCur
+        exact hTypedCur
+  exact key (measure.eval st + 1) st hInit0 hFr0 hTyped hRun
+
+
+theorem runArrFor_preserves_wellTyped {widths : ArrWidthCtx} {facts : List ArrProp}
+    {idx : Nat} {lo hi : ArrExpr} {invs : List ArrProp} {body : ArrFlow}
+    {updates : List (Nat × ArrExpr)} {arrUpdates : List (Nat × Nat)}
+    {outBody : Option (List ArrProp)}
+    (hIdxNotIn : idx ∉ body.assignedVars)
+    (_hIdxNotUpd : idx ∉ updates.map Prod.fst)
+    (hLoV : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst),
+      lo.avoidsVar v = true)
+    (hHiV : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst),
+      hi.avoidsVar v = true)
+    (hLoA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst,
+      lo.avoidsArr a = true)
+    (hHiA : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst,
+      hi.avoidsArr a = true)
+    (hSafe : ∀ inv ∈ invs,
+      safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true)
+    (hEntry : proveArrPoint facts (.le lo hi) = true)
+    (hInit : ∀ inv ∈ invs,
+      proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true)
+    (hPres : ∀ outB, outBody = some outB →
+      ∀ inv ∈ invs, proveArrPoint outB
+        (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true)
+    (hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (r : Option Nat),
+      (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)),
+        f.Holds st) →
+      WellTypedArrState widths st →
+      body.runAux fuel st = some (st', r) → WellTypedArrState widths st')
+    (hBodySafe : ∀ (fuel : Nat) (st : ArrState),
+      (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)),
+        f.Holds st) →
+      body.runAux fuel st ≠ none ∧
+      (∀ st', body.runAux fuel st = some (st', none) →
+        ∃ outB, outBody = some outB ∧ ∀ f ∈ outB, f.Holds st'))
+    (hIdxFit : ∀ st, (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+      ∀ bits, widths.scalarBits idx = some bits → lo.fitsOn widths st bits)
+    (hScalarFit : ∀ st, WellTypedArrState widths st →
+      (∀ outB, outBody = some outB → ∀ f ∈ outB, f.Holds st) →
+      (∃ outB, outBody = some outB) →
+      ∀ (id : Nat) (e : ArrExpr),
+        (id, e) ∈ ((idx, .add (.var idx) (.const 1)) :: updates) → ∀ bits,
+        widths.scalarBits id = some bits → e.fitsOn widths st bits)
+    (hArrEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+      widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+    (fuel : Nat) (st st' : ArrState) (result : Option Nat)
+    (hTyped : WellTypedArrState widths st)
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : runArrFor idx (body.runAux fuel) updates arrUpdates
+      (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2) =
+      some (st', result)) :
+    WellTypedArrState widths st' := by
+  let upd := (idx, ArrExpr.add (.var idx) (.const 1)) :: updates
+  let modVars := idx :: (body.assignedVars ++ updates.map Prod.fst)
+  let modArrs := body.assignedArrs ++ arrUpdates.map Prod.fst
+  let frameFacts := filterArrAvoidsArrs modArrs (filterArrAvoidsVars modVars facts)
+  have hLe : lo.eval st ≤ hi.eval st := proveArrPoint_sound _ _ st hEntry hValid
+  have hFrame0 : ∀ f ∈ frameFacts, f.Holds (updateEnv st.1 idx (lo.eval st), st.2) :=
+    fun f hf => filterArrAvoidsArrs_holds (arrs := modArrs)
+      (env := updateEnv st.1 idx (lo.eval st)) (ae1 := st.2) (ae2 := st.2)
+      (filterArrAvoidsVars_holds (vars := modVars)
+        (env1 := st.1) (env2 := updateEnv st.1 idx (lo.eval st)) (aenv := st.2) hValid
+        (fun v hv => by
+          have hNe : v ≠ idx := fun h => hv (by simp [modVars, h])
+          simp [updateEnv, hNe]))
+      (fun _ _ => rfl) f hf
+  have hLo0 : lo.eval (updateEnv st.1 idx (lo.eval st), st.2) = lo.eval st :=
+    ArrTerm.eval_congr_var.eval_congr_var_expr (hLoV idx (by simp))
+      (fun v hv => by simp [updateEnv, hv])
+  have hHi0 : hi.eval (updateEnv st.1 idx (lo.eval st), st.2) = hi.eval st :=
+    ArrTerm.eval_congr_var.eval_congr_var_expr (hHiV idx (by simp))
+      (fun v hv => by simp [updateEnv, hv])
+  have hInit0 : ∀ inv ∈ invs, inv.Holds (updateEnv st.1 idx (lo.eval st), st.2) := by
+    intro inv hInv
+    apply proveArrPoint_sound _ _ _ (hInit inv hInv)
+    intro f hf
+    rcases List.mem_cons.mp hf with rfl | hF
+    · simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte, hLo0]
+    · exact filterArrAvoidsVars_holds (vars := [idx])
+        (env1 := st.1) (env2 := updateEnv st.1 idx (lo.eval st)) (aenv := st.2) hValid
+        (fun v hv => by
+          have hNe : v ≠ idx := fun h => hv (by simp [h])
+          simp [updateEnv, hNe]) f hF
+  have hTyped0 : WellTypedArrState widths (updateEnv st.1 idx (lo.eval st), st.2) :=
+    updateEnv_preserves_wellTyped widths st idx (lo.eval st) hTyped
+      (fun bits hWidth => hIdxFit st hValid hTyped bits hWidth)
+  have key : ∀ (steps : Nat) (stCur : ArrState),
+      stCur.1 idx + steps = hi.eval st →
+      lo.eval st ≤ stCur.1 idx →
+      lo.eval stCur = lo.eval st →
+      hi.eval stCur = hi.eval st →
+      (∀ inv ∈ invs, inv.Holds stCur) →
+      (∀ f ∈ frameFacts, f.Holds stCur) →
+      WellTypedArrState widths stCur →
+      runArrFor idx (body.runAux fuel) updates arrUpdates steps stCur =
+        some (st', result) →
+      WellTypedArrState widths st' := by
+    intro steps
+    induction steps with
+    | zero =>
+      intro stCur _ _ _ _ _ _ hTypedCur hRunCur
+      simp only [runArrFor, Option.some.injEq, Prod.mk.injEq] at hRunCur
+      obtain ⟨rfl, -⟩ := hRunCur
+      exact hTypedCur
+    | succ s ih =>
+      intro stCur hSum hGeLo hLoCur hHiCur hInvs hFr hTypedCur hRunCur
+      simp only [runArrFor] at hRunCur
+      have hLoopValid : ∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi ::
+          invs ++ frameFacts), f.Holds stCur := by
+        intro f hf
+        rcases List.mem_cons.mp hf with rfl | hf1
+        · simp only [ArrProp.Holds, ArrExpr.eval, hLoCur]; exact hGeLo
+        · rcases List.mem_cons.mp hf1 with rfl | hf2
+          · simp only [ArrProp.Holds, ArrExpr.eval, hHiCur]; omega
+          · rcases List.mem_append.mp hf2 with hI | hF
+            · exact hInvs f hI
+            · exact hFr f hF
+      cases hRunB : body.runAux fuel stCur with
+      | none => exact False.elim ((hBodySafe fuel stCur hLoopValid).1 hRunB)
+      | some p =>
+        rcases p with ⟨st1, r1⟩
+        cases r1 with
+        | some v =>
+          have hT1 : WellTypedArrState widths st1 :=
+            hBodyPres fuel stCur st1 (some v) hLoopValid hTypedCur hRunB
+          have hEq : (st1, some v) = (st', result) := by
+            simpa [hRunB] using hRunCur
+          obtain ⟨rfl, -⟩ := Prod.mk.inj hEq
+          exact hT1
+        | none =>
+          obtain ⟨outB, hOB, hOutB⟩ := (hBodySafe fuel stCur hLoopValid).2 st1 hRunB
+          have hT1 : WellTypedArrState widths st1 :=
+            hBodyPres fuel stCur st1 none hLoopValid hTypedCur hRunB
+          obtain ⟨hVB, hAB⟩ :=
+            ArrFlow.runAux_preserves_unassigned fuel stCur st1 none body hRunB
+          have hIdx1 : st1.1 idx = stCur.1 idx := (hVB idx hIdxNotIn).symm
+          let stNext : ArrState :=
+            (applyArrScalarUpdates upd st1, applyArrEnvUpdates arrUpdates st1.2)
+          have hOutValid : ∀ oB, outBody = some oB → ∀ f ∈ oB, f.Holds st1 := by
+            intro oB hEq
+            have hEqB : oB = outB := Option.some.inj (hEq.symm.trans hOB)
+            subst oB
+            exact hOutB
+          have hTNext : WellTypedArrState widths stNext := by
+            have h1 := applyArrScalarUpdates_preserves_wellTyped widths upd st1 hT1
+              (hScalarFit st1 hT1 hOutValid ⟨outB, hOB⟩)
+            have h2 := applyArrEnvUpdates_preserves_wellTyped widths arrUpdates st1 hT1 hArrEq
+            exact ⟨h1.1, h2.2⟩
+          have hNextIdx : stNext.1 idx = st1.1 idx + 1 := by
+            simp only [stNext, upd, applyArrScalarUpdates, List.map_cons,
+              List.find?_cons, beq_self_eq_true, ArrExpr.eval]
+          have hEqV : ∀ v, v ∉ modVars → stCur.1 v = stNext.1 v := by
+            intro v hv
+            have hNe : v ≠ idx := fun h => hv (by simp [modVars, h])
+            have hvB : v ∉ body.assignedVars := fun h => hv (by simp [modVars, h])
+            have hvU : v ∉ upd.map Prod.fst := by
+              simp only [upd, List.map_cons, List.mem_cons, not_or]
+              exact ⟨hNe, fun h => hv (by simp [modVars, h])⟩
+            exact (hVB v hvB).trans
+              (applyArrScalarUpdates_eq_of_not_mem upd st1 v hvU).symm
+          have hEqA : ∀ a, a ∉ modArrs → stCur.2 a = stNext.2 a := by
+            intro a ha
+            have haB : a ∉ body.assignedArrs := fun h => ha (List.mem_append_left _ h)
+            have haU : a ∉ arrUpdates.map Prod.fst :=
+              fun h => ha (List.mem_append_right _ h)
+            exact (hAB a haB).trans
+              (applyArrEnvUpdates_eq_of_not_mem arrUpdates st1.2 a haU).symm
+          have hLo1 : lo.eval stNext = lo.eval st :=
+            (eval_expr_congr_list hLoV hLoA hEqV hEqA).trans hLoCur
+          have hHi1 : hi.eval stNext = hi.eval st :=
+            (eval_expr_congr_list hHiV hHiA hEqV hEqA).trans hHiCur
+          have hInvsNext : ∀ inv ∈ invs, inv.Holds stNext := by
+            intro inv hInv
+            have hPrv := proveArrPoint_sound _ _ st1 (hPres outB hOB inv hInv) hOutB
+            exact (substLoopProp_holds upd arrUpdates inv st1 (hSafe inv hInv)).mp hPrv
+          have hFrNext : ∀ f ∈ frameFacts, f.Holds stNext := by
+            intro f hf
+            have hAvA := (List.mem_filter.mp hf).2
+            have hAvV := (List.mem_filter.mp (List.mem_filter.mp hf).1).2
+            have h1 : f.Holds (stCur.1, stNext.2) :=
+              filterArrAvoidsArrs_holds (facts := [f]) (arrs := modArrs)
+                (env := stCur.1) (ae1 := stCur.2) (ae2 := stNext.2)
+                (fun g hg => by
+                  simp only [List.mem_singleton] at hg
+                  subst hg
+                  exact hFr _ hf)
+                hEqA f (by
+                  simp only [filterArrAvoidsArrs, List.mem_filter, List.mem_singleton,
+                    true_and]
+                  exact hAvA)
+            exact filterArrAvoidsVars_holds (facts := [f]) (vars := modVars)
+              (env1 := stCur.1) (env2 := stNext.1) (aenv := stNext.2)
+              (fun g hg => by
+                simp only [List.mem_singleton] at hg
+                subst hg
+                exact h1)
+              hEqV f (by
+                simp only [filterArrAvoidsVars, List.mem_filter, List.mem_singleton,
+                  true_and]
+                exact hAvV)
+          have hRec : runArrFor idx (body.runAux fuel) updates arrUpdates s stNext =
+              some (st', result) := by
+            simpa [hRunB] using hRunCur
+          exact ih stNext (by rw [hNextIdx, hIdx1]; omega)
+            (by rw [hNextIdx, hIdx1]; omega) hLo1 hHi1 hInvsNext hFrNext hTNext hRec
+  have hSum0 : (updateEnv st.1 idx (lo.eval st), st.2).1 idx +
+      (hi.eval st - lo.eval st) = hi.eval st := by
+    simp only [updateEnv, ↓reduceIte]
+    omega
+  exact key (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2)
+    hSum0 (by simp [updateEnv]) hLo0 hHi0 hInit0 hFrame0 hTyped0 hRun
+
+
+/-- Width contracts for every `ArrFlow` constructor, indexed by an
+    `ArrAccepted` derivation. Unlike `LocalWidthContracts`, the loop and call
+    constructors carry decomposed premises (scalar update fits, array update
+    width equalities, call copy-in fits/equalities, a semantic callee-body
+    preservation premise, and a result-fit premise) instead of the boundary. -/
+inductive ArrAccepted.WidthContracts (widths : ArrWidthCtx) :
+    {retEnsures : ArrExpr → List ArrProp} → {facts : List ArrProp} →
+    {flow : ArrFlow} → {out : Option (List ArrProp)} →
+    ArrAccepted retEnsures facts flow out → Prop where
+  | ret {retEnsures facts value}
+      (hRet : ∀ g ∈ retEnsures value, proveArrPoint facts g = true) :
+      WidthContracts widths (@ArrAccepted.ret retEnsures facts value hRet)
+  | cont {retEnsures facts} :
+      WidthContracts widths (@ArrAccepted.cont retEnsures facts)
+  | unreachable {retEnsures facts} (hRef : refuteArrFacts facts = true) :
+      WidthContracts widths (@ArrAccepted.unreachable retEnsures facts hRef)
+  | bind {retEnsures facts id value next out}
+      {hAccepted : ArrAccepted retEnsures
+        ((if value.avoidsVar id then [.eq (.var id) value] else []) ++
+          filterArrAvoidsVars [id] facts) next out}
+      (hFit : ∀ st, (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        ∃ bits, widths.scalarBits id = some bits ∧ value.fitsOn widths st bits)
+      (hNext : WidthContracts widths hAccepted) :
+      WidthContracts widths
+        (@ArrAccepted.bind retEnsures facts id value next out hAccepted)
+  | branch {retEnsures facts guard yes no}
+      {hDec : guard.isDecidable = true}
+      {hYes : ArrAccepted retEnsures (guard :: facts) yes none}
+      {hNo : ArrAccepted retEnsures (.not guard :: facts) no none}
+      (hYesWidth : WidthContracts widths hYes)
+      (hNoWidth : WidthContracts widths hNo) :
+      WidthContracts widths
+        (@ArrAccepted.branch retEnsures facts guard yes no hDec hYes hNo)
+  | ifJoin {retEnsures facts guard yes no next outY outN out}
+      {hDec : guard.isDecidable = true}
+      {hYes : ArrAccepted retEnsures (guard :: facts) yes outY}
+      {hNo : ArrAccepted retEnsures (.not guard :: facts) no outN}
+      {hNext : ArrAccepted retEnsures (joinArrFacts facts yes no outY outN) next out}
+      (hYesWidth : WidthContracts widths hYes)
+      (hNoWidth : WidthContracts widths hNo)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.ifJoin retEnsures facts guard yes no next outY outN out
+          hDec hYes hNo hNext)
+  | obligations {retEnsures facts goals next out}
+      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.obligations retEnsures facts goals next out hGoals hNext)
+  | assert {retEnsures facts goals next out}
+      {hGoals : ∀ g ∈ goals, proveArrPoint facts g = true}
+      {hNext : ArrAccepted retEnsures (goals ++ facts) next out}
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.assert retEnsures facts goals next out hGoals hNext)
+  | arrayInit {retEnsures facts arrId elems next out}
+      {hAv : ∀ e ∈ elems, e.avoidsArr arrId = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.arrLen arrId) (.const elems.length) ::
+          (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+          filterArrAvoidsArrs [arrId] facts) next out}
+      (hFits : ∀ st, (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        ∃ bits, widths.arrayBits arrId = some bits ∧
+          ∀ e ∈ elems, e.fitsOn widths st bits)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.arrayInit retEnsures facts arrId elems next out hAv hNext)
+  | arrayRead {retEnsures facts dstId arrId idx next out}
+      {hBound : proveArrPoint facts (.lt idx (.arrLen arrId)) = true}
+      {hNext : ArrAccepted retEnsures
+        ((if idx.avoidsVar dstId then [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+          filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)) next out}
+      (hWidths : ∃ bits, widths.scalarBits dstId = some bits ∧
+        widths.arrayBits arrId = some bits)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.arrayRead retEnsures facts dstId arrId idx next out hBound hNext)
+  | arrayWrite {retEnsures facts dst src idx value next out}
+      {hNe : dst ≠ src} {hAvIdx : idx.avoidsArr dst = true}
+      {hAvVal : value.avoidsArr dst = true}
+      {hBound : proveArrPoint facts (.lt idx (.arrLen src)) = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) idx) value ::
+          disjointWriteFacts dst src idx facts ++
+          writePreservesForall dst src idx facts ++
+          filterArrAvoidsArrs [dst] (.lt idx (.arrLen src) :: facts)) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hFit : ∀ st, (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        ∃ bits, widths.arrayBits dst = some bits ∧ value.fitsOn widths st bits)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.arrayWrite retEnsures facts dst src idx value next out
+          hNe hAvIdx hAvVal hBound hNext)
+  | arraySwap {retEnsures facts dst src i j next out}
+      {hNe : dst ≠ src} {hAvI : i.avoidsArr dst = true} {hAvJ : j.avoidsArr dst = true}
+      {hBoundI : proveArrPoint facts (.lt i (.arrLen src)) = true}
+      {hBoundJ : proveArrPoint facts (.lt j (.arrLen src)) = true}
+      {hNext : ArrAccepted retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) i) (.select (.var src) j) ::
+          .eq (.select (.var dst) j) (.select (.var src) i) ::
+          disjointSwapFacts dst src i j facts ++
+          filterArrAvoidsArrs [dst] (.lt i (.arrLen src) :: .lt j (.arrLen src) :: facts)) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.arraySwap retEnsures facts dst src i j next out
+          hNe hAvI hAvJ hBoundI hBoundJ hNext)
+  | arrayCopy {retEnsures facts dst src next out}
+      {hNe : dst ≠ src}
+      {hNext : ArrAccepted retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+          filterArrAvoidsArrs [dst] facts) next out}
+      (hWidths : ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.arrayCopy retEnsures facts dst src next out hNe hNext)
+  | whileLoop {retEnsures facts guard invs measure body updates arrUpdates next outBody out}
+      {hDec : guard.isDecidable = true}
+      {hMeasV : ∀ v ∈ body.assignedVars, measure.avoidsVar v = true}
+      {hMeasA : ∀ a ∈ body.assignedArrs, measure.avoidsArr a = true}
+      {hSafe : ∀ inv ∈ invs, safeLoopSubst updates inv = true}
+      {hInit : ∀ inv ∈ invs, proveArrPoint facts inv = true}
+      {hBody : ArrAccepted retEnsures
+        (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) body outBody}
+      {hPres : ∀ outB, outBody = some outB →
+        (∀ inv ∈ invs, proveArrPoint outB (substLoopProp updates arrUpdates inv) = true) ∧
+        proveArrPoint outB (.lt (substLoopExpr updates arrUpdates measure) measure) = true}
+      {hNext : ArrAccepted retEnsures
+        (.not guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) next out}
+      (hScalarFit : ∀ st, WellTypedArrState widths st →
+        (∀ outB, outBody = some outB → ∀ f ∈ outB, f.Holds st) →
+        (∃ outB, outBody = some outB) →
+        ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ updates → ∀ bits,
+          widths.scalarBits id = some bits → e.fitsOn widths st bits)
+      (hArrEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+        widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+      (hBodyWidth : WidthContracts widths hBody)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.whileLoop retEnsures facts guard invs measure body updates arrUpdates
+          next outBody out hDec hMeasV hMeasA hSafe hInit hBody hPres hNext)
+  | forRange {retEnsures facts idx lo hi invs body updates arrUpdates next outBody out}
+      {hIdxNotInBody : idx ∉ body.assignedVars}
+      {hIdxNotInUpd : idx ∉ updates.map Prod.fst}
+      {hLoAvVars : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), lo.avoidsVar v = true}
+      {hHiAvVars : ∀ v ∈ idx :: (body.assignedVars ++ updates.map Prod.fst), hi.avoidsVar v = true}
+      {hLoAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, lo.avoidsArr a = true}
+      {hHiAvArrs : ∀ a ∈ body.assignedArrs ++ arrUpdates.map Prod.fst, hi.avoidsArr a = true}
+      {hSafeInvs : ∀ inv ∈ invs,
+        safeLoopSubst ((idx, .add (.var idx) (.const 1)) :: updates) inv = true}
+      {hEntry : proveArrPoint facts (.le lo hi) = true}
+      {hInit : ∀ inv ∈ invs,
+        proveArrPoint (.eq (.var idx) lo :: filterArrAvoidsVars [idx] facts) inv = true}
+      {hBody : ArrAccepted retEnsures
+        (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        body outBody}
+      {hPres : ∀ outB, outBody = some outB →
+        ∀ inv ∈ invs, proveArrPoint outB
+          (substLoopProp ((idx, .add (.var idx) (.const 1)) :: updates) arrUpdates inv) = true}
+      {hNext : ArrAccepted retEnsures
+        (.eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        next out}
+      (hIdxFit : ∀ st, (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        ∀ bits, widths.scalarBits idx = some bits → lo.fitsOn widths st bits)
+      (hScalarFit : ∀ st, WellTypedArrState widths st →
+        (∀ outB, outBody = some outB → ∀ f ∈ outB, f.Holds st) →
+        (∃ outB, outBody = some outB) →
+        ∀ (id : Nat) (e : ArrExpr),
+          (id, e) ∈ ((idx, .add (.var idx) (.const 1)) :: updates) → ∀ bits,
+          widths.scalarBits id = some bits → e.fitsOn widths st bits)
+      (hArrEq : ∀ (dst src : Nat), (dst, src) ∈ arrUpdates → ∀ bits,
+        widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+      (hBodyWidth : WidthContracts widths hBody)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.forRange retEnsures facts idx lo hi invs body updates arrUpdates
+          next outBody out hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs
+          hHiAvArrs hSafeInvs hEntry hInit hBody hPres hNext)
+  | call {retEnsures facts callee scalarArgs arrayArgs resultId outputs pres posts body next out}
+      {hCall : ∀ fuel st, (∀ f ∈ facts, f.Holds st) →
+        ∃ callSt, ArrFlow.runCallAux fuel st scalarArgs arrayArgs resultId outputs body = some callSt ∧
+          (∀ p ∈ posts, p.Holds callSt) ∧
+          (∀ f ∈ filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+            (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts),
+            f.Holds callSt)}
+      {hNext : ArrAccepted retEnsures
+        (posts ++ filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+          (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts))
+        next out}
+      (hScalarFit : ∀ st, (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ scalarArgs → ∀ bits,
+          widths.scalarBits id = some bits → e.fitsOn widths st bits)
+      (hArrayEq : ∀ (id src : Nat), (id, src) ∈ arrayArgs → ∀ bits,
+        widths.arrayBits id = some bits → widths.arrayBits src = some bits)
+      (hOutputsEq : ∀ (dst src : Nat), (dst, src) ∈ outputs → ∀ bits,
+        widths.arrayBits dst = some bits → widths.arrayBits src = some bits)
+      (hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (result : Option Nat),
+        (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+        body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) =
+          some (st', result) → WellTypedArrState widths st')
+      (hResultFit : ∀ (fuel : Nat) (st st' : ArrState) (result : Nat),
+        (∀ f ∈ facts, f.Holds st) →
+        body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) = some (st', some result) →
+        ∀ bits, widths.scalarBits resultId = some bits → fitsWidth bits result)
+      (hNextWidth : WidthContracts widths hNext) :
+      WidthContracts widths
+        (@ArrAccepted.call retEnsures facts callee scalarArgs arrayArgs resultId outputs
+          pres posts body next out hCall hNext)
+
+/-- Width contracts for every accepted derivation of a flow. -/
+def ArrFlow.WidthContracts (widths : ArrWidthCtx) (facts : List ArrProp)
+    (flow : ArrFlow) : Prop :=
+  ∀ {retEnsures out} (hAccepted : ArrAccepted retEnsures facts flow out),
+    ArrAccepted.WidthContracts widths hAccepted
+
+
+set_option maxHeartbeats 800000 in
+/-- Full-flow width preservation: an accepted flow with width contracts,
+    a well-typed initial state, and valid entry facts preserves
+    well-typedness through every constructor, including loops and calls.
+    Loop bodies are lifted over `runArrWhile`/`runArrFor` fuel by
+    `runArrWhile_preserves_wellTyped`/`runArrFor_preserves_wellTyped`, and
+    calls by the copy-in/body/output lemmas. -/
+theorem ArrFlow.runAux_preserves_wellTyped_of_derivation
+    {widths : ArrWidthCtx} {retEnsures : ArrExpr → List ArrProp}
+    {facts : List ArrProp} {flow : ArrFlow} {out : Option (List ArrProp)}
+    (accepted : ArrAccepted retEnsures facts flow out)
+    (hContracts : ArrAccepted.WidthContracts widths accepted)
+    (fuel : Nat) (st st' : ArrState) (result : Option Nat)
+    (hTyped : WellTypedArrState widths st)
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : flow.runAux fuel st = some (st', result)) :
+  WellTypedArrState widths st' := by
+  induction hContracts generalizing fuel st st' result with
+  | @ret facts value hRet =>
+      simp only [ArrFlow.runAux] at hRun
+      cases hRun
+      exact hTyped
+  | @cont facts =>
+      simp only [ArrFlow.runAux] at hRun
+      cases hRun
+      exact hTyped
+  | @unreachable facts hRef =>
+      simp [ArrFlow.runAux] at hRun
+  | @bind facts id value next out hAccepted hFit hWidNext ih =>
+      obtain ⟨bits, hWidth, hValue⟩ := hFit st hValid hTyped
+      have hTypedStep : WellTypedArrState widths
+          (updateEnv st.1 id (value.eval st), st.2) := by
+        constructor
+        · intro key width hKeyWidth
+          by_cases hKey : key = id
+          · subst key
+            rw [hWidth] at hKeyWidth
+            cases hKeyWidth
+            simpa [ArrExpr.fitsOn, updateEnv] using hValue
+          · simpa [ArrState.setScalar, updateEnv, hKey] using hTyped.1 key width hKeyWidth
+        · intro key width idx hArrayWidth hBound
+          exact hTyped.2 key width idx hArrayWidth hBound
+      have hValidNext : ∀ f ∈
+          (if value.avoidsVar id then [.eq (.var id) value] else []) ++
+            filterArrAvoidsVars [id] facts,
+          f.Holds (updateEnv st.1 id (value.eval st), st.2) := by
+        intro f hf
+        rcases List.mem_append.mp hf with hEq | hFr
+        · by_cases hAv : value.avoidsVar id = true
+          · simp [hAv] at hEq
+            subst f
+            simp only [ArrProp.Holds, ArrExpr.eval, updateEnv, ↓reduceIte]
+            exact (ArrTerm.eval_congr_var.eval_congr_var_expr hAv
+              (fun k hk => by simp [updateEnv, hk])).symm
+          · simp [hAv] at hEq
+        · exact filterArrAvoidsVars_holds hValid
+            (fun k hk => by
+              have hNe : k ≠ id := by simpa using hk
+              simp only [updateEnv]
+              split <;> first | contradiction | rfl) f hFr
+      have hRunNext : next.runAux fuel
+          (updateEnv st.1 id (value.eval st), st.2) = some (st', result) := by
+        simpa [ArrFlow.runAux] using hRun
+      exact ih fuel (updateEnv st.1 id (value.eval st), st.2) st' result
+        hTypedStep hValidNext hRunNext
+  | @branch facts guard yes no hDec hYes hNo hWidYes hWidNo ihYes ihNo =>
+      simp only [ArrFlow.runAux] at hRun
+      by_cases hGuard : guard.evalBool st = true
+      · simp only [hGuard, ↓reduceIte] at hRun
+        have hGuardValid : guard.Holds st :=
+          (ArrProp.evalBool_eq_true_iff guard st hDec).mp hGuard
+        exact ihYes fuel st st' result hTyped
+          (fun f hf => by
+            rcases List.mem_cons.mp hf with rfl | hf
+            · exact hGuardValid
+            · exact hValid f hf)
+          hRun
+      · simp only [hGuard, Bool.false_eq_true, ↓reduceIte] at hRun
+        have hGuardValid : (ArrProp.not guard).Holds st := by
+          intro h
+          exact hGuard ((ArrProp.evalBool_eq_true_iff guard st hDec).mpr h)
+        exact ihNo fuel st st' result hTyped
+          (fun f hf => by
+            rcases List.mem_cons.mp hf with rfl | hf
+            · exact hGuardValid
+            · exact hValid f hf)
+          hRun
+  | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext hWidYes hWidNo hWidNext ihYes ihNo ihNext =>
+      simp only [ArrFlow.runAux] at hRun
+      by_cases hGuard : guard.evalBool st = true
+      · simp only [hGuard, ↓reduceIte] at hRun
+        have hGuardValid : guard.Holds st :=
+          (ArrProp.evalBool_eq_true_iff guard st hDec).mp hGuard
+        have hValidYes : ∀ f ∈ guard :: facts, f.Holds st := by
+          intro f hf
+          rcases List.mem_cons.mp hf with rfl | hf
+          · exact hGuardValid
+          · exact hValid f hf
+        cases hRunYes : yes.runAux fuel st with
+        | none => simp [hRunYes] at hRun
+        | some p =>
+          rcases p with ⟨stY, retY⟩
+          cases retY with
+          | some rY =>
+            have hRunYes' : yes.runAux fuel st = some (stY, some rY) := hRunYes
+            have hEq : (stY, some rY) = (st', result) := by
+              simpa [hRunYes] using hRun
+            have hState : stY = st' := congrArg Prod.fst hEq
+            subst stY
+            exact ihYes fuel st st' (some rY) hTyped hValidYes
+              hRunYes'
+          | none =>
+            have hBranchTyped : WellTypedArrState widths stY :=
+              ihYes fuel st stY none hTyped hValidYes hRunYes
+            obtain ⟨factsY, hOutY, hFactsY⟩ :=
+              hYes.safe_and_cont fuel st hValidYes |>.2 stY hRunYes
+            obtain ⟨hVarsY, hArrsY⟩ :=
+              ArrFlow.runAux_preserves_unassigned fuel st stY none yes hRunYes
+            have hValidNext : ∀ f ∈ joinArrFacts facts yes no outY outN, f.Holds stY :=
+              joinArrFacts_holds_yes hOutY hValid hFactsY hVarsY hArrsY
+            have hRunNext : next.runAux fuel stY = some (st', result) := by
+              simpa [hRunYes] using hRun
+            exact ihNext fuel stY st' result hBranchTyped hValidNext hRunNext
+
+      · simp only [hGuard, Bool.false_eq_true, ↓reduceIte] at hRun
+        have hGuardValid : (ArrProp.not guard).Holds st := by
+          intro h
+          exact hGuard ((ArrProp.evalBool_eq_true_iff guard st hDec).mpr h)
+        have hValidNo : ∀ f ∈ ArrProp.not guard :: facts, f.Holds st := by
+          intro f hf
+          rcases List.mem_cons.mp hf with rfl | hf
+          · exact hGuardValid
+          · exact hValid f hf
+        cases hRunNo : no.runAux fuel st with
+        | none => simp [hRunNo] at hRun
+        | some p =>
+          rcases p with ⟨stN, retN⟩
+          cases retN with
+          | some rN =>
+            have hRunNo' : no.runAux fuel st = some (stN, some rN) := hRunNo
+            have hEq : (stN, some rN) = (st', result) := by
+              simpa [hRunNo] using hRun
+            have hState : stN = st' := congrArg Prod.fst hEq
+            subst stN
+            exact ihNo fuel st st' (some rN) hTyped hValidNo
+              hRunNo'
+          | none =>
+            have hBranchTyped : WellTypedArrState widths stN :=
+              ihNo fuel st stN none hTyped hValidNo hRunNo
+            obtain ⟨factsN, hOutN, hFactsN⟩ :=
+              hNo.safe_and_cont fuel st hValidNo |>.2 stN hRunNo
+            obtain ⟨hVarsN, hArrsN⟩ :=
+              ArrFlow.runAux_preserves_unassigned fuel st stN none no hRunNo
+            have hValidNext : ∀ f ∈ joinArrFacts facts yes no outY outN, f.Holds stN :=
+              joinArrFacts_holds_no hOutN hValid hFactsN hVarsN hArrsN
+            have hRunNext : next.runAux fuel stN = some (st', result) := by
+              simpa [hRunNo] using hRun
+            exact ihNext fuel stN st' result hBranchTyped hValidNext hRunNext
+
+  | @obligations facts goals next out hGoals hNext hWidNext ih =>
+      have hValidNext : ∀ f ∈ goals ++ facts, f.Holds st := by
+        intro f hf
+        rcases List.mem_append.mp hf with hG | hF
+        · exact proveArrPoint_sound facts f st (hGoals f hG) hValid
+        · exact hValid f hF
+      have hRunNext : next.runAux fuel st = some (st', result) := by
+        simpa [ArrFlow.runAux] using hRun
+      exact ih fuel st st' result hTyped hValidNext hRunNext
+  | @assert facts goals next out hGoals hNext hWidNext ih =>
+      have hValidNext : ∀ f ∈ goals ++ facts, f.Holds st := by
+        intro f hf
+        rcases List.mem_append.mp hf with hG | hF
+        · exact proveArrPoint_sound facts f st (hGoals f hG) hValid
+        · exact hValid f hF
+      have hRunNext : next.runAux fuel st = some (st', result) := by
+        simpa [ArrFlow.runAux] using hRun
+      exact ih fuel st st' result hTyped hValidNext hRunNext
+  | @arrayInit facts arrId elems next out hAv hNext hFits hWidNext ih =>
+      obtain ⟨bits, hWidth, hFits⟩ := hFits st hValid hTyped
+      have hTypedStep := arrayInit_runAux_preserves_wellTyped widths st arrId bits elems
+        hTyped hWidth (by
+          intro value hValue
+          obtain ⟨e, he, rfl⟩ := List.mem_map.mp hValue
+          exact hFits e he)
+      let vals := elems.map (·.eval st)
+      let av : ArrVal := { len := vals.length, data := fun k => vals[k]?.getD 0 }
+      let stInit := (st.1, updateArrEnv st.2 arrId av)
+      have hValidNext : ∀ f ∈
+          (.eq (.arrLen arrId) (.const elems.length) ::
+            (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+            filterArrAvoidsArrs [arrId] facts), f.Holds stInit := by
+        intro f hf
+        rcases List.mem_cons.mp hf with hLen | hTail
+        · subst f
+          simp [ArrProp.Holds, ArrExpr.eval, stInit, updateArrEnv, av, vals]
+        · rcases List.mem_append.mp hTail with hElem | hFrame
+          · obtain ⟨⟨e, i⟩, hMem, rfl⟩ := List.mem_map.mp hElem
+            obtain ⟨hMemE, hGetE⟩ := zipIdx_mem hMem
+            have hAvE := hAv e hMemE
+            simp only [ArrProp.Holds, ArrExpr.eval, ArrTerm.eval, stInit, updateArrEnv,
+              ↓reduceIte]
+            have hEq : vals[i]? = some (e.eval st) := by
+              simp [vals, List.getElem?_map, hGetE]
+            have hData : av.data i = e.eval st := by
+              show vals[i]?.getD 0 = e.eval st
+              rw [hEq]
+              rfl
+            rw [hData]
+            exact (ArrTerm.eval_congr_arr.eval_congr_arr_expr hAvE
+              (fun a ha => by simp [updateArrEnv, ha])).symm
+          · exact filterArrAvoidsArrs_holds hValid
+              (fun a ha => by
+                have hNe : a ≠ arrId := fun h => ha (by simp [h])
+                simp [updateArrEnv, hNe]) f hFrame
+      have hRunNext : next.runAux fuel stInit = some (st', result) := by
+        simpa [ArrFlow.runAux, stInit, av, vals] using hRun
+      exact ih fuel stInit st' result hTypedStep hValidNext hRunNext
+  | @arrayRead facts dstId arrId idx next out hBound hNext hWidths hWidNext ih =>
+      obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+      have hLt : idx.eval st < (st.2 arrId).len :=
+        proveArrPoint_sound facts (.lt idx (.arrLen arrId)) st hBound hValid
+      have hTypedStep :=
+        arrayRead_preserves_wellTyped widths st dstId arrId (idx.eval st) bits
+          hTyped hDstWidth hSrcWidth hLt
+      let stRead := (updateEnv st.1 dstId ((st.2 arrId).data (idx.eval st)), st.2)
+      have hValidNext : ∀ f ∈
+          ((if idx.avoidsVar dstId then
+              [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+            filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)),
+          f.Holds stRead := by
+        intro f hf
+        rcases List.mem_append.mp hf with hEq | hRest
+        · by_cases hAv : idx.avoidsVar dstId = true
+          · simp [hAv] at hEq
+            subst f
+            have hIdx : idx.eval stRead = idx.eval st :=
+              ArrTerm.eval_congr_var.eval_congr_var_expr hAv
+                (fun k hk => by simp [updateEnv, hk])
+            simp [ArrProp.Holds, ArrExpr.eval, ArrTerm.eval, stRead, updateEnv, hIdx]
+          · simp [hAv] at hEq
+        · exact filterArrAvoidsVars_holds
+            (fun g hg => by
+              rcases List.mem_cons.mp hg with rfl | hF
+              · exact hLt
+              · exact hValid g hF)
+            (fun k hk => by
+              have hNe : k ≠ dstId := by simpa using hk
+              simp [updateEnv, hNe]) f hRest
+      have hRunNext : next.runAux fuel stRead = some (st', result) := by
+        simpa [ArrFlow.runAux, hLt, stRead] using hRun
+      exact ih fuel stRead st' result hTypedStep hValidNext hRunNext
+  | @arrayWrite facts dst src idx value next out hNe hAvIdx hAvVal hBound hNext hWidths hFit hWidNext ih =>
+      obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+      obtain ⟨fitBits, hFitWidth, hValue⟩ := hFit st hValid hTyped
+      have hBitsEq : fitBits = bits :=
+        Option.some.inj (hFitWidth.symm.trans hDstWidth)
+      subst fitBits
+      have hLt : idx.eval st < (st.2 src).len :=
+        proveArrPoint_sound facts (.lt idx (.arrLen src)) st hBound hValid
+      have hTypedStep := arrayWrite_preserves_wellTyped widths st dst src
+        (idx.eval st) (value.eval st) bits hTyped hDstWidth hSrcWidth hLt hValue
+      let stWrite :=
+        (st.1, updateArrEnv st.2 dst ((st.2 src).write (idx.eval st) (value.eval st)))
+      have hValidNext := arrayWrite_facts_holds hNe hAvIdx hAvVal hLt hValid
+      have hRunNext : next.runAux fuel stWrite = some (st', result) := by
+        simpa [ArrFlow.runAux, hLt, stWrite] using hRun
+      exact ih fuel stWrite st' result hTypedStep hValidNext hRunNext
+  | @arraySwap facts dst src i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext hWidths hWidNext ih =>
+      obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+      have hLtI : i.eval st < (st.2 src).len :=
+        proveArrPoint_sound facts (.lt i (.arrLen src)) st hBoundI hValid
+      have hLtJ : j.eval st < (st.2 src).len :=
+        proveArrPoint_sound facts (.lt j (.arrLen src)) st hBoundJ hValid
+      have hTypedStep := arraySwap_preserves_wellTyped widths st dst src
+        (i.eval st) (j.eval st) bits hTyped hDstWidth hSrcWidth hLtI hLtJ
+      let stSwap :=
+        (st.1, updateArrEnv st.2 dst ((st.2 src).swap (i.eval st) (j.eval st)))
+      have hValidNext := arraySwap_facts_holds hNe hAvI hAvJ hLtI hLtJ hValid
+      have hRunNext : next.runAux fuel stSwap = some (st', result) := by
+        simpa [ArrFlow.runAux, hLtI, hLtJ, stSwap] using hRun
+      exact ih fuel stSwap st' result hTypedStep hValidNext hRunNext
+  | @arrayCopy facts dst src next out hNe hNext hWidths hWidNext ih =>
+      obtain ⟨bits, hDstWidth, hSrcWidth⟩ := hWidths
+      have hTypedStep := arrayCopy_preserves_wellTyped widths st dst src bits
+        hTyped hDstWidth hSrcWidth
+      let aenv' := updateArrEnv st.2 dst (st.2 src)
+      let stCopy := (st.1, aenv')
+      have hEqDst : aenv' dst = aenv' src := by
+        simp [aenv', updateArrEnv, hNe.symm]
+      have hOther : ∀ k, k ∉ [dst] → st.2 k = aenv' k := by
+        intro k hk
+        have hNe' : k ≠ dst := fun h => hk (by simp [h])
+        simp [aenv', updateArrEnv, hNe']
+      have hValidNext : ∀ f ∈
+          (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+            ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+            filterArrAvoidsArrs [dst] facts), f.Holds stCopy := by
+        intro f hf
+        rcases List.mem_cons.mp hf with hPerm | hTail
+        · subst f
+          simp only [ArrProp.Holds, stCopy, aenv', updateArrEnv, ↓reduceIte, hNe.symm]
+          exact Array.Perm.refl _
+        · rcases List.mem_cons.mp hTail with hLen | hTail'
+          · subst f
+            simp [ArrProp.Holds, ArrExpr.eval, stCopy, aenv', updateArrEnv, hNe.symm]
+          · rcases List.mem_append.mp hTail' with hSub | hFr
+            · obtain ⟨orig, hOrig, rfl⟩ := List.mem_map.mp hSub
+              have hOrigH := filterArrAvoidsArrs_holds (arrs := [dst])
+                (env := st.1) (ae1 := st.2) (ae2 := aenv') hValid hOther orig hOrig
+              exact (substArrId_holds src dst orig stCopy hEqDst).mpr hOrigH
+            · exact filterArrAvoidsArrs_holds (arrs := [dst])
+                (env := st.1) (ae1 := st.2) (ae2 := aenv') hValid hOther f hFr
+      have hRunNext : next.runAux fuel stCopy = some (st', result) := by
+        simpa [ArrFlow.runAux, stCopy, aenv'] using hRun
+      exact ih fuel stCopy st' result hTypedStep hValidNext hRunNext
+  | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out
+      hCall hNext hScalarFit hArrayEq hOutputsEq hBodyPres hResultFit hWidNext ihNext =>
+    obtain ⟨callSt, hCallRun, hPost, hFrame⟩ := hCall fuel st hValid
+    rw [ArrFlow.runAux_call, hCallRun] at hRun
+    have hNextValid : ∀ f ∈ posts ++
+        filterArrAvoidsArrs (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+          (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars)) facts),
+        f.Holds callSt := by
+      intro f hf
+      rcases List.mem_append.mp hf with hPostMem | hFrameMem
+      · exact hPost f hPostMem
+      · exact hFrame f hFrameMem
+    have hCallTyped : WellTypedArrState widths callSt := by
+      cases hBodyRun : body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) with
+      | none => simp [ArrFlow.runCallAux, hBodyRun] at hCallRun
+      | some p =>
+        rcases p with ⟨calleeSt, r⟩
+        cases r with
+        | none =>
+          have h2 : ArrFlow.runCallAux fuel st scalarArgs arrayArgs resultId outputs body =
+              some st := by
+            simp [ArrFlow.runCallAux, hBodyRun]
+          rw [h2] at hCallRun
+          have hEq : callSt = st := (Option.some.inj hCallRun).symm
+          rw [hEq]
+          exact hTyped
+        | some result =>
+          have hCalleeTyped : WellTypedArrState widths calleeSt :=
+            hBodyPres fuel st calleeSt (some result) hValid hTyped hBodyRun
+          have h2 : ArrFlow.runCallAux fuel st scalarArgs arrayArgs resultId outputs body =
+              some (arrCallOutputState resultId outputs result st calleeSt) := by
+            simp [ArrFlow.runCallAux, hBodyRun]
+          rw [h2] at hCallRun
+          have hEq : callSt =
+              arrCallOutputState resultId outputs result st calleeSt :=
+            (Option.some.inj hCallRun).symm
+          rw [hEq]
+          exact arrCallOutputState_preserves_wellTyped widths resultId outputs result
+            st calleeSt hCalleeTyped
+            (hResultFit fuel st calleeSt result hValid hBodyRun) hOutputsEq
+    exact ihNext fuel callSt st' result hCallTyped hNextValid hRun
+  | @whileLoop facts guard invs measure body updates arrUpdates next outBody out
+      hDec hMeasV hMeasA hSafe hInit hBody hPres hNext hScalarFit hArrEq
+      hWidBody hWidNext ihBody ihNext =>
+    have hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (r : Option Nat),
+        (∀ f ∈ (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)),
+          f.Holds st) →
+        WellTypedArrState widths st →
+        body.runAux fuel st = some (st', r) → WellTypedArrState widths st' :=
+      fun fuel s s' r hv ht hr => ihBody fuel s s' r ht hv hr
+    have hBodySafe : ∀ (fuel : Nat) (st : ArrState),
+        (∀ f ∈ (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)),
+          f.Holds st) →
+        body.runAux fuel st ≠ none ∧
+        (∀ st', body.runAux fuel st = some (st', none) →
+          ∃ outFacts, outBody = some outFacts ∧ ∀ f ∈ outFacts, f.Holds st') :=
+      fun fuel s hv => hBody.safe_and_cont fuel s hv
+    have hLoopTyped : ∀ (stEnd : ArrState) (r : Option Nat),
+        runArrWhile guard (body.runAux fuel) updates arrUpdates
+          (measure.eval st + 1) st = some (stEnd, r) →
+        WellTypedArrState widths stEnd :=
+      fun stEnd r hR => runArrWhile_preserves_wellTyped hDec hMeasV hMeasA hSafe hInit
+        hPres hBodyPres hBodySafe hScalarFit hArrEq fuel st stEnd r hTyped hValid hR
+    simp only [ArrFlow.runAux] at hRun
+    cases hLoopRun : runArrWhile guard (body.runAux fuel) updates arrUpdates
+        (measure.eval st + 1) st with
+    | none => simp [hLoopRun] at hRun
+    | some p =>
+      rcases p with ⟨stEnd, rEnd⟩
+      cases rEnd with
+      | some v =>
+        have hT : WellTypedArrState widths stEnd :=
+          hLoopTyped stEnd (some v) hLoopRun
+        have hEq : (stEnd, some v) = (st', result) := by
+          simpa [hLoopRun] using hRun
+        obtain ⟨rfl, -⟩ := Prod.mk.inj hEq
+        exact hT
+      | none =>
+        have hT : WellTypedArrState widths stEnd :=
+          hLoopTyped stEnd none hLoopRun
+        have hExit := (whileLoop_safe_and_cont (fuel := fuel) (st := st)
+          hDec hMeasV hMeasA hSafe hInit hPres hBodySafe
+          (fun fuel s hv => hNext.safe_and_cont fuel s hv) hValid).2.2 stEnd hLoopRun
+        have hNextValid : ∀ f ∈ .not guard :: invs ++
+            filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+              (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts),
+            f.Holds stEnd := by
+          intro f hf
+          rcases List.mem_cons.mp hf with rfl | hf1
+          · exact hExit.1
+          · rcases List.mem_append.mp hf1 with hI | hF
+            · exact hExit.2.1 f hI
+            · exact hExit.2.2 f hF
+        have hRunNext : next.runAux fuel stEnd = some (st', result) := by
+          simpa [hLoopRun] using hRun
+        exact ihNext fuel stEnd st' result hT hNextValid hRunNext
+  | @forRange facts idx lo hi invs body updates arrUpdates next outBody out
+      hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs
+      hEntry hInit hBody hPres hNext hIdxFit hScalarFit hArrEq
+      hWidBody hWidNext ihBody ihNext =>
+    have hBodyPres : ∀ (fuel : Nat) (st st' : ArrState) (r : Option Nat),
+        (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)),
+          f.Holds st) →
+        WellTypedArrState widths st →
+        body.runAux fuel st = some (st', r) → WellTypedArrState widths st' :=
+      fun fuel s s' r hv ht hr => ihBody fuel s s' r ht hv hr
+    have hBodySafe : ∀ (fuel : Nat) (st : ArrState),
+        (∀ f ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)),
+          f.Holds st) →
+        body.runAux fuel st ≠ none ∧
+        (∀ st', body.runAux fuel st = some (st', none) →
+          ∃ outFacts, outBody = some outFacts ∧ ∀ f ∈ outFacts, f.Holds st') :=
+      fun fuel s hv => hBody.safe_and_cont fuel s hv
+    have hForTyped : ∀ (stEnd : ArrState) (r : Option Nat),
+        runArrFor idx (body.runAux fuel) updates arrUpdates (hi.eval st - lo.eval st)
+          (updateEnv st.1 idx (lo.eval st), st.2) = some (stEnd, r) →
+        WellTypedArrState widths stEnd :=
+      fun stEnd r hR => runArrFor_preserves_wellTyped hIdxNotInBody hIdxNotInUpd
+        hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs hEntry hInit hPres
+        hBodyPres hBodySafe hIdxFit hScalarFit hArrEq
+        fuel st stEnd r hTyped hValid hR
+    simp only [ArrFlow.runAux] at hRun
+    cases hForRun : runArrFor idx (body.runAux fuel) updates arrUpdates
+        (hi.eval st - lo.eval st) (updateEnv st.1 idx (lo.eval st), st.2) with
+    | none => simp [hForRun] at hRun
+    | some p =>
+      rcases p with ⟨stEnd, rEnd⟩
+      cases rEnd with
+      | some v =>
+        have hT : WellTypedArrState widths stEnd :=
+          hForTyped stEnd (some v) hForRun
+        have hEq : (stEnd, some v) = (st', result) := by
+          simpa [hForRun] using hRun
+        obtain ⟨rfl, -⟩ := Prod.mk.inj hEq
+        exact hT
+      | none =>
+        have hT : WellTypedArrState widths stEnd :=
+          hForTyped stEnd none hForRun
+        have hExit := (forRange_safe_and_cont (fuel := fuel) (st := st)
+          hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs
+          hSafeInvs hEntry hInit hPres hBodySafe
+          (fun fuel s hv => hNext.safe_and_cont fuel s hv) hValid).2.2 stEnd hForRun
+        have hNextValid : ∀ f ∈ .eq (.var idx) hi :: invs ++
+            filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+              (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts),
+            f.Holds stEnd := by
+          intro f hf
+          rcases List.mem_cons.mp hf with rfl | hf1
+          · simp only [ArrProp.Holds, ArrExpr.eval]
+            rw [hExit.1, hExit.2.1]
+          · rcases List.mem_append.mp hf1 with hI | hF
+            · exact hExit.2.2.1 f hI
+            · exact hExit.2.2.2 f hF
+        have hRunNext : next.runAux fuel stEnd = some (st', result) := by
+          simpa [hForRun] using hRun
+        exact ihNext fuel stEnd st' result hT hNextValid hRunNext
+
+theorem ArrFlow.runAux_preserves_wellTyped
+    {widths : ArrWidthCtx} {retEnsures : ArrExpr → List ArrProp}
+    {facts : List ArrProp} {flow : ArrFlow} {out : Option (List ArrProp)}
+    (accepted : ArrAccepted retEnsures facts flow out)
+    (hContracts : ArrFlow.WidthContracts widths facts flow)
+    (fuel : Nat) (st st' : ArrState) (result : Option Nat)
+    (hTyped : WellTypedArrState widths st)
+    (hValid : ∀ f ∈ facts, f.Holds st)
+    (hRun : flow.runAux fuel st = some (st', result)) :
+  WellTypedArrState widths st' :=
+  ArrFlow.runAux_preserves_wellTyped_of_derivation accepted (hContracts accepted)
+    fuel st st' result hTyped hValid hRun
+
+/-- Metadata-level width evidence indexed by an `ArrAccepted` derivation.
+    Each fit condition is discharged either by an explicit fit proposition
+    present in the node's facts (the parser's `.obligations` goals) or by a
+    variable copy whose source has the same width (so a well-typed state
+    gives the fit). Array transfers demand equal source/destination widths.
+    Call nodes additionally carry the semantic callee-body preservation and
+    result-fit premises. -/
+theorem ArrAccepted.WidthContracts.of_metadata {widths : ArrWidthCtx}
+    {retEnsures : ArrExpr → List ArrProp} {facts : List ArrProp} {flow : ArrFlow}
+    {out : Option (List ArrProp)} {h : ArrAccepted retEnsures facts flow out}
+    (hMeta : ArrAccepted.WidthMetadata widths h) :
+    ArrAccepted.WidthContracts widths h := by
+  induction hMeta with
+  | ret hRet => exact .ret hRet
+  | cont => exact .cont
+  | unreachable hRef => exact .unreachable hRef
+  | bind hMeta _hNextMeta ih =>
+    obtain ⟨bits, hWidth, hOr⟩ := hMeta
+    refine .bind (fun st hv ht => ⟨bits, hWidth, ?_⟩) ih
+    rcases hOr with hLt | ⟨src, rfl, hSrcWidth⟩
+    · exact hv _ hLt
+    · exact ht.1 src bits hSrcWidth
+  | @branch facts guard yes no hDec hYes hNo hYesMeta hNoMeta ihY ihN =>
+    exact .branch (hDec := hDec) ihY ihN
+  | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext hYesMeta hNoMeta
+      hNextMeta ihY ihN ihNext =>
+    exact .ifJoin (hDec := hDec) ihY ihN ihNext
+  | @obligations facts goals next out hGoals hNext hNextMeta ih =>
+    exact .obligations (hGoals := hGoals) ih
+  | @assert facts goals next out hGoals hNext hNextMeta ih =>
+    exact .assert (hGoals := hGoals) ih
+  | @arrayInit facts arrId elems next out hAv hNext hMeta _hNextMeta ih =>
+    obtain ⟨bits, hWidth, hAll⟩ := hMeta
+    refine .arrayInit (hAv := hAv) (fun st hv ht => ⟨bits, hWidth, fun e he => ?_⟩) ih
+    rcases hAll e he with hLt | ⟨src, rfl, hSrcWidth⟩
+    · exact hv _ hLt
+    · exact ht.1 src bits hSrcWidth
+  | @arrayRead facts dstId arrId idx next out hBound hNext hWidths _hNextMeta ih =>
+    exact .arrayRead (hBound := hBound) hWidths ih
+  | @arrayWrite facts dst src idx value next out hNe hAvIdx hAvVal hBound hNext
+      hWidths hMeta _hNextMeta ih =>
+    obtain ⟨bits, hWidth, hOr⟩ := hMeta
+    refine .arrayWrite (hNe := hNe) (hAvIdx := hAvIdx) (hAvVal := hAvVal)
+      (hBound := hBound) hWidths (fun st hv ht => ⟨bits, hWidth, ?_⟩) ih
+    rcases hOr with hLt | ⟨src, rfl, hSrcWidth⟩
+    · exact hv _ hLt
+    · exact ht.1 src bits hSrcWidth
+  | @arraySwap facts dst src i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext
+      hWidths _hNextMeta ih =>
+    exact .arraySwap (hNe := hNe) (hAvI := hAvI) (hAvJ := hAvJ)
+      (hBoundI := hBoundI) (hBoundJ := hBoundJ) hWidths ih
+  | @arrayCopy facts dst src next out hNe hNext hWidths _hNextMeta ih =>
+    exact .arrayCopy (hNe := hNe) hWidths ih
+  | @whileLoop facts guard invs measure body updates arrUpdates next outBody out
+      hDec hMeasV hMeasA hSafe hInit hBody hPres hNext hScalarMeta hArrEq hBodyMeta
+      hNextMeta ihBody ihNext =>
+    refine .whileLoop (hDec := hDec) (hMeasV := hMeasV) (hMeasA := hMeasA)
+      (hSafe := hSafe) (hInit := hInit) (hBody := hBody) (hPres := hPres)
+      (hNext := hNext) (fun st ht hout hex id e hMem bits hWidth => ?_) hArrEq ihBody ihNext
+    rcases hScalarMeta id e hMem bits hWidth with ⟨src, rfl, hSrcW⟩ | hForall
+    · exact ht.1 src bits hSrcW
+    · obtain ⟨outB, hOB⟩ := hex
+      exact hout outB hOB _ (hForall outB hOB)
+  | @forRange facts idx lo hi invs body updates arrUpdates next outBody out
+      hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs
+      hEntry hInit hBody hPres hNext hIdxMeta hScalarMeta hArrEq hBodyMeta
+      hNextMeta ihBody ihNext =>
+    refine .forRange (hIdxNotInBody := hIdxNotInBody) (hIdxNotInUpd := hIdxNotInUpd)
+      (hLoAvVars := hLoAvVars) (hHiAvVars := hHiAvVars) (hLoAvArrs := hLoAvArrs)
+      (hHiAvArrs := hHiAvArrs) (hSafeInvs := hSafeInvs) (hEntry := hEntry)
+      (hInit := hInit) (hBody := hBody) (hPres := hPres) (hNext := hNext)
+      (fun st hv ht bits hWidth => ?_)
+      (fun st ht hout hex id e hMem bits hWidth => ?_) hArrEq ihBody ihNext
+    · rcases hIdxMeta bits hWidth with hLt | ⟨src, rfl, hSrcWidth⟩
+      · exact hv _ hLt
+      · exact ht.1 src bits hSrcWidth
+    · rcases hScalarMeta id e hMem bits hWidth with ⟨src, rfl, hSrcW⟩ | hForall
+      · exact ht.1 src bits hSrcW
+      · obtain ⟨outB, hOB⟩ := hex
+        exact hout outB hOB _ (hForall outB hOB)
+  | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out hCall hNext hScalarMeta hArrayEq hOutputsEq hBodyPres hResultFit hNextMeta ih =>
+    refine .call (hCall := hCall) (hNext := hNext) (fun st hv ht id e hMem bits hWidth => ?_) hArrayEq hOutputsEq
+      hBodyPres hResultFit ih
+    rcases hScalarMeta id e hMem bits hWidth with hLt | ⟨src, rfl, hSrcWidth⟩
+    · exact hv _ hLt
+    · exact ht.1 src bits hSrcWidth
+
+/-- Decidable fit check for one scalar destination: either the exact fit
+    proposition is in the threaded facts, or the value is a variable copy
+    whose source width equals the destination width. -/
+def copyFitOK (widths : ArrWidthCtx) (bits : Nat) (e : ArrExpr) : Bool :=
+  match e with
+  | .var src => widths.scalarBits src == some bits
+  | _ => false
+
+theorem copyFitOK_sound {widths : ArrWidthCtx} {bits : Nat} {e : ArrExpr}
+    (h : copyFitOK widths bits e = true) :
+    ∃ src, e = .var src ∧ widths.scalarBits src = some bits := by
+  cases e with
+  | var src =>
+    refine ⟨src, rfl, ?_⟩
+    simpa [copyFitOK, beq_iff_eq] using h
+  | const _ | arrLen _ | select _ _ | add _ _ | sub _ _ | mulConst _ _ | min _ _ | max _ _
+    => simp [copyFitOK] at h
+
+def scalarFitOK (widths : ArrWidthCtx) (facts : List ArrProp) (id : Nat)
+    (e : ArrExpr) : Bool :=
+  match widths.scalarBits id with
+  | none => false
+  | some bits => decide (ArrProp.lt e (.const (2 ^ bits)) ∈ facts) ||
+      copyFitOK widths bits e
+
+theorem scalarFitOK_sound {widths : ArrWidthCtx} {facts : List ArrProp} {id : Nat}
+    {e : ArrExpr} (h : scalarFitOK widths facts id e = true) :
+    ∃ bits, widths.scalarBits id = some bits ∧
+      (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+        ∃ src, e = .var src ∧ widths.scalarBits src = some bits) := by
+  cases hBits : widths.scalarBits id with
+  | none => simp [scalarFitOK, hBits] at h
+  | some bits =>
+    refine ⟨bits, rfl, ?_⟩
+    simp only [scalarFitOK, hBits, Bool.or_eq_true, decide_eq_true_eq] at h
+    rcases h with h | h
+    · exact Or.inl h
+    · exact Or.inr (copyFitOK_sound h)
+
+def listScalarFitOK (widths : ArrWidthCtx) (facts : List ArrProp)
+    (args : List (Nat × ArrExpr)) : Bool :=
+  args.all fun (id, e) =>
+    match widths.scalarBits id with
+    | none => true
+    | some bits => decide (ArrProp.lt e (.const (2 ^ bits)) ∈ facts) ||
+        copyFitOK widths bits e
+
+theorem listScalarFitOK_sound {widths : ArrWidthCtx} {facts : List ArrProp}
+    {args : List (Nat × ArrExpr)} (h : listScalarFitOK widths facts args = true) :
+    ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ args → ∀ bits,
+      widths.scalarBits id = some bits →
+      (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+        ∃ src, e = .var src ∧ widths.scalarBits src = some bits) := by
+  intro id e hMem bits hWidth
+  have hEntry := List.all_eq_true.mp h (id, e) hMem
+  simp only [hWidth, Bool.or_eq_true, decide_eq_true_eq] at hEntry
+  rcases hEntry with hLt | hCopy
+  · exact Or.inl hLt
+  · exact Or.inr (copyFitOK_sound hCopy)
+
+def arrayInitFitOK (widths : ArrWidthCtx) (facts : List ArrProp) (arrId : Nat)
+    (elems : List ArrExpr) : Bool :=
+  match widths.arrayBits arrId with
+  | none => false
+  | some bits => elems.all fun e =>
+      decide (ArrProp.lt e (.const (2 ^ bits)) ∈ facts) || copyFitOK widths bits e
+
+theorem arrayInitFitOK_sound {widths : ArrWidthCtx} {facts : List ArrProp}
+    {arrId : Nat} {elems : List ArrExpr}
+    (h : arrayInitFitOK widths facts arrId elems = true) :
+    ∃ bits, widths.arrayBits arrId = some bits ∧ ∀ e ∈ elems,
+      (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+        ∃ src, e = .var src ∧ widths.scalarBits src = some bits) := by
+  cases hBits : widths.arrayBits arrId with
+  | none => simp [arrayInitFitOK, hBits] at h
+  | some bits =>
+    refine ⟨bits, rfl, fun e he => ?_⟩
+    simp only [arrayInitFitOK, hBits] at h
+    have hEntry := List.all_eq_true.mp h e he
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hEntry
+    rcases hEntry with hLt | hCopy
+    · exact Or.inl hLt
+    · exact Or.inr (copyFitOK_sound hCopy)
+
+def arrayWriteFitOK (widths : ArrWidthCtx) (facts : List ArrProp) (dst : Nat)
+    (value : ArrExpr) : Bool :=
+  match widths.arrayBits dst with
+  | none => false
+  | some bits => decide (ArrProp.lt value (.const (2 ^ bits)) ∈ facts) ||
+      copyFitOK widths bits value
+
+theorem arrayWriteFitOK_sound {widths : ArrWidthCtx} {facts : List ArrProp} {dst : Nat}
+    {value : ArrExpr} (h : arrayWriteFitOK widths facts dst value = true) :
+    ∃ bits, widths.arrayBits dst = some bits ∧
+      (ArrProp.lt value (.const (2 ^ bits)) ∈ facts ∨
+        ∃ src, value = .var src ∧ widths.scalarBits src = some bits) := by
+  cases hBits : widths.arrayBits dst with
+  | none => simp [arrayWriteFitOK, hBits] at h
+  | some bits =>
+    refine ⟨bits, rfl, ?_⟩
+    simp only [arrayWriteFitOK, hBits, Bool.or_eq_true, decide_eq_true_eq] at h
+    rcases h with hLt | hCopy
+    · exact Or.inl hLt
+    · exact Or.inr (copyFitOK_sound hCopy)
+
+def arrayEqOK (widths : ArrWidthCtx) (pairs : List (Nat × Nat)) : Bool :=
+  pairs.all fun (dst, src) => widths.arrayBits dst == widths.arrayBits src
+
+theorem arrayEqOK_sound {widths : ArrWidthCtx} {pairs : List (Nat × Nat)}
+    (h : arrayEqOK widths pairs = true) :
+    ∀ (dst src : Nat), (dst, src) ∈ pairs → ∀ bits,
+      widths.arrayBits dst = some bits → widths.arrayBits src = some bits := by
+  intro dst src hMem bits hWidth
+  have hEntry := List.all_eq_true.mp h (dst, src) hMem
+  simp only [beq_iff_eq] at hEntry
+  rw [← hEntry]
+  exact hWidth
+
+def arrayWidthsOK (widths : ArrWidthCtx) (dst src : Nat) : Bool :=
+  match widths.arrayBits dst, widths.arrayBits src with
+  | some b1, some b2 => b1 == b2
+  | _, _ => false
+
+theorem arrayWidthsOK_sound {widths : ArrWidthCtx} {dst src : Nat}
+    (h : arrayWidthsOK widths dst src = true) :
+    ∃ bits, widths.arrayBits dst = some bits ∧ widths.arrayBits src = some bits := by
+  cases hDst : widths.arrayBits dst with
+  | none => simp [arrayWidthsOK, hDst] at h
+  | some b1 =>
+    cases hSrc : widths.arrayBits src with
+    | none => simp [arrayWidthsOK, hDst, hSrc] at h
+    | some b2 =>
+      simp only [arrayWidthsOK, hDst, hSrc, beq_iff_eq] at h
+      subst b2
+      exact ⟨b1, rfl, rfl⟩
+
+def readWidthsOK (widths : ArrWidthCtx) (dst arr : Nat) : Bool :=
+  match widths.scalarBits dst, widths.arrayBits arr with
+  | some b1, some b2 => b1 == b2
+  | _, _ => false
+
+theorem readWidthsOK_sound {widths : ArrWidthCtx} {dst arr : Nat}
+    (h : readWidthsOK widths dst arr = true) :
+    ∃ bits, widths.scalarBits dst = some bits ∧ widths.arrayBits arr = some bits := by
+  cases hDst : widths.scalarBits dst with
+  | none => simp [readWidthsOK, hDst] at h
+  | some b1 =>
+    cases hArr : widths.arrayBits arr with
+    | none => simp [readWidthsOK, hDst, hArr] at h
+    | some b2 =>
+      simp only [readWidthsOK, hDst, hArr, beq_iff_eq] at h
+      subst b2
+      exact ⟨b1, rfl, rfl⟩
+
+def loopScalarFitOK (widths : ArrWidthCtx) (outBody : Option (List ArrProp))
+    (updates : List (Nat × ArrExpr)) : Bool :=
+  updates.all fun (id, e) =>
+    match widths.scalarBits id with
+    | none => true
+    | some bits => copyFitOK widths bits e ||
+        (match outBody with
+         | some outB => decide (ArrProp.lt e (.const (2 ^ bits)) ∈ outB)
+         | none => false)
+
+theorem loopScalarFitOK_sound {widths : ArrWidthCtx} {outBody : Option (List ArrProp)}
+    {updates : List (Nat × ArrExpr)} (h : loopScalarFitOK widths outBody updates = true) :
+    ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ updates → ∀ bits,
+      widths.scalarBits id = some bits →
+      (∃ outB, outBody = some outB ∧ ArrProp.lt e (.const (2 ^ bits)) ∈ outB) ∨
+      (∃ src, e = .var src ∧ widths.scalarBits src = some bits) := by
+  intro id e hMem bits hWidth
+  have hEntry := List.all_eq_true.mp h (id, e) hMem
+  simp only [hWidth, Bool.or_eq_true] at hEntry
+  rcases hEntry with hCopy | hLt
+  · exact Or.inr (copyFitOK_sound hCopy)
+  · cases outBody with
+    | none =>
+      simp only [Bool.false_eq_true] at hLt
+    | some outB =>
+      simp only [decide_eq_true_eq] at hLt
+      exact Or.inl ⟨outB, rfl, hLt⟩
+
+def idxFitOK (widths : ArrWidthCtx) (facts : List ArrProp) (idx : Nat)
+    (lo : ArrExpr) : Bool :=
+  match widths.scalarBits idx with
+  | none => true
+  | some bits => decide (ArrProp.lt lo (.const (2 ^ bits)) ∈ facts) ||
+      copyFitOK widths bits lo
+
+theorem idxFitOK_sound {widths : ArrWidthCtx} {facts : List ArrProp} {idx : Nat}
+    {lo : ArrExpr} (h : idxFitOK widths facts idx lo = true) :
+    ∀ bits, widths.scalarBits idx = some bits →
+      (ArrProp.lt lo (.const (2 ^ bits)) ∈ facts ∨
+        ∃ src, lo = .var src ∧ widths.scalarBits src = some bits) := by
+  intro bits hWidth
+  simp only [idxFitOK, hWidth, Bool.or_eq_true, decide_eq_true_eq] at h
+  rcases h with hLt | hCopy
+  · exact Or.inl hLt
+  · exact Or.inr (copyFitOK_sound hCopy)
+
+/-- Boolean shape guard for a call node against a callee certificate,
+    mirroring the checks `checkBlockWith` performs. Soundness
+    (`callShapeOK_sound`) extracts proposition-level facts. -/
+def callShapeOK (cert : ArrFunctionCertificate) (scalarArgs : List (Nat × ArrExpr))
+    (arrayArgs : List (Nat × Nat)) (resultId : Nat) (outputs : List (Nat × Nat))
+    (pres posts : List ArrProp) (body : ArrFlow) (facts : List ArrProp) : Bool :=
+  (cert.flow == body) && (cert.out == none) &&
+    cert.flow.returnsThroughVar cert.resultId &&
+    (pres == instantiateArrCallFacts scalarArgs arrayArgs cert.facts) &&
+    (posts == instantiateArrCallPosts cert.resultId resultId scalarArgs arrayArgs
+      outputs cert.postconditions) &&
+    arrCallPreSubstSafe scalarArgs arrayArgs cert.facts &&
+    arrCallPreFrameSafe scalarArgs arrayArgs pres &&
+    arrCallArgsSafe scalarArgs arrayArgs &&
+    arrCallArgsStable scalarArgs arrayArgs resultId outputs body &&
+    arrCallScalarParamsSafe scalarArgs resultId body &&
+    arrCallArrayParamsSafe arrayArgs outputs body &&
+    arrCallOutputTargetsSafe outputs body &&
+    arrCallOutputAliasesSafe outputs &&
+    arrCallPostFrameSafe resultId outputs cert.postconditions &&
+    arrCallPostSafe cert.resultId resultId scalarArgs arrayArgs outputs
+      cert.postconditions &&
+    pres.all (proveArrPoint facts)
+
+/-- Input-fact transfer for a call against a certified callee, under the
+    checked shape conditions. Adapted from the proof inside
+    `checkBlockWith`. -/
+theorem callInputState_facts_of_shape {cert : ArrFunctionCertificate}
+    {scalarArgs : List (Nat × ArrExpr)} {arrayArgs : List (Nat × Nat)}
+    {pres : List ArrProp} {facts : List ArrProp} {facts₁ : List ArrProp}
+    (hSub : ∀ p ∈ facts₁, p ∈ facts)
+    (hPreEq : pres = instantiateArrCallFacts scalarArgs arrayArgs cert.facts)
+    (hPreSafe : arrCallPreSubstSafe scalarArgs arrayArgs cert.facts = true)
+    (hPreFrame : arrCallPreFrameSafe scalarArgs arrayArgs pres = true)
+    (hArgsSafe : arrCallArgsSafe scalarArgs arrayArgs = true)
+    (hPre : pres.all (proveArrPoint facts₁) = true) :
+    ∀ st, (∀ f ∈ facts, f.Holds st) →
+      ∀ f ∈ cert.facts, f.Holds (arrCallInputState scalarArgs arrayArgs st) := by
+  intro st hValid
+  have hPreFrameAll : ∀ p ∈ pres,
+      (scalarArgs.map Prod.fst).all p.avoidsVar = true ∧
+        (arrayArgs.map Prod.fst).all p.avoidsArr = true := by
+    intro p hp
+    have hh := List.all_eq_true.mp hPreFrame p hp
+    simpa [arrCallPreFrameSafe, Bool.and_eq_true] using hh
+  have hPreSafeAll : ∀ f ∈ cert.facts,
+      arrCallScalarSubstSafe scalarArgs (instantiateArrCallArrayArgs arrayArgs f) = true := by
+    intro f hf
+    have hh := List.all_eq_true.mp hPreSafe f hf
+    simpa [arrCallPreSubstSafe] using hh
+  have hArgsParts :
+      decide ((scalarArgs.map Prod.fst).Nodup ∧ (arrayArgs.map Prod.fst).Nodup) = true ∧
+        arrCallActualsSafe scalarArgs arrayArgs = true := by
+    simpa [arrCallArgsSafe] using hArgsSafe
+  have hIdsNodup : (scalarArgs.map Prod.fst).Nodup ∧ (arrayArgs.map Prod.fst).Nodup :=
+    of_decide_eq_true hArgsParts.1
+  have hScalarNodup := hIdsNodup.1
+  have hArrayNodup := hIdsNodup.2
+  have hActualSafe :
+      (scalarArgs.all (fun (_, e) =>
+        (scalarArgs.map Prod.fst).all e.avoidsVar &&
+        (arrayArgs.map Prod.fst).all e.avoidsArr) = true) ∧
+      (arrayArgs.all (fun (formal, actual) =>
+        decide (actual = formal ∨ actual ∉ arrayArgs.map Prod.fst)) = true) := by
+    simpa [arrCallActualsSafe, Bool.and_eq_true] using hArgsParts.2
+  have hInputScalarEq : ∀ formal actual, (formal, actual) ∈ scalarArgs →
+      (arrCallInputState scalarArgs arrayArgs st).1 formal =
+        actual.eval (arrCallInputState scalarArgs arrayArgs st) := by
+    intro formal actual hMem
+    have hBound := arrCallInputState_scalar_arg scalarArgs arrayArgs st
+      formal actual hScalarNodup hMem
+    have hActual : actual.eval (arrCallInputState scalarArgs arrayArgs st) =
+        actual.eval st :=
+      eval_expr_congr_list
+        (vars := scalarArgs.map Prod.fst) (arrs := arrayArgs.map Prod.fst)
+        (by
+          intro v hv
+          have hAll := List.all_eq_true.mp hActualSafe.1
+          have hEntry := hAll (formal, actual) hMem
+          have hEntryParts :
+              (scalarArgs.map Prod.fst).all actual.avoidsVar = true ∧
+                (arrayArgs.map Prod.fst).all actual.avoidsArr = true := by
+            simpa only [Bool.and_eq_true] using hEntry
+          exact List.all_eq_true.mp hEntryParts.1 v hv)
+        (by
+          intro a ha
+          have hAll := List.all_eq_true.mp hActualSafe.1
+          have hEntry := hAll (formal, actual) hMem
+          have hEntryParts :
+              (scalarArgs.map Prod.fst).all actual.avoidsVar = true ∧
+                (arrayArgs.map Prod.fst).all actual.avoidsArr = true := by
+            simpa only [Bool.and_eq_true] using hEntry
+          exact List.all_eq_true.mp hEntryParts.2 a ha)
+        (fun v hv => (arrCallInputState_var scalarArgs arrayArgs st v hv).symm)
+        (fun a ha => (arrCallInputState_arr scalarArgs arrayArgs st a ha).symm)
+    exact hBound.trans hActual.symm
+  have hInputActualEq : ∀ formal actual, (formal, actual) ∈ arrayArgs →
+      (arrCallInputState scalarArgs arrayArgs st).2 actual = st.2 actual := by
+    intro formal actual hMem
+    have hFormal := arrCallInputState_array_arg scalarArgs arrayArgs st
+      formal actual hArrayNodup hMem
+    by_cases hSame : actual = formal
+    · subst actual
+      simpa using hFormal
+    · have hNoActual : actual ∉ arrayArgs.map Prod.fst := by
+        intro hMemActual
+        have hSafe := List.all_eq_true.mp hActualSafe.2 (formal, actual) hMem
+        rcases of_decide_eq_true hSafe with hSameFormal | hNoPair
+        · exact hSame hSameFormal
+        · exact hNoPair hMemActual
+      simpa using arrCallInputState_arr scalarArgs arrayArgs st actual hNoActual
+  have hInputArrayEq : ∀ formal actual, (formal, actual) ∈ arrayArgs →
+      (arrCallInputState scalarArgs arrayArgs st).2 actual =
+        (arrCallInputState scalarArgs arrayArgs st).2 formal := by
+    intro formal actual hMem
+    have hFormal := arrCallInputState_array_arg scalarArgs arrayArgs st
+      formal actual hArrayNodup hMem
+    have hFormalInput : (arrCallInputState scalarArgs arrayArgs st).2 formal =
+        st.2 actual := by
+      simpa using hFormal
+    exact (hInputActualEq formal actual hMem).trans hFormalInput.symm
+  intro f hMem
+  have hInstMem : instantiateArrCallProp scalarArgs arrayArgs f ∈ pres := by
+    rw [hPreEq]
+    exact List.mem_map.mpr ⟨f, hMem, rfl⟩
+  have hInst : (instantiateArrCallProp scalarArgs arrayArgs f).Holds st :=
+    proveArrPoint_sound facts₁ _ st (List.all_eq_true.mp hPre _ hInstMem)
+      (fun p hp => hValid p (hSub p hp))
+  have hInstFrame := hPreFrameAll (instantiateArrCallProp scalarArgs arrayArgs f) hInstMem
+  have hInputInst := arrCallInputState_preserves_prop
+    (instantiateArrCallProp scalarArgs arrayArgs f) st scalarArgs arrayArgs
+    (fun id hid => List.all_eq_true.mp hInstFrame.1 id hid)
+    (fun a ha => List.all_eq_true.mp hInstFrame.2 a ha)
+    hInst
+  have hSafeF := hPreSafeAll f hMem
+  exact (instantiateArrCallProp_holds scalarArgs arrayArgs f
+    (arrCallInputState scalarArgs arrayArgs st) hSafeF
+    hInputScalarEq hInputArrayEq).mp hInputInst
+
+
+
+
+theorem filterArrAvoidsVars_subset {vars : List Nat} {l₁ l₂ : List ArrProp}
+    (hSub : ∀ p ∈ l₁, p ∈ l₂) : ∀ p ∈ filterArrAvoidsVars vars l₁,
+      p ∈ filterArrAvoidsVars vars l₂ := by
+  intro p hp
+  simp only [filterArrAvoidsVars, List.mem_filter] at hp ⊢
+  exact ⟨hSub p hp.1, hp.2⟩
+
+theorem filterArrAvoidsArrs_subset {arrs : List Nat} {l₁ l₂ : List ArrProp}
+    (hSub : ∀ p ∈ l₁, p ∈ l₂) : ∀ p ∈ filterArrAvoidsArrs arrs l₁,
+      p ∈ filterArrAvoidsArrs arrs l₂ := by
+  intro p hp
+  simp only [filterArrAvoidsArrs, List.mem_filter] at hp ⊢
+  exact ⟨hSub p hp.1, hp.2⟩
+
+/-- Facts avoiding a flow's assigned vars/arrs survive to its output
+    facts. -/
+theorem mem_out_of_avoids {retEnsures : ArrExpr → List ArrProp} :
+    ∀ {facts : List ArrProp} {flow : ArrFlow} {out : Option (List ArrProp)}
+      (_h : ArrAccepted retEnsures facts flow out) {fy : List ArrProp}
+      (_hOut : out = some fy) (p : ArrProp) (_hp : p ∈ facts)
+      (_hV : ∀ v ∈ flow.assignedVars, p.avoidsVar v = true)
+      (_hA : ∀ a ∈ flow.assignedArrs, p.avoidsArr a = true), p ∈ fy := by
+  intro facts flow out h
+  induction h with
+  | ret _ =>
+    intro fy hOut
+    cases hOut
+  | cont =>
+    intro fy hOut p hp _ _
+    cases hOut
+    exact hp
+  | unreachable _ =>
+    intro fy hOut
+    cases hOut
+  | @bind facts id value next out hNext ih =>
+    intro fy hOut p hp hV hA
+    have hid : p.avoidsVar id = true := hV id (by simp [ArrFlow.assignedVars])
+    have hp' : p ∈ (if value.avoidsVar id then [.eq (.var id) value] else []) ++
+        filterArrAvoidsVars [id] facts :=
+      List.mem_append_right _ (List.mem_filter.mpr ⟨hp, List.all_eq_true.mpr (fun x hx => by
+          simp only [List.mem_singleton] at hx
+          subst hx
+          exact hid)⟩)
+    exact ih hOut p hp' (fun v hv => hV v (List.mem_cons_of_mem _ hv)) hA
+  | branch _ _ _ _ _ =>
+    intro fy hOut
+    cases hOut
+  | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext ihY ihN ihNext =>
+    intro fy hOut p hp hV hA
+    have hpF : p ∈ filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+        (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) facts) := by
+      simp only [filterArrAvoidsArrs, filterArrAvoidsVars, List.mem_filter,
+        List.all_eq_true]
+      refine ⟨⟨hp, fun v hv => ?_⟩, fun a ha => ?_⟩
+      · cases List.mem_append.mp hv with
+        | inl hvY =>
+          exact hV v (by
+            simp only [ArrFlow.assignedVars, List.mem_append]
+            exact Or.inl (Or.inl hvY))
+        | inr hvN =>
+          exact hV v (by
+            simp only [ArrFlow.assignedVars, List.mem_append]
+            exact Or.inl (Or.inr hvN))
+      · cases List.mem_append.mp ha with
+        | inl haY =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inl haY))
+        | inr haN =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inr haN))
+    have hpJoin : p ∈ joinArrFacts facts yes no outY outN := by
+      cases outY with
+      | none =>
+        cases outN with
+        | none => exact hpF
+        | some fn =>
+          simp only [joinArrFacts]
+          exact ihN rfl p (List.mem_cons_of_mem _ hp)
+            (fun v hv => hV v (by
+              simp only [ArrFlow.assignedVars, List.mem_append]
+              exact Or.inl (Or.inr hv)))
+            (fun a ha => hA a (by
+              simp only [ArrFlow.assignedArrs, List.mem_append]
+              exact Or.inl (Or.inr ha)))
+      | some fy' =>
+        cases outN with
+        | none =>
+          simp only [joinArrFacts]
+          exact ihY rfl p (List.mem_cons_of_mem _ hp)
+            (fun v hv => hV v (by
+              simp only [ArrFlow.assignedVars, List.mem_append]
+              exact Or.inl (Or.inl hv)))
+            (fun a ha => hA a (by
+              simp only [ArrFlow.assignedArrs, List.mem_append]
+              exact Or.inl (Or.inl ha)))
+        | some fn =>
+          simp only [joinArrFacts]
+          exact List.mem_cons_of_mem _ (List.mem_append_right _ hpF)
+    exact ihNext hOut p hpJoin
+      (fun v hv => hV v (by
+        simp only [ArrFlow.assignedVars, List.mem_append]
+        exact Or.inr hv))
+      (fun a ha => hA a (by
+        simp only [ArrFlow.assignedArrs, List.mem_append]
+        exact Or.inr ha))
+  | obligations _ _ ih =>
+    intro fy hOut p hp hV hA
+    exact ih hOut p (List.mem_append_right _ hp) hV hA
+  | assert _ _ ih =>
+    intro fy hOut p hp hV hA
+    exact ih hOut p (List.mem_append_right _ hp) hV hA
+  | @arrayInit facts arrId elems next out hAv hNext ih =>
+    intro fy hOut p hp hV hA
+    have ha : p.avoidsArr arrId = true := hA arrId (by simp [ArrFlow.assignedArrs])
+    have hp' : p ∈ (.eq (.arrLen arrId) (.const elems.length) ::
+        (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+        filterArrAvoidsArrs [arrId] facts) :=
+      List.mem_cons_of_mem _ (List.mem_append_right _
+        (List.mem_filter.mpr ⟨hp, List.all_eq_true.mpr (fun x hx => by
+          simp only [List.mem_singleton] at hx
+          subst hx
+          exact ha)⟩))
+    exact ih hOut p hp' hV (fun a ha' => hA a (List.mem_cons_of_mem _ ha'))
+  | @arrayRead facts dstId arrId idx next out hBound hNext ih =>
+    intro fy hOut p hp hV hA
+    have hv : p.avoidsVar dstId = true := hV dstId (by simp [ArrFlow.assignedVars])
+    have hp' : p ∈ ((if idx.avoidsVar dstId then
+        [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+        filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts)) :=
+      List.mem_append_right _ (List.mem_filter.mpr
+        ⟨List.mem_cons_of_mem _ hp, List.all_eq_true.mpr (fun x hx => by
+          simp only [List.mem_singleton] at hx
+          subst hx
+          exact hv)⟩)
+    exact ih hOut p hp' (fun v hv' => hV v (List.mem_cons_of_mem _ hv')) hA
+  | @arrayWrite facts dst src idx value next out hNe hAvIdx hAvVal hBound hNext ih =>
+    intro fy hOut p hp hV hA
+    have ha : p.avoidsArr dst = true := hA dst (by simp [ArrFlow.assignedArrs])
+    have hp' : p ∈ (.eq (.arrLen dst) (.arrLen src) ::
+        .eq (.select (.var dst) idx) value ::
+        disjointWriteFacts dst src idx facts ++
+        writePreservesForall dst src idx facts ++
+        filterArrAvoidsArrs [dst] (.lt idx (.arrLen src) :: facts)) :=
+      List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_right _
+        (List.mem_filter.mpr
+          ⟨List.mem_cons_of_mem _ hp, List.all_eq_true.mpr (fun x hx => by
+          simp only [List.mem_singleton] at hx
+          subst hx
+          exact ha)⟩)))
+    exact ih hOut p hp' hV (fun a ha' => hA a (List.mem_cons_of_mem _ ha'))
+  | @arraySwap facts dst src i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext ih =>
+    intro fy hOut p hp hV hA
+    have ha : p.avoidsArr dst = true := hA dst (by simp [ArrFlow.assignedArrs])
+    have hp' : p ∈ (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+        .eq (.select (.var dst) i) (.select (.var src) j) ::
+        .eq (.select (.var dst) j) (.select (.var src) i) ::
+        disjointSwapFacts dst src i j facts ++
+        filterArrAvoidsArrs [dst] (.lt i (.arrLen src) :: .lt j (.arrLen src) :: facts)) :=
+      List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+        (List.mem_cons_of_mem _ (List.mem_append_right _
+          (List.mem_filter.mpr
+            ⟨List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hp), List.all_eq_true.mpr (fun x hx => by
+            simp only [List.mem_singleton] at hx
+            subst hx
+            exact ha)⟩)))))
+    exact ih hOut p hp' hV (fun a ha' => hA a (List.mem_cons_of_mem _ ha'))
+  | @arrayCopy facts dst src next out hNe hNext ih =>
+    intro fy hOut p hp hV hA
+    have ha : p.avoidsArr dst = true := hA dst (by simp [ArrFlow.assignedArrs])
+    have hp' : p ∈ (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+        ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+        filterArrAvoidsArrs [dst] facts) :=
+      List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_right _
+        (List.mem_filter.mpr ⟨hp, List.all_eq_true.mpr (fun x hx => by
+          simp only [List.mem_singleton] at hx
+          subst hx
+          exact ha)⟩)))
+    exact ih hOut p hp' hV (fun a ha' => hA a (List.mem_cons_of_mem _ ha'))
+  | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out hCall hNext ih =>
+    intro fy hOut p hp hV hA
+    have hpFilter : p ∈ filterArrAvoidsArrs
+        (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+        (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars))
+          facts) := by
+      simp only [filterArrAvoidsArrs, filterArrAvoidsVars, List.mem_filter,
+        List.all_eq_true]
+      refine ⟨⟨hp, fun v hv => ?_⟩, fun a ha => ?_⟩
+      · cases List.mem_cons.mp hv with
+        | inl hvEq =>
+          subst v
+          exact hV resultId (by simp [ArrFlow.assignedVars])
+        | inr hvApp =>
+          cases List.mem_append.mp hvApp with
+          | inl hvS =>
+            exact hV v (by
+              simp only [ArrFlow.assignedVars, List.mem_cons, List.mem_append]
+              exact Or.inr (Or.inl (Or.inl hvS)))
+          | inr hvB =>
+            exact hV v (by
+              simp only [ArrFlow.assignedVars, List.mem_cons, List.mem_append]
+              exact Or.inr (Or.inl (Or.inr hvB)))
+      · cases List.mem_append.mp ha with
+        | inr haO =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inr haO))
+        | inl ha2 =>
+          cases List.mem_append.mp ha2 with
+          | inl haA =>
+            exact hA a (by
+              simp only [ArrFlow.assignedArrs, List.mem_append]
+              exact Or.inl (Or.inl (Or.inl haA)))
+          | inr haB =>
+            exact hA a (by
+              simp only [ArrFlow.assignedArrs, List.mem_append]
+              exact Or.inl (Or.inl (Or.inr haB)))
+    have hp' : p ∈ posts ++ filterArrAvoidsArrs
+        (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+        (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars))
+          facts) :=
+      List.mem_append_right _ hpFilter
+    exact ih hOut p hp'
+      (fun v hv => hV v (by
+        simp only [ArrFlow.assignedVars, List.mem_cons, List.mem_append]
+        exact Or.inr (Or.inr hv)))
+      (fun a ha => hA a (by
+        simp only [ArrFlow.assignedArrs, List.mem_append]
+        exact Or.inr ha))
+  | @whileLoop facts guard invs measure body updates arrUpdates next outBody out hDec hMeasV hMeasA hSafe hInit hBody hPres hNext ihB ihNext =>
+    intro fy hOut p hp hV hA
+    have hpFilter : p ∈ filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+        (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts) := by
+      simp only [filterArrAvoidsArrs, filterArrAvoidsVars, List.mem_filter,
+        List.all_eq_true]
+      refine ⟨⟨hp, fun v hv => ?_⟩, fun a ha => ?_⟩
+      · cases List.mem_append.mp hv with
+        | inl hvB =>
+          exact hV v (by
+            simp only [ArrFlow.assignedVars, List.mem_append]
+            exact Or.inl (Or.inl hvB))
+        | inr hvU =>
+          exact hV v (by
+            simp only [ArrFlow.assignedVars, List.mem_append]
+            exact Or.inl (Or.inr hvU))
+      · cases List.mem_append.mp ha with
+        | inl haB =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inl haB))
+        | inr haU =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inr haU))
+    have hp' : p ∈ (.not guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) :=
+      List.mem_cons_of_mem _ (List.mem_append_right _ hpFilter)
+    exact ihNext hOut p hp'
+      (fun v hv => hV v (by
+        simp only [ArrFlow.assignedVars, List.mem_append]
+        exact Or.inr hv))
+      (fun a ha => hA a (by
+        simp only [ArrFlow.assignedArrs, List.mem_append]
+        exact Or.inr ha))
+  | @forRange facts idx lo hi invs body updates arrUpdates next outBody out hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs hEntry hInit hBody hPres hNext ihB ihNext =>
+    intro fy hOut p hp hV hA
+    have hpFilter : p ∈ filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+        (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts) := by
+      simp only [filterArrAvoidsArrs, filterArrAvoidsVars, List.mem_filter,
+        List.all_eq_true]
+      refine ⟨⟨hp, fun v hv => ?_⟩, fun a ha => ?_⟩
+      · cases List.mem_cons.mp hv with
+        | inl hvEq =>
+          subst v
+          exact hV idx (by simp [ArrFlow.assignedVars])
+        | inr hvApp =>
+          cases List.mem_append.mp hvApp with
+          | inl hvB =>
+            exact hV v (by
+              simp only [ArrFlow.assignedVars, List.mem_cons, List.mem_append]
+              exact Or.inl (Or.inl (Or.inr hvB)))
+          | inr hvU =>
+            exact hV v (by
+              simp only [ArrFlow.assignedVars, List.mem_cons, List.mem_append]
+              exact Or.inl (Or.inr hvU))
+      · cases List.mem_append.mp ha with
+        | inl haB =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inl haB))
+        | inr haU =>
+          exact hA a (by
+            simp only [ArrFlow.assignedArrs, List.mem_append]
+            exact Or.inl (Or.inr haU))
+    have hp' : p ∈ (.eq (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)) :=
+      List.mem_cons_of_mem _ (List.mem_append_right _ hpFilter)
+    exact ihNext hOut p hp'
+      (fun v hv => hV v (by
+        simp only [ArrFlow.assignedVars, List.mem_cons, List.mem_append]
+        exact Or.inr hv))
+      (fun a ha => hA a (by
+        simp only [ArrFlow.assignedArrs, List.mem_append]
+        exact Or.inr ha))
+
+/-- Framed facts are included in the join facts of an if-join. -/
+theorem framed_subset_joinArrFacts {retEnsures : ArrExpr → List ArrProp}
+    {facts : List ArrProp} {guard : ArrProp} {yes no : ArrFlow}
+    {outY outN : Option (List ArrProp)}
+    (hYes : ArrAccepted retEnsures (guard :: facts) yes outY)
+    (hNo : ArrAccepted retEnsures (.not guard :: facts) no outN) :
+    ∀ p ∈ filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+        (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) facts),
+      p ∈ joinArrFacts facts yes no outY outN := by
+  intro p hp
+  simp only [filterArrAvoidsArrs, filterArrAvoidsVars, List.mem_filter,
+    List.all_eq_true] at hp
+  obtain ⟨⟨hpFacts, hVall⟩, hAall⟩ := hp
+  cases outY with
+  | none =>
+    cases outN with
+    | none =>
+      simp only [joinArrFacts, filterArrAvoidsArrs, filterArrAvoidsVars,
+        List.mem_filter, List.all_eq_true]
+      exact ⟨⟨hpFacts, hVall⟩, hAall⟩
+    | some fn =>
+      simp only [joinArrFacts]
+      exact mem_out_of_avoids hNo rfl p (List.mem_cons_of_mem _ hpFacts)
+        (fun v hv => hVall v (List.mem_append_right _ hv))
+        (fun a ha => hAall a (List.mem_append_right _ ha))
+  | some fy =>
+    cases outN with
+    | none =>
+      simp only [joinArrFacts]
+      exact mem_out_of_avoids hYes rfl p (List.mem_cons_of_mem _ hpFacts)
+        (fun v hv => hVall v (List.mem_append_left _ hv))
+        (fun a ha => hAall a (List.mem_append_left _ ha))
+    | some fn =>
+      simp only [joinArrFacts]
+      refine List.mem_cons_of_mem _ (List.mem_append_right _ ?_)
+      simp only [filterArrAvoidsArrs, filterArrAvoidsVars, List.mem_filter,
+        List.all_eq_true]
+      exact ⟨⟨hpFacts, hVall⟩, hAall⟩
+
+
+/-- Thread an available-goals list through a flow exactly as facts are
+    threaded by accepted derivations (without the added equations).
+    Used to name the available goals at a loop-body exit. -/
+def threadAvail (avail : List ArrProp) : ArrFlow → List ArrProp
+  | .ret _ | .cont | .unreachable => avail
+  | .bind id _ next => threadAvail (filterArrAvoidsVars [id] avail) next
+  | .branch _ yes _ => threadAvail avail yes
+  | .ifJoin _ yes no next =>
+    threadAvail (filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+      (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) avail)) next
+  | .obligations goals next => threadAvail (goals ++ avail) next
+  | .assert _ next => threadAvail avail next
+  | .arrayInit arrId _ next => threadAvail (filterArrAvoidsArrs [arrId] avail) next
+  | .arrayRead dst _ _ next => threadAvail (filterArrAvoidsVars [dst] avail) next
+  | .arrayWrite dst _ _ _ next => threadAvail (filterArrAvoidsArrs [dst] avail) next
+  | .arraySwap dst _ _ _ next => threadAvail (filterArrAvoidsArrs [dst] avail) next
+  | .arrayCopy dst _ next => threadAvail (filterArrAvoidsArrs [dst] avail) next
+  | .whileLoop _ _ _ body updates arrUpdates next =>
+    threadAvail (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+      (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail)) next
+  | .forRange idx _ _ _ body updates arrUpdates next =>
+    threadAvail (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+      (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail)) next
+  | .call _ scalarArgs arrayArgs resultId outputs _ _ body next =>
+    threadAvail (filterArrAvoidsArrs
+      (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+      (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++ body.assignedVars))
+        avail)) next
+
+
+theorem threadAvail_subset_out {retEnsures : ArrExpr → List ArrProp} :
+    ∀ {facts : List ArrProp} {flow : ArrFlow} {out : Option (List ArrProp)}
+      (_h : ArrAccepted retEnsures facts flow out) {fy : List ArrProp}
+      (_hOut : out = some fy) (avail : List ArrProp)
+      (_hSub : ∀ p ∈ avail, p ∈ facts), ∀ p ∈ threadAvail avail flow, p ∈ fy := by
+  intro facts flow out h
+  induction h with
+  | ret _ =>
+    intro fy hOut
+    cases hOut
+  | cont =>
+    intro fy hOut avail hSub
+    cases hOut
+    simp only [threadAvail]
+    exact hSub
+  | unreachable _ =>
+    intro fy hOut
+    cases hOut
+  | @bind facts id value next out hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _
+      (fun p hp => List.mem_append_right _
+        (filterArrAvoidsVars_subset hSub p hp))
+  | branch _ _ _ _ _ =>
+    intro fy hOut
+    cases hOut
+  | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext ihY ihN ihNext =>
+    intro fy hOut avail hSub
+    refine ihNext hOut _
+      (fun p hp => framed_subset_joinArrFacts hYes hNo p
+        (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub) p hp))
+  | obligations _ _ ih =>
+    intro fy hOut avail hSub
+    refine ih hOut _ (fun p hp => ?_)
+    cases List.mem_append.mp hp with
+    | inl hpG => exact List.mem_append_left _ hpG
+    | inr hpA => exact List.mem_append_right _ (hSub p hpA)
+  | assert _ _ ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_append_right _ (hSub p hp))
+  | @arrayInit facts arrId elems next out hAv hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_cons_of_mem _
+      (List.mem_append_right _ (filterArrAvoidsArrs_subset hSub p hp)))
+  | @arrayRead facts dstId arrId idx next out hBound hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_append_right _
+      (filterArrAvoidsVars_subset (fun q hq => List.mem_cons_of_mem _ (hSub q hq)) p hp))
+  | @arrayWrite facts dst src idx value next out hNe hAvIdx hAvVal hBound hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+      (List.mem_append_right _
+        (filterArrAvoidsArrs_subset (fun q hq => List.mem_cons_of_mem _ (hSub q hq)) p hp))))
+  | @arraySwap facts dst src i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+      (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_right _
+        (filterArrAvoidsArrs_subset
+          (fun q hq => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (hSub q hq))) p hp))))))
+  | @arrayCopy facts dst src next out hNe hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+      (List.mem_append_right _ (filterArrAvoidsArrs_subset hSub p hp))))
+  | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out hCall hNext ih =>
+    intro fy hOut avail hSub
+    exact ih hOut _ (fun p hp => List.mem_append_right _
+      (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub) p hp))
+  | @whileLoop facts guard invs measure body updates arrUpdates next outBody out hDec hMeasV hMeasA hSafe hInit hBody hPres hNext ihB ihNext =>
+    intro fy hOut avail hSub
+    exact ihNext hOut _ (fun p hp => List.mem_cons_of_mem _ (List.mem_append_right _
+      (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub) p hp)))
+  | @forRange facts idx lo hi invs body updates arrUpdates next outBody out hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs hEntry hInit hBody hPres hNext ihB ihNext =>
+    intro fy hOut avail hSub
+    exact ihNext hOut _ (fun p hp => List.mem_cons_of_mem _ (List.mem_append_right _
+      (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub) p hp)))
+
+
+
+
+/-- Flow-level width-ok conditions. Two fact lists are threaded:
+    `facts` (mirroring the accepted-derivation transformations, with
+    write/swap disjoint components omitted and if-join continuations
+    framed) and `avail` (fit propositions accumulated from
+    `.obligations` goals, filtered like facts). Every fit condition is
+    a decidable `*OK` Bool check against `avail`; call nodes additionally
+    require a matching earlier certificate (by name and width entries)
+    satisfying the shape guard against `facts`. -/
+def FlowOKs (artifact : ArrWidthArtifact) (certs : List ArrFunctionCertificate)
+    (pnames : List String) (pwidths : List Nat) (retEnsures : ArrExpr → List ArrProp)
+    (facts avail : List ArrProp) : ArrFlow → Prop
+  | .ret _ => True
+  | .cont => True
+  | .unreachable => True
+  | .bind id e next => scalarFitOK artifact.toCtx avail id e = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        ((if e.avoidsVar id then [.eq (.var id) e] else []) ++
+          filterArrAvoidsVars [id] facts)
+        (filterArrAvoidsVars [id] avail) next
+  | .branch guard yes no =>
+      FlowOKs artifact certs pnames pwidths retEnsures (guard :: facts) avail yes ∧
+      FlowOKs artifact certs pnames pwidths retEnsures (.not guard :: facts) avail no
+  | .ifJoin guard yes no next =>
+      FlowOKs artifact certs pnames pwidths retEnsures (guard :: facts) avail yes ∧
+      FlowOKs artifact certs pnames pwidths retEnsures (.not guard :: facts) avail no ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+          (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) facts))
+        (filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+          (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) avail)) next
+  | .obligations goals next =>
+      FlowOKs artifact certs pnames pwidths retEnsures (goals ++ facts)
+        (goals ++ avail) next
+  | .assert clauses next =>
+      FlowOKs artifact certs pnames pwidths retEnsures (clauses ++ facts) avail next
+  | .arrayInit arrId elems next => arrayInitFitOK artifact.toCtx avail arrId elems = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.eq (.arrLen arrId) (.const elems.length) ::
+          (elems.zipIdx.map fun (e, i) => .eq (.select (.var arrId) (.const i)) e) ++
+          filterArrAvoidsArrs [arrId] facts)
+        (filterArrAvoidsArrs [arrId] avail) next
+  | .arrayRead dstId arrId idx next => readWidthsOK artifact.toCtx dstId arrId = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        ((if idx.avoidsVar dstId then [.eq (.var dstId) (.select (.var arrId) idx)] else []) ++
+          filterArrAvoidsVars [dstId] (.lt idx (.arrLen arrId) :: facts))
+        (filterArrAvoidsVars [dstId] avail) next
+  | .arrayWrite dst src idx value next =>
+      arrayWidthsOK artifact.toCtx dst src = true ∧
+      arrayWriteFitOK artifact.toCtx avail dst value = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) idx) value ::
+          filterArrAvoidsArrs [dst] (.lt idx (.arrLen src) :: facts))
+        (filterArrAvoidsArrs [dst] avail) next
+  | .arraySwap dst src i j next =>
+      arrayWidthsOK artifact.toCtx dst src = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          .eq (.select (.var dst) i) (.select (.var src) j) ::
+          .eq (.select (.var dst) j) (.select (.var src) i) ::
+          filterArrAvoidsArrs [dst] (.lt i (.arrLen src) :: .lt j (.arrLen src) :: facts))
+        (filterArrAvoidsArrs [dst] avail) next
+  | .arrayCopy dst src next =>
+      arrayWidthsOK artifact.toCtx dst src = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.perm dst src :: .eq (.arrLen dst) (.arrLen src) ::
+          ((filterArrAvoidsArrs [dst] facts).map (substArrId src dst)) ++
+          filterArrAvoidsArrs [dst] facts)
+        (filterArrAvoidsArrs [dst] avail) next
+  | .whileLoop guard invs _measure body updates arrUpdates next =>
+      loopScalarFitOK artifact.toCtx
+        (some (threadAvail
+          (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail)) body))
+        updates = true ∧
+      arrayEqOK artifact.toCtx arrUpdates = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts))
+        (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail)) body ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.not guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts))
+        (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail)) next
+  | .forRange idx lo hi invs body updates arrUpdates next =>
+      idxFitOK artifact.toCtx avail idx lo = true ∧
+      loopScalarFitOK artifact.toCtx
+        (some (threadAvail
+          (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail)) body))
+        ((idx, .add (.var idx) (.const 1)) :: updates) = true ∧
+      arrayEqOK artifact.toCtx arrUpdates = true ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail)) body ∧
+      FlowOKs artifact certs pnames pwidths retEnsures
+        (.eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts))
+        (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail)) next
+  | .call callee scalarArgs arrayArgs resultId outputs pres posts body next =>
+      (match certs.find? (fun c => c.name == callee &&
+          c.widths.scalarEntries == artifact.scalarEntries &&
+          c.widths.arrayEntries == artifact.arrayEntries) with
+       | none => False
+       | some cert => callShapeOK cert scalarArgs arrayArgs resultId outputs pres
+             posts body facts = true ∧
+           listScalarFitOK artifact.toCtx avail scalarArgs = true ∧
+           arrayEqOK artifact.toCtx arrayArgs = true ∧
+           arrayEqOK artifact.toCtx outputs = true ∧
+           (artifact.toCtx.scalarBits resultId ==
+             artifact.toCtx.scalarBits cert.resultId) = true ∧
+           (match artifact.toCtx.scalarBits cert.resultId with
+            | none => False
+            | some rb => ArrProp.lt (.var cert.resultId) (.const (2 ^ rb)) ∈
+                cert.postconditions) ∧
+           FlowOKs artifact certs pnames pwidths retEnsures
+             (posts ++ filterArrAvoidsArrs
+               (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+               (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++
+                 body.assignedVars)) facts))
+             (filterArrAvoidsArrs
+               (arrayArgs.map Prod.fst ++ body.assignedArrs ++ outputs.map Prod.fst)
+               (filterArrAvoidsVars (resultId :: (scalarArgs.map Prod.fst ++
+                 body.assignedVars)) avail)) next)
+
+
+
+
+/-- The call-node body-preservation premise, discharged from a callee
+    certificate with width contracts, given typed/fact-valid copy-in. -/
+theorem callBodyPres_of_calleeCertificate {cert : ArrFunctionCertificate}
+    {widths : ArrWidthCtx} {body : ArrFlow} {scalarArgs : List (Nat × ArrExpr)}
+    {arrayArgs : List (Nat × Nat)} {facts : List ArrProp}
+    (hWidthsEq : widths = cert.widths.toCtx)
+    (hContracts : ArrAccepted.WidthContracts cert.widths.toCtx cert.accepted)
+    (hFlowEq : body = cert.flow)
+    (hScalarFit : ∀ st, (∀ f ∈ facts, f.Holds st) →
+      WellTypedArrState widths st →
+      ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ scalarArgs → ∀ bits,
+        widths.scalarBits id = some bits → e.fitsOn widths st bits)
+    (hArrayEq : ∀ (id src : Nat), (id, src) ∈ arrayArgs → ∀ bits,
+      widths.arrayBits id = some bits → widths.arrayBits src = some bits)
+    (hInputFacts : ∀ st, (∀ f ∈ facts, f.Holds st) →
+      ∀ f ∈ cert.facts, f.Holds (arrCallInputState scalarArgs arrayArgs st)) :
+    ∀ (fuel : Nat) (st st' : ArrState) (result : Option Nat),
+      (∀ f ∈ facts, f.Holds st) → WellTypedArrState widths st →
+      body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) =
+        some (st', result) → WellTypedArrState widths st' := by
+  subst hWidthsEq
+  intro fuel st st' result hv ht hr
+  have hInputTyped : WellTypedArrState cert.widths.toCtx
+      (arrCallInputState scalarArgs arrayArgs st) :=
+    arrCallInputState_preserves_wellTyped cert.widths.toCtx scalarArgs arrayArgs st ht
+      (fun id e hMem bits hW => hScalarFit st hv ht id e hMem bits hW) hArrayEq
+  rw [hFlowEq] at hr
+  exact ArrFlow.runAux_preserves_wellTyped_of_derivation cert.accepted hContracts
+    fuel _ st' result hInputTyped (hInputFacts st hv) hr
+
+/-- The call-node result-fit premise, discharged from a callee certificate
+    whose result slot carries the result value and whose postconditions
+    include the result-width bound. -/
+theorem callResultFit_of_calleeCertificate {cert : ArrFunctionCertificate}
+    {widths : ArrWidthCtx} {body : ArrFlow} {scalarArgs : List (Nat × ArrExpr)}
+    {arrayArgs : List (Nat × Nat)} {resultId : Nat} {facts : List ArrProp}
+    (hWidthsEq : widths = cert.widths.toCtx)
+    (hFlowEq : body = cert.flow)
+    (hReturns : ∀ (fuel : Nat) (st st' : ArrState) (r : Nat),
+      cert.flow.runAux fuel st = some (st', some r) → st'.1 cert.resultId = r)
+    (hResultWidth : ∀ bits, widths.scalarBits resultId = some bits →
+      widths.scalarBits cert.resultId = some bits)
+    (hResultPost : ∀ bits, widths.scalarBits cert.resultId = some bits →
+      ArrProp.lt (.var cert.resultId) (.const (2 ^ bits)) ∈ cert.postconditions)
+    (hInputFacts : ∀ st, (∀ f ∈ facts, f.Holds st) →
+      ∀ f ∈ cert.facts, f.Holds (arrCallInputState scalarArgs arrayArgs st)) :
+    ∀ (fuel : Nat) (st st' : ArrState) (result : Nat),
+      (∀ f ∈ facts, f.Holds st) →
+      body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) =
+        some (st', some result) →
+      ∀ bits, widths.scalarBits resultId = some bits →
+        fitsWidth bits result := by
+  subst hWidthsEq
+  intro fuel st st' result hv hr bits hWidth
+  rw [hFlowEq] at hr
+  have hResEq := hReturns fuel _ st' result hr
+  have hPost := cert.returnPosts fuel _ st' result (hInputFacts st hv) hr _
+    (hResultPost bits (hResultWidth bits hWidth))
+  simp only [ArrProp.Holds, ArrExpr.eval] at hPost
+  rw [hResEq] at hPost
+  exact hPost
+
+/-- Conversion: flow-level `FlowOKs` conditions (with two threaded fact
+    lists `facts₁ ⊆ facts` and `avail ⊆ facts`) produce width contracts
+    for any accepted derivation. Callee contracts for earlier
+    certificates are supplied by `hCertsOK`. -/
+theorem buildWidthMetadata {artifact : ArrWidthArtifact}
+    {certs : List ArrFunctionCertificate} {pnames : List String} {pwidths : List Nat}
+    (hCertsOK : ∀ c ∈ certs, ArrAccepted.WidthMetadata c.widths.toCtx c.accepted) :
+    ∀ {retEnsures : ArrExpr → List ArrProp} {facts : List ArrProp} {flow : ArrFlow}
+      {out : Option (List ArrProp)} (h : ArrAccepted retEnsures facts flow out)
+      (facts₁ avail : List ArrProp),
+      (∀ p ∈ facts₁, p ∈ facts) → (∀ p ∈ avail, p ∈ facts) →
+      FlowOKs artifact certs pnames pwidths retEnsures facts₁ avail flow →
+      ArrAccepted.WidthMetadata artifact.toCtx h := by
+  intro retEnsures facts flow out h
+  induction h with
+  | ret hRet =>
+    intro _ _ _ _ _
+    exact .ret hRet
+  | cont =>
+    intro _ _ _ _ _
+    exact .cont
+  | unreachable hRef =>
+    intro _ _ _ _ _
+    exact .unreachable hRef
+  | @bind facts id value next out hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hFitOK, hOKnext⟩ := hOK
+    obtain ⟨bits, hW, hOr⟩ := scalarFitOK_sound hFitOK
+    have hFit : ∃ bits, artifact.toCtx.scalarBits id = some bits ∧
+        (ArrProp.lt value (.const (2 ^ bits)) ∈ facts ∨
+          ∃ src, value = .var src ∧ artifact.toCtx.scalarBits src = some bits) :=
+      ⟨bits, hW, by
+        rcases hOr with hLt | hCopy
+        · exact Or.inl (hSubA _ hLt)
+        · exact Or.inr hCopy⟩
+    refine .bind hFit (ih _ _ ?_ ?_ hOKnext)
+    · intro p hp
+      cases List.mem_append.mp hp with
+      | inl hpEq => exact List.mem_append_left _ hpEq
+      | inr hpF => exact List.mem_append_right _ (filterArrAvoidsVars_subset hSub₁ p hpF)
+    · intro p hp
+      exact List.mem_append_right _ (filterArrAvoidsVars_subset hSubA p hp)
+  | @branch facts guard yes no hDec hYes hNo ihY ihN =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hOKY, hOKN⟩ := hOK
+    refine .branch (hDec := hDec)
+      (ihY _ _ (fun p hp => ?_) (fun p hp => List.mem_cons_of_mem _ (hSubA p hp)) hOKY)
+      (ihN _ _ (fun p hp => ?_) (fun p hp => List.mem_cons_of_mem _ (hSubA p hp)) hOKN)
+    · cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' => exact List.mem_cons_of_mem _ (hSub₁ p hp')
+    · cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' => exact List.mem_cons_of_mem _ (hSub₁ p hp')
+  | @ifJoin facts guard yes no next outY outN out hDec hYes hNo hNext ihY ihN ihNext =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hOKY, hOKN, hOKnext⟩ := hOK
+    have hFramed₁ : ∀ p ∈ filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+        (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) facts₁),
+        p ∈ joinArrFacts facts yes no outY outN :=
+      fun p hp => framed_subset_joinArrFacts hYes hNo p
+        (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub₁) p hp)
+    have hFramedA : ∀ p ∈ filterArrAvoidsArrs (yes.assignedArrs ++ no.assignedArrs)
+        (filterArrAvoidsVars (yes.assignedVars ++ no.assignedVars) avail),
+        p ∈ joinArrFacts facts yes no outY outN :=
+      fun p hp => framed_subset_joinArrFacts hYes hNo p
+        (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSubA) p hp)
+    refine .ifJoin (hDec := hDec)
+      (ihY _ _ (fun p hp => ?_) (fun p hp => List.mem_cons_of_mem _ (hSubA p hp)) hOKY)
+      (ihN _ _ (fun p hp => ?_) (fun p hp => List.mem_cons_of_mem _ (hSubA p hp)) hOKN)
+      (ihNext _ _ hFramed₁ hFramedA hOKnext)
+    · cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' => exact List.mem_cons_of_mem _ (hSub₁ p hp')
+    · cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' => exact List.mem_cons_of_mem _ (hSub₁ p hp')
+  | @obligations facts goals next out hGoals hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    refine .obligations (hGoals := hGoals) (ih _ _ ?_ ?_ hOK)
+    · intro p hp
+      cases List.mem_append.mp hp with
+      | inl hpG => exact List.mem_append_left _ hpG
+      | inr hpF => exact List.mem_append_right _ (hSub₁ p hpF)
+    · intro p hp
+      cases List.mem_append.mp hp with
+      | inl hpG => exact List.mem_append_left _ hpG
+      | inr hpA => exact List.mem_append_right _ (hSubA p hpA)
+  | @assert facts clauses next out hClauses hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    refine .assert (hGoals := hClauses) (ih _ _ ?_ ?_ hOK)
+    · intro p hp
+      cases List.mem_append.mp hp with
+      | inl hpC => exact List.mem_append_left _ hpC
+      | inr hpF => exact List.mem_append_right _ (hSub₁ p hpF)
+    · intro p hp
+      exact List.mem_append_right _ (hSubA p hp)
+  | @arrayInit facts arrId elems next out hAv hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hFitOK, hOKnext⟩ := hOK
+    obtain ⟨bits, hW, hAll⟩ := arrayInitFitOK_sound hFitOK
+    have hFits : ∃ bits, artifact.toCtx.arrayBits arrId = some bits ∧
+        ∀ e ∈ elems,
+          (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+            ∃ src, e = .var src ∧ artifact.toCtx.scalarBits src = some bits) :=
+      ⟨bits, hW, fun e he => by
+        rcases hAll e he with hLt | hCopy
+        · exact Or.inl (hSubA _ hLt)
+        · exact Or.inr hCopy⟩
+    refine .arrayInit (hAv := hAv) hFits (ih _ _ ?_ ?_ hOKnext)
+    · intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' =>
+        cases List.mem_append.mp hp' with
+        | inl hpE => exact List.mem_cons_of_mem _ (List.mem_append_left _ hpE)
+        | inr hpF =>
+          exact List.mem_cons_of_mem _ (List.mem_append_right _
+            (filterArrAvoidsArrs_subset hSub₁ p hpF))
+    · intro p hp
+      exact List.mem_cons_of_mem _ (List.mem_append_right _
+        (filterArrAvoidsArrs_subset hSubA p hp))
+  | @arrayRead facts dstId arrId idx next out hBound hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hW, hOKnext⟩ := hOK
+    refine .arrayRead (hBound := hBound) (readWidthsOK_sound hW) (ih _ _ ?_ ?_ hOKnext)
+    · intro p hp
+      cases List.mem_append.mp hp with
+      | inl hpEq => exact List.mem_append_left _ hpEq
+      | inr hpF =>
+        exact List.mem_append_right _ (filterArrAvoidsVars_subset
+          (fun q hq => by
+            cases List.mem_cons.mp hq with
+            | inl hEq => subst hEq; exact List.mem_cons_self
+            | inr hq' => exact List.mem_cons_of_mem _ (hSub₁ q hq')) p hpF)
+    · intro p hp
+      exact List.mem_append_right _ (filterArrAvoidsVars_subset
+        (fun q hq => List.mem_cons_of_mem _ (hSubA q hq)) p hp)
+  | @arrayWrite facts dst src idx value next out hNe hAvIdx hAvVal hBound hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hW, hFitOK, hOKnext⟩ := hOK
+    obtain ⟨bits, hW2, hOr⟩ := arrayWriteFitOK_sound hFitOK
+    have hFit : ∃ bits, artifact.toCtx.arrayBits dst = some bits ∧
+        (ArrProp.lt value (.const (2 ^ bits)) ∈ facts ∨
+          ∃ srcId, value = .var srcId ∧
+            artifact.toCtx.scalarBits srcId = some bits) :=
+      ⟨bits, hW2, by
+        rcases hOr with hLt | hCopy
+        · exact Or.inl (hSubA _ hLt)
+        · exact Or.inr hCopy⟩
+    refine .arrayWrite (hNe := hNe) (hAvIdx := hAvIdx) (hAvVal := hAvVal)
+      (hBound := hBound) (arrayWidthsOK_sound hW) hFit (ih _ _ ?_ ?_ hOKnext)
+    · intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp1 =>
+        cases List.mem_cons.mp hp1 with
+        | inl hEq => subst hEq; exact List.mem_cons_of_mem _ (List.mem_cons_self)
+        | inr hpF =>
+          exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+            (List.mem_append_right _
+              (filterArrAvoidsArrs_subset
+                (fun q hq => by
+                  cases List.mem_cons.mp hq with
+                  | inl hEq => subst hEq; exact List.mem_cons_self
+                  | inr hq' => exact List.mem_cons_of_mem _ (hSub₁ q hq')) p hpF)))
+    · intro p hp
+      exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+        (List.mem_append_right _
+          (filterArrAvoidsArrs_subset
+            (fun q hq => List.mem_cons_of_mem _ (hSubA q hq)) p hp)))
+  | @arraySwap facts dst src i j next out hNe hAvI hAvJ hBoundI hBoundJ hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hW, hOKnext⟩ := hOK
+    refine .arraySwap (hNe := hNe) (hAvI := hAvI) (hAvJ := hAvJ)
+      (hBoundI := hBoundI) (hBoundJ := hBoundJ) (arrayWidthsOK_sound hW)
+      (ih _ _ ?_ ?_ hOKnext)
+    · intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp1 =>
+        cases List.mem_cons.mp hp1 with
+        | inl hEq => subst hEq; exact List.mem_cons_of_mem _ (List.mem_cons_self)
+        | inr hp2 =>
+          cases List.mem_cons.mp hp2 with
+          | inl hEq => subst hEq; exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self))
+          | inr hp3 =>
+            cases List.mem_cons.mp hp3 with
+            | inl hEq => subst hEq; exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self)))
+            | inr hpF =>
+              exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+                (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+                  (List.mem_append_right _ (filterArrAvoidsArrs_subset
+                    (fun q hq => by
+                        cases List.mem_cons.mp hq with
+                        | inl hEq => subst hEq; exact List.mem_cons_self
+                        | inr hq1 =>
+                          cases List.mem_cons.mp hq1 with
+                          | inl hEq => subst hEq; exact List.mem_cons_of_mem _ List.mem_cons_self
+                          | inr hq2 => exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (hSub₁ q hq2))) p hpF)))))
+    · intro p hp
+      exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+        (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+          (List.mem_append_right _ (filterArrAvoidsArrs_subset
+            (fun q hq => List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+              (hSubA q hq))) p hp)))))
+  | @arrayCopy facts dst src next out hNe hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hW, hOKnext⟩ := hOK
+    refine .arrayCopy (hNe := hNe) (arrayWidthsOK_sound hW) (ih _ _ ?_ ?_ hOKnext)
+    · intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp1 =>
+        cases List.mem_cons.mp hp1 with
+        | inl hEq => subst hEq; exact List.mem_cons_of_mem _ (List.mem_cons_self)
+        | inr hp2 =>
+          cases List.mem_append.mp hp2 with
+          | inl hpM =>
+            obtain ⟨orig, horig, rfl⟩ := List.mem_map.mp hpM
+            exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+              (List.mem_append_left _ (List.mem_map.mpr
+                ⟨orig, filterArrAvoidsArrs_subset hSub₁ orig horig, rfl⟩)))
+          | inr hpF =>
+            exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+              (List.mem_append_right _ (filterArrAvoidsArrs_subset hSub₁ p hpF)))
+    · intro p hp
+      exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+        (List.mem_append_right _ (filterArrAvoidsArrs_subset hSubA p hp)))
+  | @call facts callee scalarArgs arrayArgs resultId outputs pres posts body next out hCall hNext ih =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    cases hFind : certs.find? (fun c => c.name == callee &&
+        c.widths.scalarEntries == artifact.scalarEntries &&
+        c.widths.arrayEntries == artifact.arrayEntries) with
+    | none =>
+      simp only [FlowOKs, hFind] at hOK
+    | some cert =>
+      have hFindP := List.find?_some hFind
+      simp only [Bool.and_eq_true, beq_iff_eq] at hFindP
+      have hScalarEntriesEq : cert.widths.scalarEntries = artifact.scalarEntries :=
+        hFindP.1.2
+      have hArrayEntriesEq : cert.widths.arrayEntries = artifact.arrayEntries :=
+        hFindP.2
+      have hWidthsEq : artifact.toCtx = cert.widths.toCtx :=
+        (ArrWidthArtifact.toCtx_eq_of_entries_eq hScalarEntriesEq hArrayEntriesEq).symm
+      have hCertMem : cert ∈ certs := List.mem_of_find?_eq_some hFind
+      simp only [FlowOKs, hFind] at hOK
+      obtain ⟨hShapeOK, hScalarOK, hArrOK, hOutOK, hResW, hResPost, hOKnext⟩ := hOK
+      have hShape' := hShapeOK
+      simp only [callShapeOK, Bool.and_eq_true, beq_iff_eq] at hShape'
+      have hFlowEq : body = cert.flow :=
+        hShape'.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.symm
+      have hReturns : cert.flow.returnsThroughVar cert.resultId = true :=
+        hShape'.1.1.1.1.1.1.1.1.1.1.1.1.1.2
+      have hPreEq : pres = instantiateArrCallFacts scalarArgs arrayArgs cert.facts :=
+        hShape'.1.1.1.1.1.1.1.1.1.1.1.1.2
+      have hPreSafe : arrCallPreSubstSafe scalarArgs arrayArgs cert.facts = true :=
+        hShape'.1.1.1.1.1.1.1.1.1.1.2
+      have hPreFrame : arrCallPreFrameSafe scalarArgs arrayArgs pres = true :=
+        hShape'.1.1.1.1.1.1.1.1.1.2
+      have hArgsSafe : arrCallArgsSafe scalarArgs arrayArgs = true :=
+        hShape'.1.1.1.1.1.1.1.1.2
+      have hPre : pres.all (proveArrPoint facts₁) = true := hShape'.2
+      have hInputFacts := callInputState_facts_of_shape (cert := cert)
+        hSub₁ hPreEq hPreSafe hPreFrame hArgsSafe hPre
+      have hScalarMetaP : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ scalarArgs → ∀ bits,
+          artifact.toCtx.scalarBits id = some bits →
+          (ArrProp.lt e (.const (2 ^ bits)) ∈ facts ∨
+            ∃ src, e = .var src ∧ artifact.toCtx.scalarBits src = some bits) := by
+        intro id e hMem bits hW
+        rcases listScalarFitOK_sound hScalarOK id e hMem bits hW with hLt | hCopy
+        · exact Or.inl (hSubA _ hLt)
+        · exact Or.inr hCopy
+      have hBodyPresP : ∀ (fuel : Nat) (st st' : ArrState) (result : Option Nat),
+          (∀ f ∈ facts, f.Holds st) → WellTypedArrState artifact.toCtx st →
+          body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) =
+            some (st', result) → WellTypedArrState artifact.toCtx st' :=
+        callBodyPres_of_calleeCertificate hWidthsEq
+          (ArrAccepted.WidthContracts.of_metadata (hCertsOK cert hCertMem)) hFlowEq
+          (fun st hv ht id e hMem bits hW => by
+            rcases listScalarFitOK_sound hScalarOK id e hMem bits hW with
+              hLt | ⟨src, rfl, hSrcW⟩
+            · exact hv _ (hSubA _ hLt)
+            · exact ht.1 src bits hSrcW)
+          (arrayEqOK_sound hArrOK) hInputFacts
+      have hResEq : artifact.toCtx.scalarBits resultId =
+          artifact.toCtx.scalarBits cert.resultId := beq_iff_eq.mp hResW
+      have hResultFitP : ∀ (fuel : Nat) (st st' : ArrState) (result : Nat),
+          (∀ f ∈ facts, f.Holds st) →
+          body.runAux fuel (arrCallInputState scalarArgs arrayArgs st) =
+            some (st', some result) →
+          ∀ bits, artifact.toCtx.scalarBits resultId = some bits →
+            fitsWidth bits result :=
+        callResultFit_of_calleeCertificate hWidthsEq hFlowEq
+          (fun fuel st st' r hr =>
+            ArrFlow.runAux_return_through_var cert.resultId hReturns fuel st st' r hr)
+          (fun bits hW => by rw [← hResEq]; exact hW)
+          (fun bits hW => by
+            cases hResBits : artifact.toCtx.scalarBits cert.resultId with
+            | none => simp [hResBits] at hW
+            | some rb =>
+              have hBits : bits = rb :=
+                (Option.some.inj (hResBits.symm.trans hW)).symm
+              subst bits
+              rw [hResBits] at hResPost
+              exact hResPost)
+          hInputFacts
+      refine .call (hCall := hCall) (hNext := hNext) hScalarMetaP
+        (arrayEqOK_sound hArrOK) (arrayEqOK_sound hOutOK) hBodyPresP hResultFitP
+        (ih _ _ ?_ ?_ hOKnext)
+      · intro p hp
+        cases List.mem_append.mp hp with
+        | inl hpP => exact List.mem_append_left _ hpP
+        | inr hpF =>
+          exact List.mem_append_right _
+            (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub₁) p hpF)
+      · intro p hp
+        exact List.mem_append_right _
+          (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSubA) p hp)
+  | @whileLoop facts guard invs measure body updates arrUpdates next outBody out hDec hMeasV hMeasA hSafe hInit hBody hPres hNext ihB ihNext =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hScalarOK, hArrOK, hOKbody, hOKnext⟩ := hOK
+    have hSubBody : ∀ p ∈ (guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts₁)),
+        p ∈ (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) := by
+      intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' =>
+        cases List.mem_append.mp hp' with
+        | inl hpI => exact List.mem_cons_of_mem _ (List.mem_append_left _ hpI)
+        | inr hpF =>
+          exact List.mem_cons_of_mem _ (List.mem_append_right _
+            (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub₁) p hpF))
+    have hSubBodyA : ∀ p ∈ filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+        (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail),
+        p ∈ (guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) :=
+      fun p hp => List.mem_cons_of_mem _ (List.mem_append_right _
+        (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSubA) p hp))
+    have hScalarMetaP : ∀ (id : Nat) (e : ArrExpr), (id, e) ∈ updates → ∀ bits,
+          artifact.toCtx.scalarBits id = some bits →
+          (∃ src, e = .var src ∧ artifact.toCtx.scalarBits src = some bits) ∨
+            ∀ outB, outBody = some outB →
+              ArrProp.lt e (.const (2 ^ bits)) ∈ outB := by
+      intro id e hMem bits hW
+      rcases loopScalarFitOK_sound hScalarOK id e hMem bits hW with
+        ⟨outB, hOutB, hLt⟩ | hCopy
+      · refine Or.inr (fun outB' hOB => ?_)
+        have hOutEq : outB = threadAvail
+            (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+              (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail)) body :=
+          (Option.some.inj hOutB).symm
+        subst hOutEq
+        exact threadAvail_subset_out hBody hOB _ hSubBodyA _ hLt
+      · exact Or.inl hCopy
+    have hSubNext₁ : ∀ p ∈ (.not guard :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts₁)),
+        p ∈ (.not guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) := by
+      intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' =>
+        cases List.mem_append.mp hp' with
+        | inl hpI => exact List.mem_cons_of_mem _ (List.mem_append_left _ hpI)
+        | inr hpF =>
+          exact List.mem_cons_of_mem _ (List.mem_append_right _
+            (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub₁) p hpF))
+    have hSubNextA : ∀ p ∈ filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+        (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) avail),
+        p ∈ (.not guard :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (body.assignedVars ++ updates.map Prod.fst) facts)) :=
+      fun p hp => List.mem_cons_of_mem _ (List.mem_append_right _
+        (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSubA) p hp))
+    exact .whileLoop (hDec := hDec) (hMeasV := hMeasV) (hMeasA := hMeasA)
+      (hSafe := hSafe) (hInit := hInit) (hBody := hBody) (hPres := hPres)
+      (hNext := hNext) hScalarMetaP (arrayEqOK_sound hArrOK)
+      (ihB _ _ hSubBody hSubBodyA hOKbody) (ihNext _ _ hSubNext₁ hSubNextA hOKnext)
+  | @forRange facts idx lo hi invs body updates arrUpdates next outBody out hIdxNotInBody hIdxNotInUpd hLoAvVars hHiAvVars hLoAvArrs hHiAvArrs hSafeInvs hEntry hInit hBody hPres hNext ihB ihNext =>
+    intro facts₁ avail hSub₁ hSubA hOK
+    obtain ⟨hIdxOK, hScalarOK, hArrOK, hOKbody, hOKnext⟩ := hOK
+    have hSubBody : ∀ p ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts₁)),
+        p ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)) := by
+      intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp1 =>
+        cases List.mem_cons.mp hp1 with
+        | inl hEq => subst hEq; exact List.mem_cons_of_mem _ List.mem_cons_self
+        | inr hp' =>
+          cases List.mem_append.mp hp' with
+          | inl hpI => exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+              (List.mem_append_left _ hpI))
+          | inr hpF =>
+            exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+              (List.mem_append_right _
+                (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub₁) p hpF)))
+    have hSubBodyA : ∀ p ∈ filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+        (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail),
+        p ∈ (.le lo (.var idx) :: .lt (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)) :=
+      fun p hp => List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+        (List.mem_append_right _
+          (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSubA) p hp)))
+    have hIdxMetaP : ∀ bits, artifact.toCtx.scalarBits idx = some bits →
+        (ArrProp.lt lo (.const (2 ^ bits)) ∈ facts ∨
+          ∃ src, lo = .var src ∧ artifact.toCtx.scalarBits src = some bits) := by
+      intro bits hW
+      rcases idxFitOK_sound hIdxOK bits hW with hLt | hCopy
+      · exact Or.inl (hSubA _ hLt)
+      · exact Or.inr hCopy
+    have hScalarMetaP : ∀ (id : Nat) (e : ArrExpr),
+          (id, e) ∈ ((idx, .add (.var idx) (.const 1)) :: updates) → ∀ bits,
+          artifact.toCtx.scalarBits id = some bits →
+          (∃ src, e = .var src ∧ artifact.toCtx.scalarBits src = some bits) ∨
+            ∀ outB, outBody = some outB →
+              ArrProp.lt e (.const (2 ^ bits)) ∈ outB := by
+      intro id e hMem bits hW
+      rcases loopScalarFitOK_sound hScalarOK id e hMem bits hW with
+        ⟨outB, hOutB, hLt⟩ | hCopy
+      · refine Or.inr (fun outB' hOB => ?_)
+        have hOutEq : outB = threadAvail
+            (filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+              (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail)) body :=
+          (Option.some.inj hOutB).symm
+        subst hOutEq
+        exact threadAvail_subset_out hBody hOB _ hSubBodyA _ hLt
+      · exact Or.inl hCopy
+    have hSubNext₁ : ∀ p ∈ (.eq (.var idx) hi :: invs ++
+        filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+          (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts₁)),
+        p ∈ (.eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)) := by
+      intro p hp
+      cases List.mem_cons.mp hp with
+      | inl hEq => subst hEq; exact List.mem_cons_self
+      | inr hp' =>
+        cases List.mem_append.mp hp' with
+        | inl hpI => exact List.mem_cons_of_mem _ (List.mem_append_left _ hpI)
+        | inr hpF =>
+          exact List.mem_cons_of_mem _ (List.mem_append_right _
+            (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSub₁) p hpF))
+    have hSubNextA : ∀ p ∈ filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+        (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) avail),
+        p ∈ (.eq (.var idx) hi :: invs ++
+          filterArrAvoidsArrs (body.assignedArrs ++ arrUpdates.map Prod.fst)
+            (filterArrAvoidsVars (idx :: (body.assignedVars ++ updates.map Prod.fst)) facts)) :=
+      fun p hp => List.mem_cons_of_mem _ (List.mem_append_right _
+        (filterArrAvoidsArrs_subset (filterArrAvoidsVars_subset hSubA) p hp))
+    exact .forRange (hIdxNotInBody := hIdxNotInBody) (hIdxNotInUpd := hIdxNotInUpd)
+      (hLoAvVars := hLoAvVars) (hHiAvVars := hHiAvVars) (hLoAvArrs := hLoAvArrs)
+      (hHiAvArrs := hHiAvArrs) (hSafeInvs := hSafeInvs) (hEntry := hEntry)
+      (hInit := hInit) (hBody := hBody) (hPres := hPres) (hNext := hNext)
+      hIdxMetaP hScalarMetaP (arrayEqOK_sound hArrOK)
+      (ihB _ _ hSubBody hSubBodyA hOKbody) (ihNext _ _ hSubNext₁ hSubNextA hOKnext)
 
 theorem ArrAccepted.bounds_and_asserts_safe
     {retEnsures : ArrExpr → List ArrProp} {facts : List ArrProp} {flow : ArrFlow}

@@ -20,6 +20,7 @@ pub const ModuleSliceInfo = types.ModuleSliceInfo;
 pub const SemaDiagnostic = types.SemaDiagnostic;
 pub const FnTy = types.FnTy;
 pub const Ty = types.Ty;
+pub const PoolOperation = types.PoolOperation;
 pub const CheckedField = types.CheckedField;
 pub const CheckedRecord = types.CheckedRecord;
 pub const CheckedADTVariant = types.CheckedADTVariant;
@@ -281,6 +282,8 @@ pub fn analyzeWithModulesManifestAndRust(
         .use_bind_lambdas = az.use_bind_lambdas,
         .use_result_types = az.use_result_types,
         .std_intrinsic_calls = az.std_intrinsic_calls,
+        .pool_intrinsic_calls = az.pool_intrinsic_calls,
+        .pool_projections = az.pool_projections,
         .inlined_rust_cbs = inlined_cbs,
         .utf8_rust_strs = utf8_strs,
     };

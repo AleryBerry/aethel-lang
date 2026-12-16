@@ -20,3 +20,7 @@ Current Lean definitions and proofs are written for Aethel. No upstream formaliz
 - Rust at `c884ecfbabb04b04fa5054dafc67ec258ecde745`, https://github.com/rust-lang/rust . Inspected `compiler/rustc_borrowck/src/places_conflict.rs`, `compiler/rustc_next_trait_solver/src/coherence.rs`, `compiler/rustc_trait_selection/src/traits/coherence.rs`, `compiler/rustc_hir_analysis/src/coherence/orphan.rs`, `compiler/rustc_abi/src/lib.rs`, `compiler/rustc_middle/src/ty/vtable.rs`, and `library/core/src/slice/raw.rs`. A separate host probe used rustc 1.88.0 and Zig 0.17.0 to sort a Zig-owned scalar buffer in place through a static Rust C-ABI adapter.
 
 The segmented AoSoA experiment also references `compiler/rustc_arena/src/lib.rs` at the same pinned Rust revision `c884ecfbabb04b04fa5054dafc67ec258ecde745`.
+
+## Deterministic arithmetic
+
+- [SG Physics 2D](https://gitlab.com/snopek-games/sg-physics-2d) at `d9eb39dda41092deb25eda06dd0309c0d71413e0`. The internal fixed number representation and simulation smoke test inspired the replay experiment in `fix64/`. Aethel uses 32 fractional bits, widened intermediates and explicit errors. SG raw values are incompatible.

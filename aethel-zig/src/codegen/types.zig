@@ -109,6 +109,11 @@ pub fn emitTy(self: *Emitter, ty: *const sema.Ty) Io.Writer.Error!void {
             try self.emitTy(v.elem_ty);
             try self.w.writeByte(')');
         },
+        .pool => |p| {
+            try self.w.writeAll("AethelPool.Pool(");
+            try self.emitTy(p.elem_ty);
+            try self.w.writeByte(')');
+        },
         .map => |m| {
             try self.w.writeAll(if (m.key_dictionary.len == 0) "AethelMap(" else "AethelMapWith(");
             try self.emitTy(m.key_ty);
@@ -170,6 +175,12 @@ pub fn emitTy(self: *Emitter, ty: *const sema.Ty) Io.Writer.Error!void {
             }
         },
         .option => |inner| {
+            if (isOptionalIdentity(ty)) {
+                try self.w.writeAll("AethelPool.OptionalIdentity(");
+                try self.emitTy(inner.hkt_app.arg);
+                try self.w.writeByte(')');
+                return;
+            }
             try self.w.writeByte('?');
             try self.emitTy(inner);
         },
@@ -207,7 +218,11 @@ pub fn emitTy(self: *Emitter, ty: *const sema.Ty) Io.Writer.Error!void {
             }
         },
         .hkt_app => |ha| {
-            try self.w.print("__F_{s}(", .{ha.ctor});
+            if (std.mem.eql(u8, ha.ctor, "AethelIdentity")) {
+                try self.w.writeAll("AethelPool.Identity(");
+            } else {
+                try self.w.print("__F_{s}(", .{ha.ctor});
+            }
             try self.emitTy(ha.arg);
             try self.w.writeByte(')');
         },
@@ -997,3 +1012,9 @@ pub fn emitADTConstruct(self: *Emitter, aidx: usize, vidx: usize, args: []const 
     try self.w.writeAll(" }");
 }
 
+
+pub fn isOptionalIdentity(maybe_ty: ?*const sema.Ty) bool {
+    const ty = maybe_ty orelse return false;
+    return ty.* == .option and ty.option.* == .hkt_app and
+        std.mem.eql(u8, ty.option.hkt_app.ctor, "AethelIdentity");
+}

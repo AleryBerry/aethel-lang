@@ -1,4 +1,5 @@
 import Aethel.Laws.PointFlow
+import Aethel.Laws.DomainVerify
 
 namespace Aethel.PointPackage
 
@@ -120,9 +121,23 @@ private def parseArguments (locals : List Parameter) (parameters : List Paramete
 private def withObligations (goals : List LawProp) (next : Flow) : Flow :=
   if goals.isEmpty then next else .obligations goals next
 
+private def parseWidthExt (ty : String) : Except String Width :=
+  match ty with
+  | "f32" => .ok .f32
+  | "f64" => .ok .f64
+  | _ => parseWidth ty
+
+private def splitAsCast? (tokens : List String) : Option (List String × String) :=
+  let len := tokens.length
+  if len ≥ 3 && tokens[len - 2]? == some "as" then
+    match tokens[len - 1]? with
+    | some ty => some (tokens.take (len - 2), ty)
+    | none => none
+  else none
+
 private def initializerStart : List String → Except String (Option Width × List String)
   | ":" :: ty :: "=" :: tail => do
-    return (some (← parseWidth ty), tail)
+    return (some (← parseWidthExt ty), tail)
   | "=" :: tail => .ok (none, tail)
   | _ => .error "expected scalar let initializer"
 
@@ -218,20 +233,35 @@ private partial def operandLifted (helpers : List Helper) (sigs : List VerifiedS
           prefixFn (withObligations decObls (.callBind callSlot name argExprs rest))
         return (.local callSlot, curSlot + 1, callPrefix)
   | _ => pure ()
+  if let some (lhsTokens, dstTy) := splitAsCast? tokens then
+    let dstWidth ← parseWidthExt dstTy
+    unless dstWidth == width do
+      throw s!"cast target width mismatch: expected u{width.bits}, got {dstTy}"
+    let srcWidth ← match splitAsCast? lhsTokens with
+      | some (_, innerTy) => parseWidthExt innerTy
+      | none => comparisonWidth locals lhsTokens
+    let (lhsVal, slotAfter, lhsPref) ← operandLifted helpers sigs selfArity locals srcWidth nextSlot lhsTokens
+    let castSlot := slotAfter
+    let castPrefix : Flow → Flow := fun rest =>
+      lhsPref (withObligations lhsVal.obligations (.castWidth castSlot srcWidth dstWidth lhsVal.symbolic rest))
+    return (.local castSlot, slotAfter + 1, castPrefix)
   let val ← operand helpers locals width tokens
   return (val, nextSlot, id)
 
 private def inferredWidth (helpers : List Helper) (sigs : List VerifiedSig) (locals : List Parameter)
     (expression : List String) : Except String Width :=
-  match expression with
-  | name :: "(" :: _ =>
-    match helpers.find? (·.name == name) with
-    | some helper => .ok helper.width
-    | none =>
-      match sigs.find? (·.name == name) with
-      | some sig => .ok sig.resultWidth
-      | none => comparisonWidth locals expression
-  | _ => comparisonWidth locals expression
+  if let some (_, dstTy) := splitAsCast? expression then
+    parseWidthExt dstTy
+  else
+    match expression with
+    | name :: "(" :: _ =>
+      match helpers.find? (·.name == name) with
+      | some helper => .ok helper.width
+      | none =>
+        match sigs.find? (·.name == name) with
+        | some sig => .ok sig.resultWidth
+        | none => comparisonWidth locals expression
+    | _ => comparisonWidth locals expression
 
 private def findBraceBlock (fuel : Nat) (depth : Nat) :
     List String → Option (List String × List String)
@@ -287,11 +317,12 @@ private def splitFunctions : Nat → List Helper → List String → Except Stri
 private def Flow.hasCont : Flow → Bool
   | .ret _ | .unreachable _ => false
   | .cont => true
-  | .bind _ _ next | .callBind _ _ _ next | .obligations _ next | .assertion _ _ next | .application _ _ _ _ next =>
+  | .bind _ _ next | .castWidth _ _ _ _ next | .floatBin _ _ _ _ _ next
+  | .callBind _ _ _ next | .obligations _ next | .assertion _ _ next | .application _ _ _ _ next =>
     next.hasCont
   | .branch _ yes no => yes.hasCont || no.hasCont
   | .ifJoin _ yes no next => (yes.hasCont || no.hasCont) && next.hasCont
-  | .whileLoop _ _ _ _ _ _ next | .forRange _ _ _ _ _ _ _ next => next.hasCont
+  | .whileLoop _ _ _ _ _ _ next | .whileUnmeasured _ _ _ _ _ next | .forRange _ _ _ _ _ _ _ next => next.hasCont
 
 private def Flow.appendCont (flow suffix : Flow) : Flow :=
   match flow with
@@ -299,10 +330,13 @@ private def Flow.appendCont (flow suffix : Flow) : Flow :=
   | .ret v => .ret v
   | .unreachable l => .unreachable l
   | .bind id v next => .bind id v (next.appendCont suffix)
+  | .castWidth id src dst v next => .castWidth id src dst v (next.appendCont suffix)
+  | .floatBin id k op l r next => .floatBin id k op l r (next.appendCont suffix)
   | .callBind id callee args next => .callBind id callee args (next.appendCont suffix)
   | .branch g y n => .branch g (y.appendCont suffix) (n.appendCont suffix)
   | .ifJoin g y n next => .ifJoin g y n (next.appendCont suffix)
   | .whileLoop g m inv meas b upds next => .whileLoop g m inv meas b upds (next.appendCont suffix)
+  | .whileUnmeasured g m inv b upds next => .whileUnmeasured g m inv b upds (next.appendCont suffix)
   | .forRange idx lo hi m inv b upds next => .forRange idx lo hi m inv b upds (next.appendCont suffix)
   | .obligations gs next => .obligations gs (next.appendCont suffix)
   | .assertion ls cs next => .assertion ls cs (next.appendCont suffix)
@@ -391,20 +425,19 @@ mutual
       (noFlow : Flow) (noLocals : List LocalBinding) (nextSlot : Nat)
       (after : List String) : Except String (Flow × List LocalBinding × Nat × List String) := do
     let tail := if after.head? == some ";" then after.drop 1 else after
-    if tail.isEmpty then
+    -- A terminal conditional can still continue at a loop back edge.
+    -- Only returning branches may discard their outgoing slots.
+    match yesFlow.hasCont, noFlow.hasCont with
+    | true, true =>
+      let (yf, nf, mergedLocals, slotAfter) :=
+        mergeMutables baseLocals yesLocals noLocals nextSlot yesFlow noFlow
+      return (withObligations condObls (.ifJoin guard yf nf .cont), mergedLocals, slotAfter, tail)
+    | true, false =>
+      return (withObligations condObls (.ifJoin guard yesFlow noFlow .cont), yesLocals, nextSlot, tail)
+    | false, true =>
+      return (withObligations condObls (.ifJoin guard yesFlow noFlow .cont), noLocals, nextSlot, tail)
+    | false, false =>
       return (withObligations condObls (.branch guard yesFlow noFlow), baseLocals, nextSlot, [])
-    else
-      match yesFlow.hasCont, noFlow.hasCont with
-      | true, true =>
-        let (yf, nf, mergedLocals, slotAfter) :=
-          mergeMutables baseLocals yesLocals noLocals nextSlot yesFlow noFlow
-        return (withObligations condObls (.ifJoin guard yf nf .cont), mergedLocals, slotAfter, tail)
-      | true, false =>
-        return (withObligations condObls (.ifJoin guard yesFlow noFlow .cont), yesLocals, nextSlot, tail)
-      | false, true =>
-        return (withObligations condObls (.ifJoin guard yesFlow noFlow .cont), noLocals, nextSlot, tail)
-      | false, false =>
-        return (withObligations condObls (.branch guard yesFlow noFlow), baseLocals, nextSlot, [])
 
   private partial def parseBlock (package : CheckedSnapshot) (caller : String) (result : Width)
       (records : List RecordType) (helpers : List Helper) (sigs : List VerifiedSig) (selfArity : Nat) :
@@ -439,7 +472,6 @@ mutual
           measureOpt := some decOp.symbolic
           afterCond := decRest.dropWhile (fun t => t != "invariant" && t != "{")
         | _ => throw "expected invariant or decreases clause in while loop"
-      let some measure := measureOpt | throw "while loop requires a decreases measure"
       let "{" :: afterOpen := afterCond | throw "expected '{' after while header"
       let some (bodyTokens, tail) := findBraceBlock (afterOpen.length + 1) 0 afterOpen |
         throw "unterminated while loop body"
@@ -449,7 +481,11 @@ mutual
       let modified := (updates.map Prod.fst ++ bodyFlow.assignedVars).eraseDups
       let (nextFlow, finalLocals, finalSlot) ←
         parseBlock package caller result records helpers sigs selfArity fuel locals slotAfterBody tail
-      return (withObligations condObls (.whileLoop guard modified invariants measure bodyFlow updates nextFlow), finalLocals, finalSlot)
+      match measureOpt with
+      | some measure =>
+        return (withObligations condObls (.whileLoop guard modified invariants measure bodyFlow updates nextFlow), finalLocals, finalSlot)
+      | none =>
+        return (withObligations condObls (.whileUnmeasured guard modified invariants bodyFlow updates nextFlow), finalLocals, finalSlot)
     | fuel + 1, locals, nextSlot, "for" :: idxName :: "in" :: rest => do
       let rangeTokens := rest.takeWhile (fun t => t != "invariant" && t != "{")
       let mut afterRange := rest.dropWhile (fun t => t != "invariant" && t != "{")
@@ -516,15 +552,28 @@ mutual
         return (flow, finalLocals, finalSlot)
       | _, _ =>
         let params := toParseParameters locals nextSlot
-        let width ← match annotation with
-          | some width => pure width
-          | none => inferredWidth helpers sigs params expression
-        let (value, slotAfterCall, prefixFn) ← operandLifted helpers sigs selfArity params width nextSlot expression
-        let slot := slotAfterCall
-        let nextLocals := locals ++ [⟨name, width, slot, slot, mutable, none⟩]
-        let (restFlow, finalLocals, finalSlot) ←
-          parseBlock package caller result records helpers sigs selfArity fuel nextLocals (slotAfterCall + 1) tail
-        return (prefixFn (withObligations value.obligations (.bind slot value.symbolic restFlow)), finalLocals, finalSlot)
+        if let some (lhsTokens, dstTy) := splitAsCast? expression then
+          let dstWidth ← parseWidthExt dstTy
+          if let some ann := annotation then
+            unless ann == dstWidth do
+              throw s!"cast target width mismatch: expected u{ann.bits}, got {dstTy}"
+          let srcWidth ← inferredWidth helpers sigs params lhsTokens
+          let (lhsVal, slotAfter, lhsPref) ← operandLifted helpers sigs selfArity params srcWidth nextSlot lhsTokens
+          let slot := slotAfter
+          let nextLocals := locals ++ [⟨name, dstWidth, slot, slot, mutable, none⟩]
+          let (restFlow, finalLocals, finalSlot) ←
+            parseBlock package caller result records helpers sigs selfArity fuel nextLocals (slot + 1) tail
+          return (lhsPref (withObligations lhsVal.obligations (.castWidth slot srcWidth dstWidth lhsVal.symbolic restFlow)), finalLocals, finalSlot)
+        else
+          let width ← match annotation with
+            | some width => pure width
+            | none => inferredWidth helpers sigs params expression
+          let (value, slotAfterCall, prefixFn) ← operandLifted helpers sigs selfArity params width nextSlot expression
+          let slot := slotAfterCall
+          let nextLocals := locals ++ [⟨name, width, slot, slot, mutable, none⟩]
+          let (restFlow, finalLocals, finalSlot) ←
+            parseBlock package caller result records helpers sigs selfArity fuel nextLocals (slotAfterCall + 1) tail
+          return (prefixFn (withObligations value.obligations (.bind slot value.symbolic restFlow)), finalLocals, finalSlot)
     | fuel + 1, locals, nextSlot, "assert" :: "{" :: rest => do
       let some (clauses, tail) := findBraceBlock (rest.length + 1) 0 rest |
         throw "unterminated assertion"
@@ -535,9 +584,12 @@ mutual
       let (qualifier, name) ← splitName (rest.takeWhile (· != "("))
       let "(" :: operands := rest.dropWhile (· != "(") | throw "expected law argument list"
       let ")" :: tail := operands.dropWhile (· != ")") | throw "unterminated law argument list"
-      let law ← package.checkLaw caller qualifier name
+      -- Parsing needs the signature even when the declaration is itself an
+      -- open companion goal. Admission checks its proof at the application.
+      let source ← package.resolveLaw caller qualifier name
+      let law ← source.elaborateWithRecords (← package.visibleRecordTypes source.moduleKey)
       let rawArgs := expandRecordApplyArgs locals records (operands.takeWhile (· != ")"))
-      let args ← parseArguments (toParseParameters locals nextSlot) law.law.parameters rawArgs
+      let args ← parseArguments (toParseParameters locals nextSlot) law.parameters rawArgs
       let (restFlow, finalLocals, finalSlot) ←
         parseBlock package caller result records helpers sigs selfArity fuel locals nextSlot tail
       return (.application caller qualifier name args restFlow, finalLocals, finalSlot)
@@ -656,9 +708,8 @@ private def elaborateModuleAux (package : CheckedSnapshot) (entry : String) (rec
     let parameters ← parseParametersWithRecords records (paramTokens.length + 1) (paramTokens ++ [")"])
     unless (parameters.map Parameter.name).Nodup do throw "duplicate function parameter"
     let (decTokens?, lawTokens?, content, tail) ← splitFnHeader afterTy
-    if tail.isEmpty then
-      unless decTokens?.isNone && lawTokens?.isNone do
-        throw "entry function cannot have decreases or law contract"
+    if name == "__aethel_library_entry" then throw "reserved library entry name"
+    if tail.isEmpty && decTokens?.isNone && lawTokens?.isNone then
       let initialLocals := parameters.zipIdx.map fun (p, i) => ⟨p.name, p.width, i, i, false, none⟩
       let (flow, _, _) ←
         parseBlock package entry result records helpers sigs parameters.length (content.length + 1) initialLocals parameters.length content
@@ -694,6 +745,10 @@ private def elaborateModuleAux (package : CheckedSnapshot) (entry : String) (rec
         | some m => .bind (parameters.length + 1) m innerFlow
         | none => innerFlow
       let vfn : VerifiedFn := ⟨name, parameters, result, paramBounds ++ userPres, posts, measure?, flow⟩
+      -- A library can end in a contracted function. Keep it in the verified
+      -- list and use an internal non-main entry for the block checker.
+      if tail.isEmpty then
+        return (⟨"__aethel_library_entry", [], .u8, .ret (.const 0)⟩, vfns ++ [vfn])
       elaborateModuleAux package entry records fuel helpers (vfns ++ [vfn]) (sigs ++ [{ sig with measure := none }]) tail
   | _, _, _, _, _ => .error "expected a proof-bearing function"
 
@@ -709,11 +764,74 @@ def elaborateModule (package : CheckedSnapshot) : Except String (Function × Lis
 def elaborateEntry (package : CheckedSnapshot) : Except String Function :=
   (elaborateModule package).map Prod.fst
 
+def FnObligation.Valid (fnEnv : FnEnv) (f : VerifiedFn) : Prop :=
+  ∀ (args : List Nat), args.length = f.params.length →
+    (∀ p ∈ f.params.zipIdx, args[p.2]?.getD 0 < 2 ^ p.1.width.bits) →
+    FactsHold f.preconditions (fun i => args[i]?.getD 0) →
+    ∃ result, Flow.Evaluates fnEnv f.flow (fun i => args[i]?.getD 0) (.ret result) ∧
+      result < 2 ^ f.resultWidth.bits ∧
+      ∀ post ∈ f.postconditions,
+        post.Holds (fun i => if i < f.params.length then args[i]?.getD 0 else result)
+
+deriving instance DecidableEq for Parameter
+deriving instance DecidableEq for Argument
+deriving instance DecidableEq for Flow
+deriving instance DecidableEq for VerifiedFn
+
+/-- An executable result witness is needed by callers. Its value must be
+    returned by the actual body and satisfy the contract on every legal call.
+    Quantifying over the environment permits instantiation at the checked prefix. -/
+def Realizes (f : VerifiedFn) (result : FnEnv → List Nat → Nat) : Prop :=
+  ∀ base args, args.length = f.params.length →
+    FactsHold f.preconditions (fun i => args[i]?.getD 0) →
+    Flow.Evaluates base f.flow (fun i => args[i]?.getD 0) (.ret (result base args)) ∧
+    result base args < 2 ^ f.resultWidth.bits ∧
+    ∀ q ∈ f.postconditions, q.Holds (fun i =>
+      if i < args.length then args[i]?.getD 0 else result base args)
+
+structure TotalFunction where
+  function : VerifiedFn
+  result : FnEnv → List Nat → Nat
+  valid : Realizes function result
+
+theorem Realizes.contract {f : VerifiedFn} {result : FnEnv → List Nat → Nat}
+    (h : Realizes f result) (base : FnEnv) : FnObligation.Valid base f :=
+  fun args len _ pre => ⟨result base args, (h base args len pre).1,
+    (h base args len pre).2.1, by simpa [len] using (h base args len pre).2.2⟩
+
+theorem Realizes.extend {f : VerifiedFn} {result : FnEnv → List Nat → Nat}
+    (h : Realizes f result) {base : FnEnv} {prior : List CalleeSummary}
+    (fits : FnFits base prior) (fresh : f.name ∉ prior.map (·.name)) :
+    FnFits (fun name args => if name = f.name then result base args else base name args)
+      (f.summary :: prior) := by
+  intro s hs args len pre
+  rcases List.mem_cons.mp hs with rfl | old
+  · simpa [VerifiedFn.summary] using (h base args len pre).2
+  · have ne : s.name ≠ f.name := fun eq => fresh (eq ▸ List.mem_map_of_mem old)
+    simpa [ne] using fits s old args len pre
+
+structure ScalarEvidence where
+  localProofs : ScalarProofs := []
+  total : List TotalFunction := []
+
+private def Flow.hasUnmeasuredInvariant : Flow → Bool
+  | .ret _ | .cont | .unreachable _ => false
+  | .bind _ _ next | .castWidth _ _ _ _ next | .floatBin _ _ _ _ _ next
+  | .callBind _ _ _ next | .obligations _ next | .assertion _ _ next
+  | .application _ _ _ _ next => next.hasUnmeasuredInvariant
+  | .branch _ yes no => yes.hasUnmeasuredInvariant || no.hasUnmeasuredInvariant
+  | .ifJoin _ yes no next =>
+    yes.hasUnmeasuredInvariant || no.hasUnmeasuredInvariant || next.hasUnmeasuredInvariant
+  | .whileLoop _ _ _ _ body _ next | .forRange _ _ _ _ _ body _ next =>
+    body.hasUnmeasuredInvariant || next.hasUnmeasuredInvariant
+  | .whileUnmeasured _ _ inv body _ next =>
+    !inv.isEmpty || body.hasUnmeasuredInvariant || next.hasUnmeasuredInvariant
+
 structure CheckedFunctions (package : CheckedSnapshot) (prior : List CalleeSummary) (fns : List VerifiedFn) where
   fnEnv : FnEnv
   fits : FnFits fnEnv (fns.reverse.map (·.summary) ++ prior)
 
-private def checkVerifiedFunctionsAux (package : CheckedSnapshot) :
+private def checkVerifiedFunctionsAux (package : CheckedSnapshot) (proofs : ScalarEvidence) :
     (prior : List CalleeSummary) → (baseFnEnv : FnEnv) → FnFits baseFnEnv prior →
     (fns : List VerifiedFn) → Except String (CheckedFunctions package prior fns)
   | _, baseFnEnv, hPrior, [] => .ok ⟨baseFnEnv, hPrior⟩
@@ -724,13 +842,88 @@ private def checkVerifiedFunctionsAux (package : CheckedSnapshot) :
       match hMeas : f.measure with
       | none =>
         if hPres : f.flow.preservesBelow f.params.length then
-          match ← f.flow.checkBlockWith package prior (fnRetEnsures f.params.length f.resultWidth f.postconditions) f.preconditions
-              f.params (f.params.map (·.width.bits) ++ List.replicate 16 32) with
-          | ⟨none, ev⟩ =>
-            have hFitsNext := VerifiedFn.nonrec_fits hPrior f hMeas hDup hPres ev
-            let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package (f.summary :: prior) (extendFnEnv baseFnEnv f) hFitsNext rest
-            return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
-          | ⟨some _, _⟩ => throw s!"function '{f.name}' reaches end without returning"
+          if hNoUnm : f.flow.hasNoUnmeasured = true then
+            match ← f.flow.checkBlockWithEvidence package proofs.localProofs prior (fnRetEnsures f.params.length f.resultWidth f.postconditions) f.preconditions
+                f.params (f.params.map (·.width.bits) ++ List.replicate 16 32) with
+            | ⟨none, ev⟩ =>
+              have hFitsNext := VerifiedFn.nonrec_fits hPrior f hMeas hDup hPres hNoUnm ev
+              let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs (f.summary :: prior) (extendFnEnv baseFnEnv f) hFitsNext rest
+              return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
+            | ⟨some _, _⟩ => throw s!"function '{f.name}' reaches end without returning"
+          else if let some cert := proofs.total.find? (fun cert => decide (cert.function = f)) then
+            if same : cert.function = f then
+              -- A totality proof replaces the termination argument only.
+              -- All local obligations and structural checks still apply.
+              match ← f.flow.checkBlockWithEvidence package proofs.localProofs prior
+                  (fnRetEnsures f.params.length f.resultWidth f.postconditions) f.preconditions
+                  f.params (f.params.map (·.width.bits) ++ List.replicate 16 32) with
+              | ⟨none, _⟩ =>
+                have valid : Realizes f cert.result := same ▸ cert.valid
+                let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs (f.summary :: prior)
+                  (fun name args => if name = f.name then cert.result baseFnEnv args else baseFnEnv name args)
+                  (valid.extend hPrior hDup) rest
+                return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
+              | ⟨some _, _⟩ => throw s!"function '{f.name}' reaches end without returning"
+            else throw "companion body mismatch"
+          else
+            if f.flow.hasUnmeasuredInvariant then
+              throw "[UNPROVED] finite descent does not certify user-supplied loop invariants"
+            match hParams : f.params with
+            | [param] =>
+              if param.width.isSigned || param.width.isFloat || f.resultWidth.isSigned || f.resultWidth.isFloat then
+                throw "[UNSUPPORTED] finite descent requires unsigned integers"
+              if hGt0 : provePoint f.preconditions (.lt (.const 0) (.var 0)) = true then
+                if hBoundPre : provePoint f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits))) = true then
+                  match hRec : Descent.recognizeFlow param.width.bits f.resultWidth.bits f.flow with
+                  | none => throw s!"[UNPROVED] '{f.name}': unmeasured while loop is not an admissible finite descent"
+                  | some (loop, _) =>
+                    if let some w := DomainVerify.falsifyFlow loop f.preconditions 1024
+                        (DomainVerify.boundaries loop.inputBits) then
+                      throw s!"[FALSIFIED] {f.name}({param.name} = {w.val}): arithmetic overflow in u{loop.workBits}"
+                    match loop.certify 1024 with
+                    | none => throw s!"[UNPROVED] '{f.name}': finite descent exhausted its budget or exceeded u{f.resultWidth.bits}"
+                    | some ⟨res, hValid⟩ =>
+                      let ensures := fnRetEnsures 1 f.resultWidth f.postconditions (.const 1)
+                      if hPosts : ensures.all (DomainVerify.provePost f.preconditions param.width.bits) = true then
+                        let nextFnEnv : FnEnv := fun name args => if name = f.name then 1 else baseFnEnv name args
+                        have hFitsNext : FnFits nextFnEnv (f.summary :: prior) := by
+                          intro s hs argVals hLen hPre
+                          rcases List.mem_cons.mp hs with rfl | hOld
+                          · dsimp [VerifiedFn.summary] at hLen ⊢
+                            have hLen1 : argVals.length = 1 := by simpa [hParams] using hLen
+                            have hPos : 0 < argVals[0]?.getD 0 := by
+                              have := provePoint_sound f.preconditions (.lt (.const 0) (.var 0))
+                                (fun i => argVals[i]?.getD 0) hGt0 hPre
+                              simpa [LawProp.Holds, LawExpr.eval] using this
+                            have hBound : argVals[0]?.getD 0 < 2 ^ param.width.bits := by
+                              have := provePoint_sound f.preconditions (.lt (.var 0) (.const (2 ^ param.width.bits)))
+                                (fun i => argVals[i]?.getD 0) hBoundPre hPre
+                              simpa [LawProp.Holds, LawExpr.eval] using this
+                            have obligations := (DomainVerify.partition_sound
+                              (width := f.resultWidth) (posts := f.postconditions)
+                              hRec hValid baseFnEnv hPosts hLen1 hPos hBound hPre).2.2.2
+                            have hResLt : 1 < 2 ^ f.resultWidth.bits :=
+                              obligations _ (List.mem_cons_self ..)
+                            refine ⟨by simp [nextFnEnv, hResLt], fun q hq => ?_⟩
+                            have hQ := obligations _ (List.mem_cons_of_mem _ (List.mem_map_of_mem hq))
+                            rw [substituteProp_holds] at hQ
+                            have hEnv : argumentsEnv (fun i => if i < 1 then LawExpr.var i else LawExpr.const 1)
+                                (fun i => argVals[i]?.getD 0) =
+                                (fun i => if i < argVals.length then argVals[i]?.getD 0 else 1) := by
+                              funext i
+                              dsimp [argumentsEnv]
+                              rw [hLen1]
+                              split <;> simp [LawExpr.eval]
+                            rw [hEnv] at hQ
+                            simpa [nextFnEnv] using hQ
+                          · have hNe : s.name ≠ f.name := fun hEq => hDup (hEq ▸ List.mem_map_of_mem hOld)
+                            simpa [nextFnEnv, hNe] using hPrior s hOld argVals hLen hPre
+                        let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs (f.summary :: prior) nextFnEnv hFitsNext rest
+                        return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
+                      else throw s!"[UNPROVED] '{f.name}': postcondition could not be established from finite descent"
+                else throw s!"[UNPROVED] '{f.name}': finite descent requires bounded input precondition"
+              else throw s!"[UNPROVED] '{f.name}': finite descent requires positive input precondition"
+            | _ => throw s!"[UNPROVED] '{f.name}': unmeasured while loop requires single parameter"
         else throw s!"function '{f.name}' mutates parameter slots"
       | some m =>
         match hFlow : f.flow with
@@ -741,15 +934,17 @@ private def checkVerifiedFunctionsAux (package : CheckedSnapshot) :
               have hM0' : m0 = f.params.length + 1 := beq_iff_eq.mp hM0
               if hPres : inner.preservesBelow (f.params.length + 2) then
                 if hSelf : inner.selfCallsGuarded f.name (f.params.length + 1) m then
-                  match ← inner.checkBlockWith package (f.summary :: prior)
-                      (fnRetEnsures f.params.length f.resultWidth f.postconditions)
-                      (bindingFacts (f.params.length + 1) m ++ f.preconditions.map (filterAvoids (f.params.length + 1)))
-                      f.params (f.params.map (·.width.bits) ++ List.replicate 16 32) with
-                  | ⟨none, ev⟩ =>
-                    have hFitsNext := VerifiedFn.rec_fits hPrior f m inner hMeas (hVal' ▸ hM0' ▸ hFlow) hDup hPres hSelf ev
-                    let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package (f.summary :: prior) (extendFnEnv baseFnEnv f) hFitsNext rest
-                    return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
-                  | ⟨some _, _⟩ => throw s!"recursive function '{f.name}' reaches end without returning"
+                  if hNoUnm : inner.hasNoUnmeasured = true then
+                    match ← inner.checkBlockWithEvidence package proofs.localProofs (f.summary :: prior)
+                        (fnRetEnsures f.params.length f.resultWidth f.postconditions)
+                        (bindingFacts (f.params.length + 1) m ++ f.preconditions.map (filterAvoids (f.params.length + 1)))
+                        f.params (f.params.map (·.width.bits) ++ List.replicate 16 32) with
+                    | ⟨none, ev⟩ =>
+                      have hFitsNext := VerifiedFn.rec_fits hPrior f m inner hMeas (hVal' ▸ hM0' ▸ hFlow) hDup hPres hNoUnm hSelf ev
+                      let ⟨fnEnv', hFits'⟩ ← checkVerifiedFunctionsAux package proofs (f.summary :: prior) (extendFnEnv baseFnEnv f) hFitsNext rest
+                      return ⟨fnEnv', by simpa [List.reverse_cons, List.append_assoc] using hFits'⟩
+                    | ⟨some _, _⟩ => throw s!"recursive function '{f.name}' reaches end without returning"
+                  else throw s!"recursive function '{f.name}' contains unmeasured loop"
                 else throw s!"unverified recursive call in '{f.name}'"
               else throw s!"recursive function '{f.name}' mutates measure slot"
             else throw s!"invalid measure slot in '{f.name}'"
@@ -764,13 +959,15 @@ structure Admitted (package : CheckedSnapshot) where
   elaborates : elaborateModule package = .ok (function, functions)
   evidence : AcceptedBlock package (functions.reverse.map (·.summary)) (fun _ => []) function.entryFacts function.flow none
 
-def admitProofSource (package : CheckedSnapshot) : Except String (Admitted package) :=
+def admitProofSource (package : CheckedSnapshot) (proofs : ScalarEvidence := {}) : Except String (Admitted package) :=
   match elaborates : elaborateModule package with
   | .error message => .error message
   | .ok (function, functions) => do
-    let ⟨fnEnv, hFits⟩ ← checkVerifiedFunctionsAux package [] (fun _ _ => 0) (fun _ h => by cases h) functions
+    unless function.flow.hasNoUnmeasured do
+      throw s!"[UNPROVED] '{function.name}': entry while loop requires a decreases clause"
+    let ⟨fnEnv, hFits⟩ ← checkVerifiedFunctionsAux package proofs [] (fun _ _ => 0) (fun _ h => by cases h) functions
     have hFits' : FnFits fnEnv (functions.reverse.map (·.summary)) := by simpa using hFits
-    match ← function.flow.checkBlockWith package (functions.reverse.map (·.summary)) (fun _ => []) function.entryFacts
+    match ← function.flow.checkBlockWithEvidence package proofs.localProofs (functions.reverse.map (·.summary)) (fun _ => []) function.entryFacts
         function.parameters (function.parameters.map (·.width.bits) ++ List.replicate 16 32) with
     | ⟨none, ev⟩ => return ⟨function, functions, fnEnv, hFits', elaborates, ev⟩
     | ⟨some _, _⟩ => throw "control flow reaches end of function without returning a value"
@@ -791,12 +988,37 @@ private def checksSource (value : String) : Bool :=
   let package : CheckedSnapshot := ⟨⟨1, "main", [
     ⟨"Combat", "pub law damage_never_heals(hp: u32, dmg: u32) { always hp -| dmg <= hp }"⟩,
     ⟨"main", entry⟩]⟩, rfl, by change (["Combat", "main"] : List String).Nodup; decide,
-      by change "main" ∈ (["Combat", "main"] : List String); decide⟩
+      by change "main" ∈ (["Combat", "main"] : List String); decide, []⟩
   match admitProofSource package with
   | .ok _ => true
   | .error _ => false
 
 #guard checksSource "hp -| dmg"
 #guard !checksSource "dmg"
+
+private def admitsSingleModule (source : String) : Bool :=
+  let package : CheckedSnapshot :=
+    ⟨⟨1, "main", [⟨"main", source⟩]⟩, rfl, by simp, by simp, []⟩
+  match admitProofSource package with
+  | .ok _ => true
+  | .error _ => false
+
+private def parityLoopSource (odd : String) : String :=
+  "fn descend(n: u8) -> u64 law { when n > 0 always result == 1 } {
+     let mut x = n as u64;
+     while x != 1 {
+       if x % 2 == 0 { x = x / 2; } else { x = " ++ odd ++ "; }
+     }
+     x
+   }
+   fn main() -> u8 { let y = descend(56); assert { always y == 1 } 0 }"
+
+#guard !admitsSingleModule "fn narrow(n: u16) -> u8 { n as u8 }"
+#guard admitsSingleModule "fn narrow(n: u16) -> u8 law { when n < 256 always result == 0 } { let x = n as u8; 0 }"
+#guard admitsSingleModule "fn id(n: u8) -> u8 law { always result == n } { n }"
+#guard !admitsSingleModule "fn id(n: u8) -> u8 law { always result == 0 } { n }"
+#guard admitsSingleModule (parityLoopSource "3 * x + 1")
+#guard !admitsSingleModule (parityLoopSource "1 * x + 0")
+#guard !admitsSingleModule "fn main(n: u8) -> u8 { while n != 1 {} n }"
 
 end Aethel.PointPackage

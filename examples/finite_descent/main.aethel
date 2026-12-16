@@ -1,0 +1,22 @@
+// The working width must cover every intermediate value.
+fn compute_collatz(n: u32) -> u64
+law {
+  when n > 0
+  always result == 1
+} {
+  let mut x = n as u64;
+  while x != 1 {
+    if x % 2 == 0 {
+      x = x / 2;
+    } else {
+      x = 3 * x + 1;
+    }
+  }
+  x
+}
+
+fn main() -> u8 {
+  let number_one = compute_collatz(564);
+  assert { always number_one == 1 }
+  0
+}

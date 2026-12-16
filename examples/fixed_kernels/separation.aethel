@@ -1,0 +1,3 @@
+pub fn separation(left: fix64, right: fix64) -> Result(fix64, MathError) {
+  Fixed.checked_sub(left, right)
+}

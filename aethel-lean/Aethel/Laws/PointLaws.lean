@@ -10,6 +10,7 @@ abbrev Env := Nat → Nat
 structure Declaration where
   premises : List LawProp
   conclusion : LawProp
+  deriving DecidableEq, Repr
 
 def Declaration.Valid (law : Declaration) : Prop :=
   ∀ env, (∀ premise ∈ law.premises, premise.Holds env) → law.conclusion.Holds env
@@ -31,6 +32,15 @@ def substituteExpr (arguments : Nat → LawExpr) : LawExpr → LawExpr
   | .add a b => .add (substituteExpr arguments a) (substituteExpr arguments b)
   | .sub a b => .sub (substituteExpr arguments a) (substituteExpr arguments b)
   | .mulConst c a => .mulConst c (substituteExpr arguments a)
+  | .mul a b => .mul (substituteExpr arguments a) (substituteExpr arguments b)
+  | .div a b => .div (substituteExpr arguments a) (substituteExpr arguments b)
+  | .mod a b => .mod (substituteExpr arguments a) (substituteExpr arguments b)
+  | .bitAnd a b => .bitAnd (substituteExpr arguments a) (substituteExpr arguments b)
+  | .bitOr a b => .bitOr (substituteExpr arguments a) (substituteExpr arguments b)
+  | .bitXor a b => .bitXor (substituteExpr arguments a) (substituteExpr arguments b)
+  | .shiftLeft a b => .shiftLeft (substituteExpr arguments a) (substituteExpr arguments b)
+  | .shiftRight a b => .shiftRight (substituteExpr arguments a) (substituteExpr arguments b)
+  | .wrap bits a => .wrap bits (substituteExpr arguments a)
   | .min a b => .min (substituteExpr arguments a) (substituteExpr arguments b)
   | .max a b => .max (substituteExpr arguments a) (substituteExpr arguments b)
 
@@ -250,6 +260,8 @@ private def upperBoundOf (facts : List LawProp) : LawExpr → Option Nat
     match upperBoundOf facts a, upperBoundOf facts b with
     | some ma, some mb => some (Nat.max ma mb)
     | _, _ => none
+  | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _
+  | .shiftLeft _ _ | .shiftRight _ _ | .wrap _ _ => none
 
 private theorem upperBoundOf_sound (facts : List LawProp) (e : LawExpr) (m : Nat) (env : Env)
     (hFound : upperBoundOf facts e = some m) (valid : ∀ p ∈ facts, p.Holds env) :
@@ -284,6 +296,10 @@ private theorem upperBoundOf_sound (facts : List LawProp) (e : LawExpr) (m : Nat
       rw [ha, hb] at hFound <;> simp only at hFound <;> try cases hFound
     exact Nat.max_le.mpr ⟨Nat.le_trans (iha _ ha) (Nat.le_max_left _ _),
       Nat.le_trans (ihb _ hb) (Nat.le_max_right _ _)⟩
+  | mul _ _ | div _ _ | mod _ _ | bitAnd _ _ | bitOr _ _ | bitXor _ _
+  | shiftLeft _ _ | shiftRight _ _ | wrap _ _ =>
+    simp only [upperBoundOf] at hFound
+    cases hFound
 
 private def proveBoundDirect (facts : List LawProp) : LawProp → Bool
   | .lt lhs (.const k) =>
@@ -452,6 +468,9 @@ def LawExpr.avoids (id : Nat) : LawExpr → Bool
   | .var i => i != id
   | .const _ => true
   | .add a b | .sub a b | .min a b | .max a b => avoids id a && avoids id b
+  | .mul a b | .div a b | .mod a b | .bitAnd a b | .bitOr a b | .bitXor a b
+  | .shiftLeft a b | .shiftRight a b => avoids id a && avoids id b
+  | .wrap _ a => avoids id a
   | .mulConst _ a => avoids id a
 
 theorem LawExpr.eval_update_of_avoids (e : LawExpr) (env : Env) (id value : Nat)
@@ -687,6 +706,15 @@ theorem LawExpr.eval_congr_of_avoids (e : LawExpr) (env env' : Env)
     simp only [LawExpr.eval]
     rw [iha (fun v hv => h v (by simp [LawExpr.avoids, hv])),
         ihb (fun v hv => h v (by simp [LawExpr.avoids, hv]))]
+  | mul a b iha ihb | div a b iha ihb | mod a b iha ihb
+  | bitAnd a b iha ihb | bitOr a b iha ihb | bitXor a b iha ihb
+  | shiftLeft a b iha ihb | shiftRight a b iha ihb =>
+    simp only [LawExpr.eval]
+    rw [iha (fun v hv => h v (by simp [LawExpr.avoids, hv])),
+        ihb (fun v hv => h v (by simp [LawExpr.avoids, hv]))]
+  | wrap bits a iha =>
+    simp only [LawExpr.eval]
+    rw [iha (fun v hv => h v (by simp [LawExpr.avoids, hv]))]
 
 def runWhileAux (guard : LawProp) (runBody : Env → ExecResult Env)
     (updates : List (Nat × LawExpr)) : Nat → Env → ExecResult Env
@@ -1064,6 +1092,9 @@ private def exprConsts : LawExpr → List Nat
   | .var _ => []
   | .const n => [n]
   | .add a b | .sub a b | .min a b | .max a b => exprConsts a ++ exprConsts b
+  | .mul a b | .div a b | .mod a b | .bitAnd a b | .bitOr a b | .bitXor a b
+  | .shiftLeft a b | .shiftRight a b => exprConsts a ++ exprConsts b
+  | .wrap _ a => exprConsts a
   | .mulConst _ a => exprConsts a
 
 private def propConsts : LawProp → List Nat
@@ -1080,6 +1111,9 @@ private def exprVarsLt (k : Nat) : LawExpr → Bool
   | .var id => decide (id < k)
   | .const _ => true
   | .add a b | .sub a b | .min a b | .max a b => exprVarsLt k a && exprVarsLt k b
+  | .mul a b | .div a b | .mod a b | .bitAnd a b | .bitOr a b | .bitXor a b
+  | .shiftLeft a b | .shiftRight a b => exprVarsLt k a && exprVarsLt k b
+  | .wrap _ a => exprVarsLt k a
   | .mulConst _ a => exprVarsLt k a
 
 private def findDefExpr (facts : List LawProp) (k : Nat) : Option LawExpr :=

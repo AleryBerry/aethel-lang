@@ -129,6 +129,10 @@ pub const TypeExpr = union(enum) {
         path: []const Span,
         args: []const *const TypeExpr,
     },
+    identity: struct {
+        span: Span,
+        target: *const TypeExpr,
+    },
     type_var: struct {
         span: Span,
         name: Span,
@@ -160,6 +164,7 @@ pub const TypeExpr = union(enum) {
             .primitive => |v| v.span,
             .int_range => |v| v.span,
             .named => |v| v.span,
+            .identity => |v| v.span,
             .type_var => |v| v.span,
             .path_borrow => |v| v.span,
             .fn_type => |v| v.span,
@@ -1072,6 +1077,10 @@ pub fn formatType(source: []const u8, ty: *const TypeExpr, writer: *Io.Writer) I
                 try formatType(source, arg, writer);
             }
             if (n.args.len > 0) try writer.writeByte(')');
+        },
+        .identity => |id| {
+            try writer.writeByte('@');
+            try formatType(source, id.target, writer);
         },
         .type_var => |tv| try writer.writeAll(tv.name.slice(source)),
         .path_borrow => |pb| {

@@ -419,3 +419,28 @@ const Lower = struct {
         if (!std.mem.eql(u8, current.string, "done")) return error.UnsupportedMIR;
     }
 };
+
+/// Only closed straight-line byte records admit elimination of all private accesses.
+/// Evaluate the actual record operations in Zig and independently check the final ELF.
+pub fn emitExit(allocator: std.mem.Allocator, artifact: []const u8, writer: *Writer) Error!void {
+    const module = std.json.parseFromSliceLeaky(Value, allocator, artifact, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.UnsupportedMIR,
+    };
+    if (try natural(try field(module, "version")) != 16) return error.UnsupportedMIR;
+    var op = try field(module, "body");
+    while (op != .string) {
+        if (op != .object) return error.UnsupportedMIR;
+        const data = op.object.get("assign") orelse op.object.get("copy") orelse return error.UnsupportedMIR;
+        op = try field(data, "next");
+    }
+    try writer.writeAll("fn result() u8 {\n    @setEvalBranchQuota(1000000);\n");
+    const slot = try emitBody(allocator, module, null, writer);
+    try writer.print("    return slots[{d}];\n}}\n", .{slot});
+    try writer.writeAll(
+        \\pub export fn _start() callconv(.naked) noreturn {
+        \\    asm volatile ("movl $60, %%eax; movl %[code], %%edi; syscall" : : [code] "i" (@as(u32, comptime result())) : .{.memory=true});
+        \\}
+        \\
+    );
+}

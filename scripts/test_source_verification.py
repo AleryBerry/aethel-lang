@@ -169,6 +169,12 @@ def check_validated_native(checker: Path, compiler: Path, root: Path, expected: 
                     )
                 checked += 1
 
+        nibble = root.parent / "packed-source" / "packed_nibble_sibling.aethel"
+        native = compile_or_run("run", str(nibble))
+        if (native.returncode, native.stdout, native.stderr) != (10, "", ""):
+            raise SystemExit(f"Validated packed sibling read failed: {native}")
+        checked += 1
+
         rust_aliases = work / "rust_import_aliases.aethel"
         rust_aliases.write_text("""
 @external(rust, "a_", "b")
@@ -985,6 +991,7 @@ def check_packed_sources(checker: Path, test_root: Path) -> None:
     sources = test_root / "packed-source"
     accepted = {
         "reordered_wide_signed": ("i31", -1073741824, 10),
+        "packed_nibble_sibling": ("u4", 10, 1),
         "maximum_width_shared_boundary": ("u33", 4294967296, 8197),
         "fork_requires_distinct_slots": ("u5", 17, 16),
         "nested_view_updates_unaligned_leaf": ("u8", 9, 5),

@@ -134,10 +134,13 @@ private def insertSites {input : String} (verified : Verified input) :
   | _ + 1, _, .done, [] => .ok .done
   | _, _, _, _ => .error "unsupported runtime operation in record proof flow"
 
-def checkRecordSource (package : CheckedSnapshot) : Except String (SourceMIR × List Site) := do
+def eraseRecordSource (package : CheckedSnapshot) : Except String (String × List Site) := do
   let some source := package.snapshot.find package.snapshot.entry | throw "missing record proof entry"
   let (_, tokens) ← source.imports
-  let (erased, sites) ← splitSource package tokens
+  splitSource package tokens
+
+def checkRecordSource (package : CheckedSnapshot) : Except String (SourceMIR × List Site) := do
+  let (erased, sites) ← eraseRecordSource package
   let verified ← (verify erased).mapError (fun err => s!"record source rejected: {repr err}")
   let flow ← insertSites verified (erased.length + sites.length + 1) 0 verified.mir.body sites
   let _ ← checkRecordFlow verified flow

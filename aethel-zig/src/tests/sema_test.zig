@@ -71,6 +71,18 @@ test "bitwise intervals cover signed and wide operands" {
     , .width_exceeded);
 }
 
+test "pool storage cleanup is automatic and explicit deinit is rejected" {
+    try expectSemaError(
+        \\import std/pool as pool
+        \\type Item { value: u32 }
+        \\fn bad() {
+        \\  let result: Result(Pool(Item), pool.PoolError) = pool.with_capacity(1)
+        \\  let mut items: Pool(Item) = result?
+        \\  items |> pool.deinit()
+        \\}
+    , .type_mismatch);
+}
+
 test "1. arbitrary-width literal checks (i7, u3, u65535)" {
     var ok = try analyzeOk(
         \\fn valid_lits() -> i7 {

@@ -16,6 +16,15 @@ inductive LawExpr where
   | add (a b : LawExpr)
   | sub (a b : LawExpr)
   | mulConst (c : Nat) (e : LawExpr)
+  | mul (a b : LawExpr)
+  | div (a b : LawExpr)
+  | mod (a b : LawExpr)
+  | bitAnd (a b : LawExpr)
+  | bitOr (a b : LawExpr)
+  | bitXor (a b : LawExpr)
+  | shiftLeft (a b : LawExpr)
+  | shiftRight (a b : LawExpr)
+  | wrap (bits : Nat) (e : LawExpr)
   | min (a b : LawExpr)
   | max (a b : LawExpr)
   deriving Repr, DecidableEq
@@ -39,6 +48,15 @@ def LawExpr.eval (env : Nat → Nat) : LawExpr → Nat
   | .add a b => a.eval env + b.eval env
   | .sub a b => a.eval env - b.eval env
   | .mulConst c e => c * e.eval env
+  | .mul a b => a.eval env * b.eval env
+  | .div a b => a.eval env / b.eval env
+  | .mod a b => a.eval env % b.eval env
+  | .bitAnd a b => Nat.land (a.eval env) (b.eval env)
+  | .bitOr a b => Nat.lor (a.eval env) (b.eval env)
+  | .bitXor a b => Nat.xor (a.eval env) (b.eval env)
+  | .shiftLeft a b => (a.eval env) * 2 ^ b.eval env
+  | .shiftRight a b => a.eval env / 2 ^ b.eval env
+  | .wrap bits e => (e.eval env) % 2 ^ bits
   | .min a b => Nat.min (a.eval env) (b.eval env)
   | .max a b => Nat.max (a.eval env) (b.eval env)
 
@@ -210,6 +228,8 @@ theorem LawExpr.toLinear_sound (env : Nat → Nat) {e : LawExpr} {lf : LinearFor
       simp only [LinearForm.eval] at hE
       rw [← hE, Nat.mul_add]
   | sub _ _ => cases hLin
+  | mul _ _ | div _ _ | mod _ _ | bitAnd _ _ | bitOr _ _ | bitXor _ _
+  | shiftLeft _ _ | shiftRight _ _ | wrap _ _ => cases hLin
   | min _ _ => cases hLin
   | max _ _ => cases hLin
 
@@ -349,14 +369,45 @@ private theorem normMax_eval (env : Nat → Nat) (x y : LawExpr) :
   · simp only [hEq]
     cases x <;> cases y <;> rfl
 
+private def foldBinary (f : Nat → Nat → Nat) (make : LawExpr → LawExpr → LawExpr)
+    (a b : LawExpr) : LawExpr :=
+  match a, b with
+  | .const x, .const y => .const (f x y)
+  | _, _ => make a b
+
+private theorem foldBinary_eval (env : Nat → Nat) (f : Nat → Nat → Nat)
+    (make : LawExpr → LawExpr → LawExpr)
+    (makeEval : ∀ a b, (make a b).eval env = f (a.eval env) (b.eval env))
+    (a b : LawExpr) : (foldBinary f make a b).eval env = f (a.eval env) (b.eval env) := by
+  cases a <;> cases b <;> simp [foldBinary, LawExpr.eval, makeEval]
+
+private def normWrap (bits : Nat) (e : LawExpr) : LawExpr :=
+  match e with
+  | .const n => .const (n % 2 ^ bits)
+  | _ => .wrap bits e
+
+private theorem normWrap_eval (env : Nat → Nat) (bits : Nat) (e : LawExpr) :
+    (normWrap bits e).eval env = e.eval env % 2 ^ bits := by
+  cases e <;> simp [normWrap, LawExpr.eval]
+
 def normalizeExpr : LawExpr → LawExpr
   | .var id => .var id
   | .const n => .const n
   | .add a b => normAdd (normalizeExpr a) (normalizeExpr b)
   | .sub a b => normSub (normalizeExpr a) (normalizeExpr b)
   | .mulConst c e => normMul c (normalizeExpr e)
+  | .mul a b => foldBinary Nat.mul .mul (normalizeExpr a) (normalizeExpr b)
+  | .div a b => foldBinary (fun x y => x / y) .div (normalizeExpr a) (normalizeExpr b)
+  | .mod a b => foldBinary (fun x y => x % y) .mod (normalizeExpr a) (normalizeExpr b)
+  | .bitAnd a b => foldBinary Nat.land .bitAnd (normalizeExpr a) (normalizeExpr b)
+  | .bitOr a b => foldBinary Nat.lor .bitOr (normalizeExpr a) (normalizeExpr b)
+  | .bitXor a b => foldBinary Nat.xor .bitXor (normalizeExpr a) (normalizeExpr b)
+  | .shiftLeft a b => foldBinary (fun x y => x * 2 ^ y) .shiftLeft (normalizeExpr a) (normalizeExpr b)
+  | .shiftRight a b => foldBinary (fun x y => x / 2 ^ y) .shiftRight (normalizeExpr a) (normalizeExpr b)
+  | .wrap bits e => normWrap bits (normalizeExpr e)
   | .min a b => normMin (normalizeExpr a) (normalizeExpr b)
   | .max a b => normMax (normalizeExpr a) (normalizeExpr b)
+
 
 theorem normalizeExpr_sound (env : Nat → Nat) (e : LawExpr) :
     (normalizeExpr e).eval env = e.eval env := by
@@ -366,6 +417,44 @@ theorem normalizeExpr_sound (env : Nat → Nat) (e : LawExpr) :
   | add a b iha ihb => simp [normalizeExpr, normAdd_eval, LawExpr.eval, iha, ihb]
   | sub a b iha ihb => simp [normalizeExpr, normSub_eval, LawExpr.eval, iha, ihb]
   | mulConst c e ihe => simp [normalizeExpr, normMul_eval, LawExpr.eval, ihe]
+  | mul a b iha ihb =>
+    change (foldBinary Nat.mul LawExpr.mul (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env Nat.mul LawExpr.mul (by intro x y; rfl)]
+    simp [LawExpr.eval, iha, ihb]
+  | div a b iha ihb =>
+    change (foldBinary (fun x y => x / y) LawExpr.div (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env (fun x y => x / y) LawExpr.div (by intro x y; rfl)]
+    simp [LawExpr.eval, iha, ihb]
+  | mod a b iha ihb =>
+    change (foldBinary (fun x y => x % y) LawExpr.mod (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env (fun x y => x % y) LawExpr.mod (by intro x y; rfl)]
+    simp [LawExpr.eval, iha, ihb]
+  | bitAnd a b iha ihb =>
+    change (foldBinary Nat.land LawExpr.bitAnd (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env Nat.land LawExpr.bitAnd (by intro x y; rfl)]
+    simp [LawExpr.eval, iha, ihb]
+  | bitOr a b iha ihb =>
+    change (foldBinary Nat.lor LawExpr.bitOr (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env Nat.lor LawExpr.bitOr (by intro x y; rfl)]
+    simp [LawExpr.eval, iha, ihb]
+  | bitXor a b iha ihb =>
+    change (foldBinary Nat.xor LawExpr.bitXor (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env Nat.xor LawExpr.bitXor (by intro x y; rfl)]
+    simp [LawExpr.eval, iha, ihb]
+  | shiftLeft a b iha ihb =>
+    let f := fun x y => x * 2 ^ y
+    change (foldBinary f LawExpr.shiftLeft (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env f LawExpr.shiftLeft (by intro x y; rfl)]
+    simp [LawExpr.eval, f, iha, ihb]
+  | shiftRight a b iha ihb =>
+    let f := fun x y => x / 2 ^ y
+    change (foldBinary f LawExpr.shiftRight (normalizeExpr a) (normalizeExpr b)).eval env = _
+    rw [foldBinary_eval env f LawExpr.shiftRight (by intro x y; rfl)]
+    simp [LawExpr.eval, f, iha, ihb]
+  | wrap bits e ihe =>
+    change (normWrap bits (normalizeExpr e)).eval env = _
+    rw [normWrap_eval]
+    simp [LawExpr.eval, ihe]
   | min a b iha ihb => simp [normalizeExpr, normMin_eval, LawExpr.eval, iha, ihb]
   | max a b iha ihb => simp [normalizeExpr, normMax_eval, LawExpr.eval, iha, ihb]
 
@@ -517,7 +606,23 @@ def proveLe (hyps : List LawProp) : Nat → LawExpr → LawExpr → Bool
       | .add l r =>
         (match l with | .sub x y => r == y && proveLe hyps fuel y x && proveLe hyps fuel a x | _ => false) ||
         (match r with | .sub x y => l == y && proveLe hyps fuel y x && proveLe hyps fuel a x | _ => false)
-      | _ => false)
+      | _ => false) ||
+    (match a with | .div x _ => proveLe hyps fuel x b | _ => false) ||
+    (match a with | .mod x _ => proveLe hyps fuel x b | _ => false) ||
+    (match a with | .bitAnd x y => proveLe hyps fuel x b || proveLe hyps fuel y b | _ => false) ||
+    (match a with | .shiftRight x _ => proveLe hyps fuel x b | _ => false) ||
+    (match a with | .wrap bits e => proveLe hyps fuel e b || proveLe hyps fuel (.const (2 ^ bits - 1)) b | _ => false) ||
+    (match a, b with
+      | .mul x1 x2, .mul y1 y2 =>
+        (proveLe hyps fuel x1 y1 && proveLe hyps fuel x2 y2) ||
+        (proveLe hyps fuel x1 y2 && proveLe hyps fuel x2 y1)
+      | .mulConst c x, .mulConst d y => decide (c ≤ d) && proveLe hyps fuel x y
+      | .div x1 y1, .div x2 y2 =>
+        (y1 == y2 && proveLe hyps fuel x1 x2) ||
+        (proveLe hyps fuel x1 x2 && proveLe hyps fuel (.const 1) y2 && proveLe hyps fuel y2 y1)
+      | .shiftRight x1 k1, .shiftRight x2 k2 =>
+        k1 == k2 && proveLe hyps fuel x1 x2
+      | _, _ => false)
 
 theorem proveLe_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
     (hPrv : proveLe hyps fuel a b = true)
@@ -528,7 +633,7 @@ theorem proveLe_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
   | succ f ih =>
     dsimp [proveLe] at hPrv
     simp only [Bool.or_eq_true] at hPrv
-    rcases hPrv with (((((((((((hEq | hZ) | hAny) | hLin) | hSub) | hMinL) | hMaxR) | hMaxL) | hMinR) | hAddM) | hWeak) | hSubAddL) | hSubAddR
+    rcases hPrv with (((((((((((((((((hEq | hZ) | hAny) | hLin) | hSub) | hMinL) | hMaxR) | hMaxL) | hMinR) | hAddM) | hWeak) | hSubAddL) | hSubAddR) | hDivL) | hModL) | hAndL) | hShrL) | hWrapL) | hMono
     · have hSame := beq_iff_eq.mp hEq
       subst hSame
       exact Nat.le_refl _
@@ -621,6 +726,67 @@ theorem proveLe_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
             omega
           | _ => cases hR
       | _ => cases hSubAddR
+    · cases a with
+      | div x y => exact Nat.le_trans (Nat.div_le_self _ _) (ih hDivL)
+      | _ => cases hDivL
+    · cases a with
+      | mod x y => exact Nat.le_trans (Nat.mod_le _ _) (ih hModL)
+      | _ => cases hModL
+    · cases a with
+      | bitAnd x y =>
+        rcases Bool.or_eq_true_iff.mp hAndL with hX | hY
+        · exact Nat.le_trans Nat.and_le_left (ih hX)
+        · exact Nat.le_trans Nat.and_le_right (ih hY)
+      | _ => cases hAndL
+    · cases a with
+      | shiftRight x k => exact Nat.le_trans (Nat.div_le_self _ _) (ih hShrL)
+      | _ => cases hShrL
+    · cases a with
+      | wrap bits e =>
+        rcases Bool.or_eq_true_iff.mp hWrapL with hE | hB
+        · exact Nat.le_trans (Nat.mod_le _ _) (ih hE)
+        · have hPowPos : 0 < 2 ^ bits := Nat.pow_pos (by decide)
+          have hModLt : e.eval env % 2 ^ bits < 2 ^ bits := Nat.mod_lt _ hPowPos
+          have hLeB := ih hB
+          dsimp [LawExpr.eval] at hLeB ⊢
+          omega
+      | _ => cases hWrapL
+    · cases a with
+      | mul x1 x2 =>
+        cases b with
+        | mul y1 y2 =>
+          simp only [Bool.or_eq_true, Bool.and_eq_true] at hMono
+          dsimp [LawExpr.eval]
+          rcases hMono with ⟨h11, h22⟩ | ⟨h12, h21⟩
+          · exact Nat.mul_le_mul (ih h11) (ih h22)
+          · rw [Nat.mul_comm (y1.eval env) (y2.eval env)]
+            exact Nat.mul_le_mul (ih h12) (ih h21)
+        | _ => cases hMono
+      | mulConst c x =>
+        cases b with
+        | mulConst d y =>
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono
+          exact Nat.mul_le_mul hMono.1 (ih hMono.2)
+        | _ => cases hMono
+      | div x1 y1 =>
+        cases b with
+        | div x2 y2 =>
+          simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hMono
+          dsimp [LawExpr.eval]
+          rcases hMono with ⟨rfl, hX⟩ | ⟨⟨hX, hPos⟩, hY⟩
+          · exact Nat.div_le_div_right (ih hX)
+          · have hPos' := ih hPos
+            dsimp [LawExpr.eval] at hPos'
+            exact Nat.le_trans (Nat.div_le_div_left (ih hY) (by omega)) (Nat.div_le_div_right (ih hX))
+        | _ => cases hMono
+      | shiftRight x1 k1 =>
+        cases b with
+        | shiftRight x2 k2 =>
+          simp only [Bool.and_eq_true, beq_iff_eq] at hMono
+          rcases hMono with ⟨rfl, hX⟩
+          exact Nat.div_le_div_right (ih hX)
+        | _ => cases hMono
+      | _ => cases b <;> cases hMono
 
 def proveEq (hyps : List LawProp) : Nat → LawExpr → LawExpr → Bool
   | 0, _, _ => false
@@ -638,7 +804,38 @@ def proveEq (hyps : List LawProp) : Nat → LawExpr → LawExpr → Bool
         (match l with | .sub x y => r == y && proveLe hyps fuel y x && proveEq hyps fuel a x | _ => false) ||
         (match r with | .sub x y => l == y && proveLe hyps fuel y x && proveEq hyps fuel a x | _ => false)
       | _ => false) ||
-    (proveLe hyps fuel a b && proveLe hyps fuel b a)
+    (proveLe hyps fuel a b && proveLe hyps fuel b a) ||
+    (match a with
+      | .bitAnd x y =>
+        (x == y && proveEq hyps fuel x b) ||
+        (x == .const 0 && proveEq hyps fuel (.const 0) b) ||
+        (y == .const 0 && proveEq hyps fuel (.const 0) b)
+      | .bitOr x y =>
+        (x == y && proveEq hyps fuel x b) ||
+        (x == .const 0 && proveEq hyps fuel y b) ||
+        (y == .const 0 && proveEq hyps fuel x b)
+      | .bitXor x y =>
+        (x == y && proveEq hyps fuel (.const 0) b) ||
+        (x == .const 0 && proveEq hyps fuel y b) ||
+        (y == .const 0 && proveEq hyps fuel x b)
+      | .shiftRight x k => k == .const 0 && proveEq hyps fuel x b
+      | .shiftLeft x k => k == .const 0 && proveEq hyps fuel x b
+      | .div x d => d == .const 1 && proveEq hyps fuel x b
+      | .mod _ d => d == .const 1 && proveEq hyps fuel (.const 0) b
+      | _ => false) ||
+    (match a, b with
+      | .mul x1 x2, .mul y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .div x1 x2, .div y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .mod x1 x2, .mod y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .bitAnd x1 x2, .bitAnd y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .bitOr x1 x2, .bitOr y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .bitXor x1 x2, .bitXor y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .shiftLeft x1 x2, .shiftLeft y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .shiftRight x1 x2, .shiftRight y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .wrap b1 e1, .wrap b2 e2 => b1 == b2 && proveEq hyps fuel e1 e2
+      | .min x1 x2, .min y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | .max x1 x2, .max y1 y2 => proveEq hyps fuel x1 y1 && proveEq hyps fuel x2 y2
+      | _, _ => false)
 
 theorem proveEq_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
     (hPrv : proveEq hyps fuel a b = true)
@@ -649,7 +846,7 @@ theorem proveEq_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
   | succ f ih =>
     dsimp [proveEq] at hPrv
     simp only [Bool.or_eq_true] at hPrv
-    rcases hPrv with ((((hEq | hAny) | hLin) | hSubL) | hSubR) | hAnti
+    rcases hPrv with ((((((hEq | hAny) | hLin) | hSubL) | hSubR) | hAnti) | hAlg) | hCong
     · have hSame := beq_iff_eq.mp hEq
       subst hSame
       rfl
@@ -702,6 +899,50 @@ theorem proveEq_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
       | _ => cases hSubR
     · simp only [Bool.and_eq_true] at hAnti
       exact Nat.le_antisymm (proveLe_sound hAnti.1 env hHyps) (proveLe_sound hAnti.2 env hHyps)
+    · cases a with
+      | bitAnd x y =>
+        simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with (⟨rfl, hX⟩ | ⟨rfl, hZ⟩) | ⟨rfl, hZ⟩
+        · simpa [LawExpr.eval, Nat.and_self] using ih hX
+        · simpa [LawExpr.eval, Nat.zero_and] using ih hZ
+        · simpa [LawExpr.eval, Nat.and_zero] using ih hZ
+      | bitOr x y =>
+        simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with (⟨rfl, hX⟩ | ⟨rfl, hY⟩) | ⟨rfl, hX⟩
+        · simpa [LawExpr.eval, Nat.or_self] using ih hX
+        · simpa [LawExpr.eval, Nat.zero_or] using ih hY
+        · simpa [LawExpr.eval, Nat.or_zero] using ih hX
+      | bitXor x y =>
+        simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with (⟨rfl, hZ⟩ | ⟨rfl, hY⟩) | ⟨rfl, hX⟩
+        · simpa [LawExpr.eval, Nat.xor_self] using ih hZ
+        · simpa [LawExpr.eval, Nat.zero_xor] using ih hY
+        · simpa [LawExpr.eval, Nat.xor_zero] using ih hX
+      | shiftRight x k =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with ⟨rfl, hX⟩
+        simpa [LawExpr.eval] using ih hX
+      | shiftLeft x k =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with ⟨rfl, hX⟩
+        simpa [LawExpr.eval] using ih hX
+      | div x d =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with ⟨rfl, hX⟩
+        simpa [LawExpr.eval] using ih hX
+      | mod x d =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hAlg
+        rcases hAlg with ⟨rfl, hZ⟩
+        simpa [LawExpr.eval, Nat.mod_one] using ih hZ
+      | _ => cases hAlg
+    · cases a <;> cases b <;> try cases hCong
+      all_goals
+        first
+        | (simp only [Bool.and_eq_true, beq_iff_eq] at hCong
+           rcases hCong with ⟨rfl, hE⟩
+           simp [LawExpr.eval, ih hE])
+        | (simp only [Bool.and_eq_true] at hCong
+           simp [LawExpr.eval, ih hCong.1, ih hCong.2])
 
 def proveLt (hyps : List LawProp) : Nat → LawExpr → LawExpr → Bool
   | 0, _, _ => false
@@ -724,6 +965,13 @@ def proveLt (hyps : List LawProp) : Nat → LawExpr → LawExpr → Bool
     (match a with
       | .sub x y =>
         proveLt hyps fuel (.const 0) x && proveLt hyps fuel (.const 0) y && proveLe hyps fuel x b
+      | _ => false) ||
+    (match a with
+      | .mod _ d => proveLe hyps fuel (.const 1) d && proveLe hyps fuel d b
+      | .wrap bits _ => proveLe hyps fuel (.const (2 ^ bits)) b
+      | .div x _ => proveLt hyps fuel x b
+      | .bitAnd x y => proveLt hyps fuel x b || proveLt hyps fuel y b
+      | .shiftRight x _ => proveLt hyps fuel x b
       | _ => false)
 
 theorem proveLt_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
@@ -735,7 +983,7 @@ theorem proveLt_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
   | succ f ih =>
     dsimp [proveLt] at hPrv
     simp only [Bool.or_eq_true] at hPrv
-    rcases hPrv with ((((hAny | hLin) | hPlus1) | hAddR) | hSubSub) | hSubL
+    rcases hPrv with (((((hAny | hLin) | hPlus1) | hAddR) | hSubSub) | hSubL) | hBitAlg
     · obtain ⟨h, hhMem, hhMatch⟩ := List.any_eq_true.mp hAny
       exact hypImpliesLt_sound env hhMatch (hHyps h hhMem)
     · exact linearLt_sound env hLin
@@ -785,6 +1033,25 @@ theorem proveLt_sound {hyps : List LawProp} {fuel : Nat} {a b : LawExpr}
         dsimp [LawExpr.eval] at *
         omega
       | _ => cases hSubL
+    · cases a with
+      | mod x d =>
+        simp only [Bool.and_eq_true] at hBitAlg
+        have hPos := proveLe_sound hBitAlg.1 env hHyps
+        have hLe := proveLe_sound hBitAlg.2 env hHyps
+        dsimp [LawExpr.eval] at hPos ⊢
+        exact Nat.lt_of_lt_of_le (Nat.mod_lt _ (by omega)) hLe
+      | wrap bits e =>
+        have hPowPos : 0 < 2 ^ bits := Nat.pow_pos (by decide)
+        have hLe := proveLe_sound hBitAlg env hHyps
+        dsimp [LawExpr.eval] at hLe ⊢
+        exact Nat.lt_of_lt_of_le (Nat.mod_lt _ hPowPos) hLe
+      | div x d => exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (ih hBitAlg)
+      | bitAnd x y =>
+        rcases Bool.or_eq_true_iff.mp hBitAlg with hX | hY
+        · exact Nat.lt_of_le_of_lt Nat.and_le_left (ih hX)
+        · exact Nat.lt_of_le_of_lt Nat.and_le_right (ih hY)
+      | shiftRight x k => exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (ih hBitAlg)
+      | _ => cases hBitAlg
 
 def flattenHyp : LawProp → List LawProp
   | .tt => []
@@ -1274,6 +1541,290 @@ theorem falsifySymbolic_sound {bound : Nat} {hyps : List LawProp} {goal : LawPro
   have hBoolTrue := (LawProp.evalBool_eq_true_iff (mkEnv3 v0 v1 v2) goal).mpr hGoal
   rw [hBoolTrue] at hPred
   cases hPred.2
+
+/-! ## Certified Interval Abstract Domain -/
+
+structure Interval where
+  lo : Nat
+  hi : Nat
+  deriving Repr, DecidableEq, BEq
+
+def Interval.contains (iv : Interval) (n : Nat) : Prop :=
+  iv.lo ≤ n ∧ n ≤ iv.hi
+
+def bitWidth : Nat → Nat
+  | 0 => 0
+  | n + 1 => bitWidth ((n + 1) / 2) + 1
+termination_by n => n
+
+theorem lt_two_pow_bitWidth (n : Nat) : n < 2 ^ bitWidth n := by
+  match n with
+  | 0 => simp [bitWidth]
+  | n + 1 =>
+    have ih := lt_two_pow_bitWidth ((n + 1) / 2)
+    rw [bitWidth, Nat.pow_succ]
+    omega
+
+def evalInterval (box : Nat → Interval) : LawExpr → Interval
+  | .var id => box id
+  | .const n => ⟨n, n⟩
+  | .add a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    ⟨ia.lo + ib.lo, ia.hi + ib.hi⟩
+  | .sub a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    ⟨ia.lo - ib.hi, ia.hi - ib.lo⟩
+  | .mulConst c e =>
+    let ie := evalInterval box e
+    ⟨c * ie.lo, c * ie.hi⟩
+  | .mul a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    ⟨ia.lo * ib.lo, ia.hi * ib.hi⟩
+  | .div a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨ia.lo / ib.lo, ia.lo / ib.lo⟩
+    else if ib.hi == 0 then ⟨0, 0⟩
+    else if 0 < ib.lo then ⟨ia.lo / ib.hi, ia.hi / ib.lo⟩
+    else ⟨0, ia.hi⟩
+  | .mod a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨ia.lo % ib.lo, ia.lo % ib.lo⟩
+    else if ib.hi == 0 then ia
+    else if 0 < ib.lo then ⟨0, Nat.min ia.hi (ib.hi - 1)⟩
+    else ⟨0, ia.hi⟩
+  | .bitAnd a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨Nat.land ia.lo ib.lo, Nat.land ia.lo ib.lo⟩
+    else ⟨0, Nat.min ia.hi ib.hi⟩
+  | .bitOr a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨Nat.lor ia.lo ib.lo, Nat.lor ia.lo ib.lo⟩
+    else ⟨Nat.max ia.lo ib.lo, 2 ^ bitWidth (Nat.max ia.hi ib.hi) - 1⟩
+  | .bitXor a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨Nat.xor ia.lo ib.lo, Nat.xor ia.lo ib.lo⟩
+    else ⟨0, 2 ^ bitWidth (Nat.max ia.hi ib.hi) - 1⟩
+  | .shiftLeft a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨ia.lo * 2 ^ ib.lo, ia.lo * 2 ^ ib.lo⟩
+    else ⟨ia.lo * 2 ^ ib.lo, ia.hi * 2 ^ ib.hi⟩
+  | .shiftRight a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    if ia.lo == ia.hi && ib.lo == ib.hi then ⟨ia.lo / 2 ^ ib.lo, ia.lo / 2 ^ ib.lo⟩
+    else
+      let lo' := if ib.hi ≤ 64 then ia.lo / 2 ^ ib.hi else 0
+      let hi' := if ib.lo ≤ 64 then ia.hi / 2 ^ ib.lo else ia.hi
+      ⟨lo', hi'⟩
+  | .wrap bits e =>
+    let ie := evalInterval box e
+    if ie.lo == ie.hi then ⟨ie.lo % 2 ^ bits, ie.lo % 2 ^ bits⟩
+    else ⟨0, Nat.min ie.hi (2 ^ bits - 1)⟩
+  | .min a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    ⟨Nat.min ia.lo ib.lo, Nat.min ia.hi ib.hi⟩
+  | .max a b =>
+    let ia := evalInterval box a
+    let ib := evalInterval box b
+    ⟨Nat.max ia.lo ib.lo, Nat.max ia.hi ib.hi⟩
+
+theorem evalInterval_sound (box : Nat → Interval) (env : Nat → Nat)
+    (hBox : ∀ i, (box i).contains (env i)) (e : LawExpr) :
+    (evalInterval box e).contains (e.eval env) := by
+  induction e with
+  | var id => exact hBox id
+  | const n => exact ⟨Nat.le_refl n, Nat.le_refl n⟩
+  | add a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    exact ⟨Nat.add_le_add hla hlb, Nat.add_le_add hha hhb⟩
+  | sub a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    omega
+  | mulConst c e ihe =>
+    obtain ⟨hl, hh⟩ := ihe
+    exact ⟨Nat.mul_le_mul_left c hl, Nat.mul_le_mul_left c hh⟩
+  | mul a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    exact ⟨Nat.mul_le_mul hla hlb, Nat.mul_le_mul hha hhb⟩
+  | div a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · split
+      · next hZero =>
+        have hb0 : b.eval env = 0 := by have := beq_iff_eq.mp hZero; omega
+        rw [hb0, Nat.div_zero]
+        exact ⟨Nat.le_refl 0, Nat.le_refl 0⟩
+      · split
+        · next hPos =>
+          constructor
+          · exact Nat.le_trans (Nat.div_le_div_left hhb (Nat.lt_of_lt_of_le hPos hlb)) (Nat.div_le_div_right hla)
+          · exact Nat.le_trans (Nat.div_le_div_right hha) (Nat.div_le_div_left hlb hPos)
+        · exact ⟨Nat.zero_le _, Nat.le_trans (Nat.div_le_self _ _) hha⟩
+  | mod a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · split
+      · next hZero =>
+        have hb0 : b.eval env = 0 := by have := beq_iff_eq.mp hZero; omega
+        rw [hb0, Nat.mod_zero]
+        exact ⟨hla, hha⟩
+      · split
+        · next hPos =>
+          have hbPos : 0 < b.eval env := Nat.lt_of_lt_of_le hPos hlb
+          have hLt : a.eval env % b.eval env < (evalInterval box b).hi :=
+            Nat.lt_of_lt_of_le (Nat.mod_lt _ hbPos) hhb
+          have hLe1 : a.eval env % b.eval env ≤ (evalInterval box a).hi :=
+            Nat.le_trans (Nat.mod_le _ _) hha
+          exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨hLe1, by omega⟩⟩
+        · exact ⟨Nat.zero_le _, Nat.le_trans (Nat.mod_le _ _) hha⟩
+  | bitAnd a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · exact ⟨Nat.zero_le _, Nat.le_min.mpr
+        ⟨Nat.le_trans Nat.and_le_left hha, Nat.le_trans Nat.and_le_right hhb⟩⟩
+  | bitOr a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · constructor
+      · exact Nat.max_le.mpr ⟨Nat.le_trans hla Nat.left_le_or, Nat.le_trans hlb Nat.right_le_or⟩
+      · have hBound := lt_two_pow_bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi)
+        have haLt : a.eval env < 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) :=
+          Nat.lt_of_le_of_lt hha (Nat.lt_of_le_of_lt (Nat.le_max_left _ _) hBound)
+        have hbLt : b.eval env < 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) :=
+          Nat.lt_of_le_of_lt hhb (Nat.lt_of_le_of_lt (Nat.le_max_right _ _) hBound)
+        have hOr := Nat.or_lt_two_pow haLt hbLt
+        change Nat.lor (a.eval env) (b.eval env) ≤ 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) - 1
+        have : Nat.lor (a.eval env) (b.eval env) = a.eval env ||| b.eval env := rfl
+        omega
+  | bitXor a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · constructor
+      · exact Nat.zero_le _
+      · have hBound := lt_two_pow_bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi)
+        have haLt : a.eval env < 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) :=
+          Nat.lt_of_le_of_lt hha (Nat.lt_of_le_of_lt (Nat.le_max_left _ _) hBound)
+        have hbLt : b.eval env < 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) :=
+          Nat.lt_of_le_of_lt hhb (Nat.lt_of_le_of_lt (Nat.le_max_right _ _) hBound)
+        have hXor : Nat.xor (a.eval env) (b.eval env) < 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) :=
+          Nat.xor_lt_two_pow haLt hbLt
+        change Nat.xor (a.eval env) (b.eval env) ≤ 2 ^ bitWidth (Nat.max (evalInterval box a).hi (evalInterval box b).hi) - 1
+        omega
+  | shiftLeft a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · constructor
+      · exact Nat.mul_le_mul hla (Nat.pow_le_pow_right (by decide) hlb)
+      · exact Nat.mul_le_mul hha (Nat.pow_le_pow_right (by decide) hhb)
+  | shiftRight a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hSing
+      have ha : a.eval env = (evalInterval box a).lo := by omega
+      have hb : b.eval env = (evalInterval box b).lo := by omega
+      rw [ha, hb]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · dsimp
+      constructor
+      · split
+        · exact Nat.le_trans (Nat.div_le_div_left (Nat.pow_le_pow_right (by decide) hhb) (Nat.pow_pos (a := 2) (by decide)))
+            (Nat.div_le_div_right hla)
+        · exact Nat.zero_le _
+      · split
+        · exact Nat.le_trans (Nat.div_le_div_right hha)
+            (Nat.div_le_div_left (Nat.pow_le_pow_right (by decide) hlb) (Nat.pow_pos (a := 2) (by decide)))
+        · exact Nat.le_trans (Nat.div_le_self _ _) hha
+  | wrap bits e ihe =>
+    obtain ⟨hl, hh⟩ := ihe
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    split
+    · next hSing =>
+      have he : e.eval env = (evalInterval box e).lo := by
+        have := beq_iff_eq.mp hSing
+        omega
+      rw [he]
+      exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · have hPowPos : 0 < 2 ^ bits := Nat.pow_pos (by decide)
+      have hModLt := Nat.mod_lt (e.eval env) hPowPos
+      have hLe1 : e.eval env % 2 ^ bits ≤ (evalInterval box e).hi := Nat.le_trans (Nat.mod_le _ _) hh
+      exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨hLe1, by omega⟩⟩
+  | min a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    exact ⟨Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) hla, Nat.le_trans (Nat.min_le_right _ _) hlb⟩,
+      Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) hha, Nat.le_trans (Nat.min_le_right _ _) hhb⟩⟩
+  | max a b iha ihb =>
+    obtain ⟨hla, hha⟩ := iha
+    obtain ⟨hlb, hhb⟩ := ihb
+    dsimp [evalInterval, Interval.contains, LawExpr.eval]
+    exact ⟨Nat.max_le.mpr ⟨Nat.le_trans hla (Nat.le_max_left _ _), Nat.le_trans hlb (Nat.le_max_right _ _)⟩,
+      Nat.max_le.mpr ⟨Nat.le_trans hha (Nat.le_max_left _ _), Nat.le_trans hhb (Nat.le_max_right _ _)⟩⟩
 
 /-! ## Concrete Unbounded Symbolic Law Witnesses -/
 

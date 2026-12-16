@@ -17,6 +17,7 @@ pub const mir = @import("verify/mir.zig");
 pub const rust_ffi = @import("interop/rust_ffi.zig");
 pub const rust_lift = @import("interop/rust_lift.zig");
 pub const codegen_zig = @import("codegen/codegen_zig.zig");
+pub const pool = @import("runtime/pool.zig");
 
 pub const Lexer = lexer.Lexer;
 pub const Token = lexer.Token;
@@ -38,6 +39,10 @@ pub const emitZig = codegen_zig.emitZig;
 pub const emitZigWithContainerTrace = @import("codegen/codegen_zig.zig").emitZigWithContainerTrace;
 
 test {
+    _ = point_mir;
+    _ = validated_llvm;
+    _ = pool;
+    _ = @import("runtime/pool_layout_test.zig");
     _ = @import("verify/source_rust.zig");
     _ = @import("tests/lexer_test.zig");
     _ = @import("tests/parser_test.zig");

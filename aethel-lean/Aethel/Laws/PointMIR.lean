@@ -1,5 +1,8 @@
 import Aethel.Laws.PointSource
 import Aethel.Laws.PointPermutation
+import Aethel.Laws.ZigLite
+import Aethel.Laws.LawOptimize
+import Aethel.Layout.CollectionBytes
 import Lean.Data.Json.Printer
 
 namespace Aethel.PointPackage
@@ -15,6 +18,15 @@ private def expr : LawExpr → Json
   | .add a b => node "add" [expr a, expr b]
   | .sub a b => node "subSat" [expr a, expr b]
   | .mulConst c e => node "mulConst" [toJson c, expr e]
+  | .mul a b => node "mul" [expr a, expr b]
+  | .div a b => node "div" [expr a, expr b]
+  | .mod a b => node "mod" [expr a, expr b]
+  | .bitAnd a b => node "bitAnd" [expr a, expr b]
+  | .bitOr a b => node "bitOr" [expr a, expr b]
+  | .bitXor a b => node "bitXor" [expr a, expr b]
+  | .shiftLeft a b => node "shiftLeft" [expr a, expr b]
+  | .shiftRight a b => node "shiftRight" [expr a, expr b]
+  | .wrap bits e => node "wrap" [toJson bits, expr e]
   | .min a b => node "min" [expr a, expr b]
   | .max a b => node "max" [expr a, expr b]
 
@@ -36,16 +48,29 @@ private def parameter (p : Parameter) : Json :=
 private def argument (a : Argument) : Json :=
   node "argument" [expr a.expression.symbolic]
 
+private def floatOpTag : Aethel.StrictFloat.BinOp → String
+  | .add => "fadd"
+  | .sub => "fsub"
+  | .mul => "fmul"
+  | .div => "fdiv"
+
 private def flow : Flow → Json
   | .ret value => node "return" [expr value]
   | .cont => node "cont"
   | .unreachable locals => node "unreachable" [.arr (locals.map parameter).toArray]
   | .bind id value next => node "bind" [toJson id, expr value, flow next]
+  | .castWidth id src dst value next =>
+    node "castWidth" [toJson id, toJson src.bits, toJson dst.bits, expr value, flow next]
+  | .floatBin id kind op lhs rhs next =>
+    node (floatOpTag op) [toJson id, toJson kind.format.numBits, expr lhs, expr rhs, flow next]
   | .callBind id callee args next => node "call" [toJson id, toJson callee, .arr (args.map expr).toArray, flow next]
   | .branch guard yes no => node "branch" [prop guard, flow yes, flow no]
   | .ifJoin guard yes no next => node "ifJoin" [prop guard, flow yes, flow no, flow next]
   | .whileLoop guard _ invariants measure body updates next =>
     node "while" [prop guard, .arr (invariants.map prop).toArray, expr measure, flow body,
+      .arr (updates.map fun (id, e) => .arr #[toJson id, expr e]).toArray, flow next]
+  | .whileUnmeasured guard _ invariants body updates next =>
+    node "whileUnmeasured" [prop guard, .arr (invariants.map prop).toArray, flow body,
       .arr (updates.map fun (id, e) => .arr #[toJson id, expr e]).toArray, flow next]
   | .forRange idx lo hi _ invariants body updates next =>
     node "for" [toJson idx, expr lo, expr hi, .arr (invariants.map prop).toArray, flow body,
@@ -88,9 +113,9 @@ structure MatchedMIR (package : CheckedSnapshot) (candidate : String) where
 
 /-- Compare every field after parsing the candidate. Runtime lowering consumes
     the independently admitted flow only. -/
-def checkMIR (package : CheckedSnapshot) (candidate : String) :
+def checkMIR (package : CheckedSnapshot) (candidate : String) (proofs : ScalarEvidence := {}) :
     Except String (MatchedMIR package candidate) := do
-  let admitted ← admitProofSource package
+  let admitted ← admitProofSource package proofs
   match parses : Json.parse candidate with
   | .error message => throw s!"invalid proof MIR: {message}"
   | .ok parsed =>
@@ -103,8 +128,53 @@ private def zigExpr : LawExpr → Except String String
   | .const n => .ok s!"@as(u64, {n})"
   | .add a b => return s!"({← zigExpr a} + {← zigExpr b})"
   | .sub a b => return s!"({← zigExpr a} -| {← zigExpr b})"
+  | .min (.add a b) (.const cap) | .min (.const cap) (.add a b) => do
+    -- Saturate in the source width, before a u64 carrier operation can trap.
+    let bits := Nat.log2 (cap + 1)
+    let lhs ← zigExpr a
+    let rhs ← zigExpr b
+    return s!"@as(u64, (@as(u{bits}, @truncate({lhs})) +| @as(u{bits}, @truncate({rhs}))))"
+  | .min (.mul a b) (.const cap) | .min (.const cap) (.mul a b) => do
+    -- Likewise, a wide product must not overflow before the saturation step.
+    let bits := Nat.log2 (cap + 1)
+    let lhs ← zigExpr a
+    let rhs ← zigExpr b
+    return s!"@as(u64, (@as(u{bits}, @truncate({lhs})) *| @as(u{bits}, @truncate({rhs}))))"
   | .min a b => return s!"@min({← zigExpr a}, {← zigExpr b})"
   | .max a b => return s!"@max({← zigExpr a}, {← zigExpr b})"
+  | .mul a b => return s!"(({← zigExpr a}) * ({← zigExpr b}))"
+  | .div a b => return s!"(({← zigExpr a}) / ({← zigExpr b}))"
+  | .mod a b => return s!"(({← zigExpr a}) % ({← zigExpr b}))"
+  | .bitAnd a b => return s!"(({← zigExpr a}) & ({← zigExpr b}))"
+  | .bitOr a b => return s!"(({← zigExpr a}) | ({← zigExpr b}))"
+  | .bitXor a b => return s!"(({← zigExpr a}) ^ ({← zigExpr b}))"
+  | .shiftLeft a b => return s!"(({← zigExpr a}) << @intCast({← zigExpr b}))"
+  | .shiftRight a b => return s!"(({← zigExpr a}) >> @intCast({← zigExpr b}))"
+  | .wrap bits (.shiftLeft lhs amount) => do
+    let left ← zigExpr lhs
+    let shift ← zigExpr amount
+    return s!"(if ({shift} >= {bits}) @as(u64, 0) else @as(u64, @as(u{bits}, @truncate(({left}) << @intCast({shift})))))"
+  | .wrap bits (.shiftRight lhs amount) => do
+    let left ← zigExpr lhs
+    let shift ← zigExpr amount
+    return s!"(if ({shift} >= {bits}) @as(u64, 0) else @as(u64, @as(u{bits}, @truncate(({left}) >> @intCast({shift})))))"
+  | .wrap bits (.sub (.add lhs (.const modulus)) rhs) => do
+    if modulus != 2 ^ bits then
+      return s!"@as(u64, @as(u{bits}, @truncate({← zigExpr (.sub (.add lhs (.const modulus)) rhs)})))"
+    let left ← zigExpr lhs
+    let right ← zigExpr rhs
+    -- sub_wrap is encoded as (lhs + 2^bits - rhs) mod 2^bits. Lower it
+    -- directly so the u64 case never materializes the unrepresentable 2^64.
+    return s!"@as(u64, (@as(u{bits}, @truncate({left})) -% @as(u{bits}, @truncate({right}))))"
+  | .wrap bits (.add a b) => do
+    let lhs ← zigExpr a
+    let rhs ← zigExpr b
+    return s!"@as(u64, (@as(u{bits}, @truncate({lhs})) +% @as(u{bits}, @truncate({rhs}))))"
+  | .wrap bits (.mul a b) => do
+    let lhs ← zigExpr a
+    let rhs ← zigExpr b
+    return s!"@as(u64, (@as(u{bits}, @truncate({lhs})) *% @as(u{bits}, @truncate({rhs}))))"
+  | .wrap bits e => return s!"@as(u64, @as(u{bits}, @truncate({← zigExpr e})))"
   | _ => .error "unsupported scalar operation in proof MIR lowering"
 
 private def zigProp : LawProp → Except String String
@@ -182,6 +252,9 @@ private def collectExprVars : LawExpr → List Nat
   | .const _ => []
   | .add a b | .sub a b | .min a b | .max a b => collectExprVars a ++ collectExprVars b
   | .mulConst _ a => collectExprVars a
+  | .mul a b | .div a b | .mod a b | .bitAnd a b | .bitOr a b | .bitXor a b
+  | .shiftLeft a b | .shiftRight a b => collectExprVars a ++ collectExprVars b
+  | .wrap _ a => collectExprVars a
 
 private def collectPropVars : LawProp → List Nat
   | .tt | .ff => []
@@ -202,29 +275,142 @@ private def collectUsedIds : Code → List Nat
     idx :: collectExprVars lo ++ collectExprVars hi ++ collectUsedIds body ++ (updates.map fun p => p.1 :: collectExprVars p.2).flatten ++ collectUsedIds next
   | .applyLaw _ _ next | .assert _ next => collectUsedIds next
 
-private def lowerVerifiedFn (f : VerifiedFn) : Except String String := do
-  let erased := f.flow.erase
-  let used := collectUsedIds erased
-  let paramDecls := (List.range f.params.length).map fun i => s!"local_{i}: u64"
-  let paramIgnores := ((List.range f.params.length).filter (!used.contains ·)).map fun i => s!"    _ = local_{i};\n"
-  let localDecls := ((collectBindIds erased).eraseDups.filter (· ≥ f.params.length)).map fun id =>
+private def collectFlowVars : Flow → List Nat
+  | .ret v => collectExprVars v
+  | .cont | .unreachable _ => []
+  | .bind _ v next | .castWidth _ _ _ v next => collectExprVars v ++ collectFlowVars next
+  | .floatBin _ _ _ l r next => collectExprVars l ++ collectExprVars r ++ collectFlowVars next
+  | .callBind _ _ args next => (args.map collectExprVars).flatten ++ collectFlowVars next
+  | .branch g yes no => collectPropVars g ++ collectFlowVars yes ++ collectFlowVars no
+  | .ifJoin g yes no next => collectPropVars g ++ collectFlowVars yes ++ collectFlowVars no ++ collectFlowVars next
+  | .whileLoop g _ _ _ body updates next | .whileUnmeasured g _ _ body updates next =>
+    collectPropVars g ++ collectFlowVars body ++ (updates.map fun p => p.1 :: collectExprVars p.2).flatten ++ collectFlowVars next
+  | .forRange idx lo hi _ _ body updates next =>
+    idx :: collectExprVars lo ++ collectExprVars hi ++ collectFlowVars body ++ (updates.map fun p => p.1 :: collectExprVars p.2).flatten ++ collectFlowVars next
+  | .obligations _ next | .assertion _ _ next | .application _ _ _ _ next => collectFlowVars next
+
+private def collectFlowBindIds : Flow → List Nat
+  | .ret _ | .cont | .unreachable _ => []
+  | .bind id _ next | .castWidth id _ _ _ next | .floatBin id _ _ _ _ next
+  | .callBind id _ _ next => id :: collectFlowBindIds next
+  | .branch _ yes no => collectFlowBindIds yes ++ collectFlowBindIds no
+  | .ifJoin _ yes no next => collectFlowBindIds yes ++ collectFlowBindIds no ++ collectFlowBindIds next
+  | .whileLoop _ _ _ _ body updates next | .whileUnmeasured _ _ _ body updates next =>
+    collectFlowBindIds body ++ updates.map Prod.fst ++ collectFlowBindIds next
+  | .forRange idx _ _ _ _ body updates next =>
+    idx :: collectFlowBindIds body ++ updates.map Prod.fst ++ collectFlowBindIds next
+  | .obligations _ next | .assertion _ _ next | .application _ _ _ _ next => collectFlowBindIds next
+
+private def zigTypeOfWidth (w : Width) : String :=
+  if w.isFloat then s!"f{w.bits}" else if w.isSigned then s!"i{w.bits}" else s!"u{w.bits}"
+
+private def libraryHeader :=
+  "const std = @import(\"std\");\npub const LawError = error{PreconditionViolation};\n" ++
+  "fn guardAdd(a: u64, b: u64) LawError!u64 { const r = @addWithOverflow(a, b); if (r[1] != 0) return error.PreconditionViolation; return r[0]; }\n" ++
+  "fn guardMul(a: u64, b: u64) LawError!u64 { const r = @mulWithOverflow(a, b); if (r[1] != 0) return error.PreconditionViolation; return r[0]; }\n" ++
+  "fn guardDiv(a: u64, b: u64) LawError!u64 { if (b == 0) return error.PreconditionViolation; return a / b; }\n" ++
+  "fn guardMod(a: u64, b: u64) LawError!u64 { if (b == 0) return error.PreconditionViolation; return a % b; }\n"
+
+/-- Outer arithmetic obligations can precede their operands' obligations.
+    Evaluate every partial operation safely even on invalid caller inputs. -/
+private def checkedGuard : ZigExpr → ZigExpr
+  | .bin .lt a (.u64 bound) =>
+    if bound == 2 ^ 64 then .bin .le (checkedGuard a) (.u64 (bound - 1))
+    else .bin .lt (checkedGuard a) (.u64 bound)
+  | .bin op a b =>
+    let x := checkedGuard a
+    let y := checkedGuard b
+    match op with
+    | .add => .call "try guardAdd" [x, y]
+    | .mul => .call "try guardMul" [x, y]
+    | .div => .call "try guardDiv" [x, y]
+    | .mod => .call "try guardMod" [x, y]
+    | _ => .bin op x y
+  | .not e => .not (checkedGuard e)
+  | .logicAnd a b => .logicAnd (checkedGuard a) (checkedGuard b)
+  | .logicOr a b => .logicOr (checkedGuard a) (checkedGuard b)
+  | .min a b => .min (checkedGuard a) (checkedGuard b)
+  | .max a b => .max (checkedGuard a) (checkedGuard b)
+  | .wrapCast n e => .wrapCast n (checkedGuard e)
+  | .wrapAdd n a b => .wrapAdd n (checkedGuard a) (checkedGuard b)
+  | .wrapSub n a b => .wrapSub n (checkedGuard a) (checkedGuard b)
+  | .wrapMul n a b => .wrapMul n (checkedGuard a) (checkedGuard b)
+  | .satAdd n a b => .satAdd n (checkedGuard a) (checkedGuard b)
+  | .satMul n a b => .satMul n (checkedGuard a) (checkedGuard b)
+  | .safeShiftLeft n a b => .safeShiftLeft n (checkedGuard a) (checkedGuard b)
+  | .safeShiftRight n a b => .safeShiftRight n (checkedGuard a) (checkedGuard b)
+  | e => e
+
+private def renderGuards (guards : List ZigExpr) : String :=
+  renderZigBlock "    " ⟨guards.map fun g =>
+    .ifElse (.not (checkedGuard g)) ⟨[.return (.ident "error.PreconditionViolation")]⟩ ⟨[]⟩⟩
+
+private def lowerVerifiedFn (libMode foldLaws : Bool) (f : VerifiedFn) : Except String String := do
+  let flowVal := if foldLaws then optimizeByLaws f else f.flow
+  let used := collectFlowVars flowVal
+  let ids := List.range f.params.length
+  let params := ids.map fun i => s!"local_{i}: u64"
+  let ignores := (ids.filter (!used.contains ·)).map fun i => s!"    _ = local_{i};\n"
+  let locals := ((collectFlowBindIds flowVal).eraseDups.filter (· ≥ f.params.length)).map fun id =>
     s!"    var local_{id}: u64 = 0;\n    _ = &local_{id};\n"
-  let body ← zigCode false "    " erased
-  return s!"fn fn_{f.name}({String.intercalate ", " paramDecls}) u64 \{\n" ++
-    String.join paramIgnores ++ String.join localDecls ++ body ++ "}\n"
+  let body := renderZigBlock "    " (← lowerFlow false "" none flowVal)
+  let helper := s!"fn fn_{f.name}({String.intercalate ", " params}) u64 \{\n" ++
+    String.join ignores ++ String.join locals ++ body ++ "}\n"
+  unless libMode do return helper
+  if f.resultWidth.bits > 64 || f.params.any (·.width.bits > 64) then
+    throw "Zig library scalars must fit the 64-bit runtime representation"
+  -- elaborateModuleAux prepends one implicit width fact per parameter.
+  let guards ← (f.preconditions.drop f.params.length).mapM (lowerFlowProp "")
+  let args := f.params.zipIdx.map fun (p, i) => s!"arg_{i}: {zigTypeOfWidth p.width}"
+  let conversions := f.params.zipIdx.map fun (p, i) =>
+    let value := if p.width.isFloat || p.width.isSigned then
+      s!"@as(u{p.width.bits}, @bitCast(arg_{i}))" else s!"arg_{i}"
+    s!"    const local_{i}: u64 = {value};\n"
+  let callArgs := ids.map fun i => s!"local_{i}"
+  let call := s!"fn_{f.name}({String.intercalate ", " callArgs})"
+  let narrowed := s!"@as(u{f.resultWidth.bits}, @intCast({call}))"
+  let result := if f.resultWidth.isSigned || f.resultWidth.isFloat then
+    s!"@as({zigTypeOfWidth f.resultWidth}, @bitCast({narrowed}))" else narrowed
+  let retTy := (if guards.isEmpty then "" else "LawError!") ++ zigTypeOfWidth f.resultWidth
+  return helper ++ s!"pub fn {f.name}({String.intercalate ", " args}) {retTy} \{\n" ++
+    String.join conversions ++ renderGuards guards ++ s!"    return {result};\n" ++ "}\n"
 
 def MatchedMIR.lowerZig {package : CheckedSnapshot} {candidate : String}
-    (matched : MatchedMIR package candidate) : Except String String := do
+    (matched : MatchedMIR package candidate) (foldLaws : Bool := true) (libMode : Bool := false) :
+    Except String String := do
+  let fn := matched.admitted.function
+  let fnDefs ← matched.admitted.functions.mapM (lowerVerifiedFn libMode foldLaws)
+  if libMode then
+    if (fn.name == "main" || fn.name == "__aethel_library_entry") && !fnDefs.isEmpty then return libraryHeader ++ String.join fnDefs
+    if matched.admitted.functions.any (·.name == fn.name) then
+      throw "duplicate Zig library export"
+    let entryDef ← lowerVerifiedFn true false ⟨fn.name, fn.parameters, fn.result, [], [], none, fn.flow⟩
+    return libraryHeader ++ String.join fnDefs ++ entryDef
+  else
+    unless fn.name == "main" && fn.parameters.isEmpty && fn.result == .u8 do
+      throw "native proof source requires fn main() -> u8"
+    let decls := (collectFlowBindIds fn.flow).eraseDups.map fun id =>
+      s!"    var local_{id}: u64 = 0;\n    _ = &local_{id};\n"
+    let bodyBlock ← lowerFlow true "" none fn.flow
+    let body := renderZigBlock "    " bodyBlock
+    -- Specialize the closed entry at Zig compile time. The linked instruction
+    -- bytes are checked separately against the original admitted flow.
+    return "const std = @import(\"std\");\n" ++ String.join fnDefs ++ "fn run() u8 {\n    @setEvalBranchQuota(1000000);\n" ++
+      String.join decls ++ body ++ "}\npub export fn _start() callconv(.naked) noreturn {\n" ++
+      "    asm volatile (\"movl $60, %%eax; movl %[code], %%edi; syscall\" : : [code] \"i\" (@as(u32, comptime run())) : .{.memory=true});\n}\n"
+
+/-- Lower only after exact comparison with the unfurled source MIR. The final
+    ELF checker still evaluates the original admitted program. -/
+def MatchedMIR.lowerLLVMInput {package : CheckedSnapshot} {candidate : String}
+    (matched : MatchedMIR package candidate) (foldLaws : Bool) : Except String String := do
   let fn := matched.admitted.function
   unless fn.name == "main" && fn.parameters.isEmpty && fn.result == .u8 do
     throw "native proof source requires fn main() -> u8"
-  let fnDefs ← matched.admitted.functions.mapM lowerVerifiedFn
-  let erased := fn.flow.erase
-  let decls := (collectBindIds erased).eraseDups.map fun id =>
-    s!"    var local_{id}: u64 = 0;\n    _ = &local_{id};\n"
-  let body ← zigCode true "    " erased
-  return "const std = @import(\"std\");\n" ++ String.join fnDefs ++ "fn run() u8 {\n" ++ String.join decls ++ body ++
-    "}\npub fn main() void {\n    const status = run();\n    if (status != 0) std.process.exit(status);\n}\n"
+  let mir := matched.admitted.mir
+  if !foldLaws || matched.admitted.functions.isEmpty then return mir.compress
+  let functions := matched.admitted.functions.map fun f =>
+    verifiedFnJson { f with flow := optimizeByLaws f }
+  return (mir.setObjVal! "functions" (.arr functions.toArray)).compress
 
 /-! ## Unified Collection Proof MIR & Lowering -/
 
@@ -310,236 +496,9 @@ def collectionMir {package : CheckedSnapshot} (admitted : AdmittedCollection pac
     ("functions", .arr (admitted.functions.map arrFnJson).toArray)
   ]
 
-private def zigArrExpr (pfx : String) : ArrExpr → Except String String
-  | .var id => .ok s!"{pfx}local_{id}"
-  | .const n => .ok s!"@as(u64, {n})"
-  | .arrLen a => .ok s!"@as(u64, {pfx}local_arrlen_{a})"
-  | .select (.var a) idx => return s!"{pfx}arr_{a}[{← zigArrExpr pfx idx}]"
-  | .add a b => return s!"({← zigArrExpr pfx a} + {← zigArrExpr pfx b})"
-  | .sub a b => return s!"({← zigArrExpr pfx a} -| {← zigArrExpr pfx b})"
-  | .min a b => return s!"@min({← zigArrExpr pfx a}, {← zigArrExpr pfx b})"
-  | .max a b => return s!"@max({← zigArrExpr pfx a}, {← zigArrExpr pfx b})"
-  | .mulConst c e => return s!"(@as(u64, {c}) * {← zigArrExpr pfx e})"
-  | _ => .error "unsupported array expression in proof MIR lowering"
-
-private def zigArrProp (pfx : String) : ArrProp → Except String String
-  | .tt => .ok "true"
-  | .ff => .ok "false"
-  | .eq a b => return s!"({← zigArrExpr pfx a} == {← zigArrExpr pfx b})"
-  | .ne a b => return s!"({← zigArrExpr pfx a} != {← zigArrExpr pfx b})"
-  | .le a b => return s!"({← zigArrExpr pfx a} <= {← zigArrExpr pfx b})"
-  | .lt a b => return s!"({← zigArrExpr pfx a} < {← zigArrExpr pfx b})"
-  | .not p => return s!"(!({← zigArrProp pfx p}))"
-  | .and p q => return s!"(({← zigArrProp pfx p}) and ({← zigArrProp pfx q}))"
-  | .or p q => return s!"(({← zigArrProp pfx p}) or ({← zigArrProp pfx q}))"
-  | _ => .error "unsupported array proposition in runtime branch"
-
-mutual
-  private partial def collectArrTermLocalIds : ArrTerm → List Nat
-    | .var _ => []
-    | .store base idx value =>
-        collectArrTermLocalIds base ++ collectArrExprLocalIds idx ++ collectArrExprLocalIds value
-    | .swapTerm base i j =>
-        collectArrTermLocalIds base ++ collectArrExprLocalIds i ++ collectArrExprLocalIds j
-
-  private partial def collectArrExprLocalIds : ArrExpr → List Nat
-    | .var id => [id]
-    | .const _ | .arrLen _ => []
-    | .select arr idx => collectArrTermLocalIds arr ++ collectArrExprLocalIds idx
-    | .add a b | .sub a b | .min a b | .max a b =>
-        collectArrExprLocalIds a ++ collectArrExprLocalIds b
-    | .mulConst _ e => collectArrExprLocalIds e
-end
-
-private partial def collectArrPropLocalIds : ArrProp → List Nat
-  | .tt | .ff | .perm _ _ => []
-  | .eq a b | .ne a b | .le a b | .lt a b =>
-      collectArrExprLocalIds a ++ collectArrExprLocalIds b
-  | .not p => collectArrPropLocalIds p
-  | .and p q | .or p q | .imp p q =>
-      collectArrPropLocalIds p ++ collectArrPropLocalIds q
-  | .forallRange _ lo hi body =>
-      collectArrExprLocalIds lo ++ collectArrExprLocalIds hi ++ collectArrPropLocalIds body
-
-private partial def collectArrLocalIds : ArrFlow → List Nat
-  | .ret value => collectArrExprLocalIds value
-  | .cont | .unreachable => []
-  | .bind id value next => id :: collectArrExprLocalIds value ++ collectArrLocalIds next
-  | .branch guard yes no =>
-      collectArrPropLocalIds guard ++ collectArrLocalIds yes ++ collectArrLocalIds no
-  | .ifJoin guard yes no next =>
-      collectArrPropLocalIds guard ++ collectArrLocalIds yes ++ collectArrLocalIds no ++ collectArrLocalIds next
-  | .whileLoop guard invariants measure body updates _ next =>
-      collectArrPropLocalIds guard ++ (invariants.map collectArrPropLocalIds).flatten ++
-        collectArrExprLocalIds measure ++ (updates.map fun (id, value) => id :: collectArrExprLocalIds value).flatten ++
-        collectArrLocalIds body ++ collectArrLocalIds next
-  | .forRange idx lo hi invariants body updates _ next =>
-      idx :: collectArrExprLocalIds lo ++ collectArrExprLocalIds hi ++
-        (invariants.map collectArrPropLocalIds).flatten ++
-        (updates.map fun (id, value) => id :: collectArrExprLocalIds value).flatten ++
-        collectArrLocalIds body ++ collectArrLocalIds next
-  | .obligations goals next | .assert goals next =>
-      (goals.map collectArrPropLocalIds).flatten ++ collectArrLocalIds next
-  | .arrayInit _ elems next =>
-      (elems.map collectArrExprLocalIds).flatten ++ collectArrLocalIds next
-  | .arrayRead dst _ idx next =>
-      dst :: collectArrExprLocalIds idx ++ collectArrLocalIds next
-  | .arrayWrite _ _ idx value next =>
-      collectArrExprLocalIds idx ++ collectArrExprLocalIds value ++ collectArrLocalIds next
-  | .arraySwap _ _ i j next =>
-      collectArrExprLocalIds i ++ collectArrExprLocalIds j ++ collectArrLocalIds next
-  | .arrayCopy _ _ next => collectArrLocalIds next
-  | .call _ scalarArgs _ resultId _ pres posts body next =>
-      resultId :: (scalarArgs.map fun (_, value) => collectArrExprLocalIds value).flatten ++
-        (pres.map collectArrPropLocalIds).flatten ++ (posts.map collectArrPropLocalIds).flatten ++
-        collectArrLocalIds body ++ collectArrLocalIds next
-
-mutual
-  private partial def collectArrTermIds : ArrTerm → List Nat
-    | .var arr => [arr]
-    | .store base idx value => collectArrTermIds base ++ collectArrExprIds idx ++ collectArrExprIds value
-    | .swapTerm base i j => collectArrTermIds base ++ collectArrExprIds i ++ collectArrExprIds j
-
-  private partial def collectArrExprIds : ArrExpr → List Nat
-    | .var _ | .const _ => []
-    | .arrLen arr => [arr]
-    | .select arr idx => collectArrTermIds arr ++ collectArrExprIds idx
-    | .add a b | .sub a b | .min a b | .max a b => collectArrExprIds a ++ collectArrExprIds b
-    | .mulConst _ e => collectArrExprIds e
-end
-
-private partial def collectArrPropIds : ArrProp → List Nat
-  | .tt | .ff => []
-  | .eq a b | .ne a b | .le a b | .lt a b => collectArrExprIds a ++ collectArrExprIds b
-  | .not p => collectArrPropIds p
-  | .and p q | .or p q | .imp p q => collectArrPropIds p ++ collectArrPropIds q
-  | .forallRange _ lo hi body => collectArrExprIds lo ++ collectArrExprIds hi ++ collectArrPropIds body
-  | .perm left right => [left, right]
-
-private partial def collectArrIds : ArrFlow → List Nat
-  | .ret value => collectArrExprIds value
-  | .cont | .unreachable => []
-  | .bind _ value next => collectArrExprIds value ++ collectArrIds next
-  | .branch guard yes no => collectArrPropIds guard ++ collectArrIds yes ++ collectArrIds no
-  | .ifJoin guard yes no next => collectArrPropIds guard ++ collectArrIds yes ++ collectArrIds no ++ collectArrIds next
-  | .whileLoop guard invariants measure body updates arrUpdates next =>
-      collectArrPropIds guard ++ (invariants.map collectArrPropIds).flatten ++ collectArrExprIds measure ++
-        (updates.map fun (_, value) => collectArrExprIds value).flatten ++
-        (arrUpdates.map fun (dst, src) => [dst, src]).flatten ++ collectArrIds body ++ collectArrIds next
-  | .forRange _ lo hi invariants body updates arrUpdates next =>
-      collectArrExprIds lo ++ collectArrExprIds hi ++ (invariants.map collectArrPropIds).flatten ++
-        (updates.map fun (_, value) => collectArrExprIds value).flatten ++
-        (arrUpdates.map fun (dst, src) => [dst, src]).flatten ++ collectArrIds body ++ collectArrIds next
-  | .obligations goals next | .assert goals next =>
-      (goals.map collectArrPropIds).flatten ++ collectArrIds next
-  | .arrayInit id elems next =>
-      id :: (elems.map collectArrExprIds).flatten ++ collectArrIds next
-  | .arrayRead _ arr idx next => arr :: collectArrExprIds idx ++ collectArrIds next
-  | .arrayWrite dst src idx value next =>
-      dst :: src :: collectArrExprIds idx ++ collectArrExprIds value ++ collectArrIds next
-  | .arraySwap dst src i j next =>
-      dst :: src :: collectArrExprIds i ++ collectArrExprIds j ++ collectArrIds next
-  | .arrayCopy dst src next => dst :: src :: collectArrIds next
-  | .call _ scalarArgs arrayArgs _ outputs pres posts body next =>
-      (arrayArgs.map fun (formal, actual) => [formal, actual]).flatten ++
-        (outputs.map fun (dst, src) => [dst, src]).flatten ++
-        (scalarArgs.map fun (_, value) => collectArrExprIds value).flatten ++
-        (pres.map collectArrPropIds).flatten ++ (posts.map collectArrPropIds).flatten ++
-        collectArrIds body ++ collectArrIds next
-
-private partial def maxArrInitLength : ArrFlow → Nat
-  | .ret _ | .cont | .unreachable => 0
-  | .bind _ _ next | .obligations _ next | .assert _ next => maxArrInitLength next
-  | .branch _ yes no => max (maxArrInitLength yes) (maxArrInitLength no)
-  | .ifJoin _ yes no next => max (maxArrInitLength yes) (max (maxArrInitLength no) (maxArrInitLength next))
-  | .whileLoop _ _ _ body _ _ next => max (maxArrInitLength body) (maxArrInitLength next)
-  | .forRange _ _ _ _ body _ _ next => max (maxArrInitLength body) (maxArrInitLength next)
-  | .call _ _ _ _ _ _ _ body next => max (maxArrInitLength body) (maxArrInitLength next)
-  | .arrayInit _ elems next => max elems.length (maxArrInitLength next)
-  | .arrayRead _ _ _ next | .arrayWrite _ _ _ _ next | .arraySwap _ _ _ _ next | .arrayCopy _ _ next => maxArrInitLength next
-
-private partial def zigArrCode (capacity : Nat) (castU8 : Bool) (pfx indent : String) (returnLabel : Option String) :
-    ArrFlow → Except String String
-  | .ret v =>
-    match returnLabel with
-    | some label => return s!"{indent}break :{label} {← zigArrExpr pfx v};\n"
-    | none =>
-      if castU8 then return s!"{indent}return @intCast({← zigArrExpr pfx v});\n"
-      else return s!"{indent}return {← zigArrExpr pfx v};\n"
-  | .cont => .ok ""
-  | .unreachable => .ok s!"{indent}unreachable;\n"
-  | .bind id v next =>
-    return s!"{indent}{pfx}local_{id} = {← zigArrExpr pfx v};\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .branch g yes no => do
-    return s!"{indent}if ({← zigArrProp pfx g}) \{\n{← zigArrCode capacity castU8 pfx (indent ++ "    ") returnLabel yes}{indent}} else \{\n{← zigArrCode capacity castU8 pfx (indent ++ "    ") returnLabel no}{indent}}\n"
-  | .ifJoin g yes no next => do
-    return s!"{indent}if ({← zigArrProp pfx g}) \{\n{← zigArrCode capacity castU8 pfx (indent ++ "    ") returnLabel yes}{indent}} else \{\n{← zigArrCode capacity castU8 pfx (indent ++ "    ") returnLabel no}{indent}}\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .obligations _ next | .assert _ next => zigArrCode capacity castU8 pfx indent returnLabel next
-  | .arrayInit id elems next => do
-    let es ← elems.mapM (zigArrExpr pfx)
-    let stores := String.join (es.zipIdx.map fun (e, i) => s!"{indent}{pfx}arr_{id}[{i}] = {e};\n")
-    return s!"{indent}{stores}{indent}{pfx}local_arrlen_{id} = {elems.length};\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .arrayRead dst arr idx next => do
-    return s!"{indent}{pfx}local_{dst} = {pfx}arr_{arr}[{← zigArrExpr pfx idx}];\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .arrayWrite dst src idx val next => do
-    return s!"{indent}{pfx}arr_{dst} = {pfx}arr_{src};\n{indent}{pfx}local_arrlen_{dst} = {pfx}local_arrlen_{src};\n{indent}{pfx}arr_{dst}[{← zigArrExpr pfx idx}] = {← zigArrExpr pfx val};\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .arraySwap dst src i j next => do
-    return s!"{indent}{pfx}arr_{dst} = {pfx}arr_{src};\n{indent}{pfx}local_arrlen_{dst} = {pfx}local_arrlen_{src};\n{indent}\{\n{indent}    const {pfx}__sw_i_{dst} = {← zigArrExpr pfx i};\n{indent}    const {pfx}__sw_j_{dst} = {← zigArrExpr pfx j};\n{indent}    const {pfx}__sw_t_{dst} = {pfx}arr_{dst}[{pfx}__sw_i_{dst}];\n{indent}    {pfx}arr_{dst}[{pfx}__sw_i_{dst}] = {pfx}arr_{dst}[{pfx}__sw_j_{dst}];\n{indent}    {pfx}arr_{dst}[{pfx}__sw_j_{dst}] = {pfx}__sw_t_{dst};\n{indent}}\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .arrayCopy dst src next => do
-    return s!"{indent}{pfx}arr_{dst} = {pfx}arr_{src};\n{indent}{pfx}local_arrlen_{dst} = {pfx}local_arrlen_{src};\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .whileLoop guard _ _ body updates arrUpdates next => do
-    let guardCode ← zigArrProp pfx guard
-    let bodyCode ← zigArrCode capacity castU8 pfx (indent ++ "    ") returnLabel body
-    let scalarTemps ← updates.mapM fun (id, value) => do
-      return s!"{indent}    const {pfx}__loop_tmp_{id} = {← zigArrExpr pfx value};\n"
-    let scalarAssignments := String.join (updates.map fun (id, _) =>
-      s!"{indent}    {pfx}local_{id} = {pfx}__loop_tmp_{id};\n")
-    let arrayTemps := String.join (arrUpdates.map fun (dst, src) =>
-      s!"{indent}    const {pfx}__loop_arr_{dst} = {pfx}arr_{src};\n{indent}    const {pfx}__loop_len_{dst} = {pfx}local_arrlen_{src};\n")
-    let arrayAssignments := String.join (arrUpdates.map fun (dst, _) =>
-      s!"{indent}    {pfx}arr_{dst} = {pfx}__loop_arr_{dst};\n{indent}    {pfx}local_arrlen_{dst} = {pfx}__loop_len_{dst};\n")
-    return s!"{indent}while ({guardCode}) \{\n{bodyCode}{String.join scalarTemps}{arrayTemps}{scalarAssignments}{arrayAssignments}{indent}}\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .forRange idx lo hi _ body updates arrUpdates next => do
-    let loCode ← zigArrExpr pfx lo
-    let hiCode ← zigArrExpr pfx hi
-    let bodyCode ← zigArrCode capacity castU8 pfx (indent ++ "    ") returnLabel body
-    let scalarTemps ← updates.mapM fun (id, value) => do
-      return s!"{indent}    const {pfx}__loop_tmp_{id} = {← zigArrExpr pfx value};\n"
-    let scalarAssignments := String.join (updates.map fun (id, _) =>
-      s!"{indent}    {pfx}local_{id} = {pfx}__loop_tmp_{id};\n")
-    let arrayTemps := String.join (arrUpdates.map fun (dst, src) =>
-      s!"{indent}    const {pfx}__loop_arr_{dst} = {pfx}arr_{src};\n{indent}    const {pfx}__loop_len_{dst} = {pfx}local_arrlen_{src};\n")
-    let arrayAssignments := String.join (arrUpdates.map fun (dst, _) =>
-      s!"{indent}    {pfx}arr_{dst} = {pfx}__loop_arr_{dst};\n{indent}    {pfx}local_arrlen_{dst} = {pfx}__loop_len_{dst};\n")
-    return s!"{indent}{pfx}local_{idx} = {loCode};\n{indent}const {pfx}__hi_{idx} = {hiCode};\n{indent}while ({pfx}local_{idx} < {pfx}__hi_{idx}) \{\n{bodyCode}{String.join scalarTemps}{arrayTemps}{scalarAssignments}{arrayAssignments}{indent}    {pfx}local_{idx} = {pfx}local_{idx} + 1;\n{indent}}\n{← zigArrCode capacity castU8 pfx indent returnLabel next}"
-  | .call callee scalarArgs arrayArgs resultId outputs _ _ body next => do
-    let scopeName := s!"{pfx}call_{callee}_{resultId}"
-    let bodyPrefix := s!"{scopeName}_"
-    let scalarInputs ← scalarArgs.mapM fun (formal, value) => do
-      return s!"{indent}const {scopeName}_arg_{formal}: u64 = {← zigArrExpr pfx value};\n"
-    let arrayInputs := String.join (arrayArgs.map fun (formal, actual) =>
-      s!"{indent}const {scopeName}_array_{formal}: [{capacity}]u64 = {pfx}arr_{actual};\n{indent}const {scopeName}_len_{formal}: usize = {pfx}local_arrlen_{actual};\n")
-    let usedLocals := collectArrLocalIds body ++ scalarArgs.map Prod.fst
-    let callLocals := usedLocals.eraseDups
-    let scalarDecls := String.join (callLocals.map fun id =>
-      s!"{indent}    var {bodyPrefix}local_{id}: u64 = 0;\n{indent}    _ = &{bodyPrefix}local_{id};\n")
-    let usedArrays := collectArrIds body ++ arrayArgs.map Prod.fst ++ outputs.map Prod.snd
-    let callArrays := usedArrays.eraseDups
-    let arrayDecls := String.join (callArrays.map fun id =>
-      s!"{indent}    var {bodyPrefix}arr_{id}: [{capacity}]u64 = undefined;\n{indent}    _ = &{bodyPrefix}arr_{id};\n{indent}    var {bodyPrefix}local_arrlen_{id}: usize = 0;\n{indent}    _ = &{bodyPrefix}local_arrlen_{id};\n")
-    let inputBinds := String.join (scalarArgs.map fun (formal, _) =>
-      s!"{indent}    {bodyPrefix}local_{formal} = {scopeName}_arg_{formal};\n") ++
-      String.join (arrayArgs.map fun (formal, _) =>
-        s!"{indent}    {bodyPrefix}arr_{formal} = {scopeName}_array_{formal};\n{indent}    {bodyPrefix}local_arrlen_{formal} = {scopeName}_len_{formal};\n")
-    let bodyCode ← zigArrCode capacity castU8 bodyPrefix (indent ++ "    ") (some scopeName) body
-    let resultTemp := s!"{scopeName}_result"
-    let resultDecl := s!"{indent}const {resultTemp}: u64 = {scopeName}: \{\n"
-    let copyBack := s!"{indent}{pfx}local_{resultId} = {resultTemp};\n" ++
-      String.join (outputs.map fun (dst, src) =>
-        s!"{indent}{pfx}arr_{dst} = {bodyPrefix}arr_{src};\n{indent}{pfx}local_arrlen_{dst} = {bodyPrefix}local_arrlen_{src};\n")
-    let callCode := String.join scalarInputs ++ arrayInputs ++ scalarDecls ++ arrayDecls ++ inputBinds ++
-      resultDecl ++ bodyCode ++ indent ++ "};\n" ++ copyBack
-    return callCode ++ (← zigArrCode capacity castU8 pfx indent returnLabel next)
+/-- The canonical initializer-length traversal now lives in
+`PointPermutation` as `CollSource.maxArrInitLength` (Task 5); the collection
+capacity bound is `CollSource.collectionBound`. -/
 
 def isCollectionSource (package : CheckedSnapshot) : Bool :=
   let entrySrc := match package.snapshot.modules.find? (·.key == package.snapshot.entry) with
@@ -550,23 +509,47 @@ def isCollectionSource (package : CheckedSnapshot) : Bool :=
     | .sym "[" | .ident "swap" | .ident "perm" | .ident "forall" => true
     | _ => false
 
-def admitAnyProofSource (package : CheckedSnapshot) : Except String String := do
+def admitAnyProofSource (package : CheckedSnapshot) (proofs : ScalarEvidence := {}) : Except String String := do
   if isCollectionSource package then
     let admitted ← admitCollectionProofSource package
     return admitted.function.name
   else
-    let admitted ← admitProofSource package
+    let admitted ← admitProofSource package proofs
     return admitted.function.name
 
-def emitAnyProofMIR (package : CheckedSnapshot) : Except String String := do
+def emitAnyProofMIR (package : CheckedSnapshot) (_foldLaws : Bool := true) (proofs : ScalarEvidence := {}) : Except String String := do
   if isCollectionSource package then
     let admitted ← admitCollectionProofSource package
     return (collectionMir admitted).compress
   else
-    let admitted ← admitProofSource package
+    let admitted ← admitProofSource package proofs
     return admitted.mir.compress
 
-def checkAndLowerAnyProofMIR (package : CheckedSnapshot) (candidate : String) : Except String String := do
+private def lowerCollectionFn (fn : ArrFn) (libMode : Bool) : Except String String := do
+  if fn.params.any (·.isArray) then throw "Zig library array parameters are unsupported"
+  let capacity := max 1 (CollSource.maxArrInitLength fn.flow.erase)
+  let locals := (usedLocalIds fn.flow.erase ++ fn.params.map (·.id)).eraseDups
+  let declarations := String.join (locals.map fun id =>
+    s!"    var local_{id}: u64 = 0;\n    _ = &local_{id};\n")
+  let arrays := (usedArrayIds fn.flow.erase).eraseDups
+  let arrayDeclarations := String.join (arrays.map fun id =>
+    s!"    var arr_{id}: [{capacity}]u64 = undefined;\n    _ = &arr_{id};\n    var local_arrlen_{id}: usize = 0;\n    _ = &local_arrlen_{id};\n")
+  if !libMode then
+    let body := renderZigBlock "    " (← lowerArr capacity true "" none fn.flow.erase)
+    return "const std = @import(\"std\");\nfn run() u8 {\n" ++ declarations ++ arrayDeclarations ++ body ++
+      "}\npub fn main() void {\n    const status = run();\n    if (status != 0) std.process.exit(status);\n}\n"
+  let guards ← fn.preconditions.mapM (lowerProp "")
+  let args := fn.params.map fun p => s!"arg_{p.id}: u{p.bits}"
+  let inputs := fn.params.map fun p => s!"    local_{p.id} = arg_{p.id};\n"
+  let retTy := (if guards.isEmpty then "" else "LawError!") ++ s!"u{fn.resultBits}"
+  let resultBody ← lowerArr capacity false "" (some "result") fn.flow.erase
+  let result := renderZigBlock "    " ⟨[.constLabelledBlock "value" "result" .u64 resultBody]⟩
+  return s!"pub fn {fn.name}({String.intercalate ", " args}) {retTy} \{\n" ++
+    declarations ++ String.join inputs ++ renderGuards guards ++ arrayDeclarations ++ result ++
+    s!"    return @as(u{fn.resultBits}, @intCast(value));\n" ++ "}\n"
+
+def checkAndLowerAnyProofMIR (package : CheckedSnapshot) (candidate : String)
+    (foldLaws : Bool := true) (libMode : Bool := false) (proofs : ScalarEvidence := {}) : Except String String := do
   if isCollectionSource package then
     let admitted ← admitCollectionProofSource package
     match Json.parse candidate with
@@ -574,21 +557,360 @@ def checkAndLowerAnyProofMIR (package : CheckedSnapshot) (candidate : String) : 
     | .ok parsed =>
       if parsed.compress == (collectionMir admitted).compress then
         let fn := admitted.function
-        unless fn.name == "main" && fn.params.isEmpty && fn.resultBits == 8 do
+        unless libMode || (fn.name == "main" && fn.params.isEmpty && fn.resultBits == 8) do
           throw "native collection proof source requires fn main() -> u8"
-        let capacity := max 1 (maxArrInitLength fn.flow.erase)
-        let body ← zigArrCode capacity true "" "    " none fn.flow.erase
-        let locals := (collectArrLocalIds fn.flow.erase).eraseDups
-        let declarations := String.join (locals.map fun id =>
-          s!"    var local_{id}: u64 = 0;\n    _ = &local_{id};\n")
-        let arrays := (collectArrIds fn.flow.erase).eraseDups
-        let arrayDeclarations := String.join (arrays.map fun id =>
-          s!"    var arr_{id}: [{capacity}]u64 = undefined;\n    _ = &arr_{id};\n    var local_arrlen_{id}: usize = 0;\n    _ = &local_arrlen_{id};\n")
-        return "const std = @import(\"std\");\nfn run() u8 {\n" ++ declarations ++ arrayDeclarations ++ body ++
-          "}\npub fn main() void {\n    const status = run();\n    if (status != 0) std.process.exit(status);\n}\n"
+        if libMode then
+          let exports := admitted.functions.filter (·.name != "main")
+          let exports := if exports.isEmpty then [fn] else exports
+          return libraryHeader ++ String.join (← exports.mapM (lowerCollectionFn · true))
+        lowerCollectionFn fn false
       else throw "proof MIR differs from the checked collection source"
   else
-    let matched ← checkMIR package candidate
-    matched.lowerZig
+    let matched ← checkMIR package candidate proofs
+    matched.lowerZig foldLaws libMode
+
+/-! ## Task 5: finite aligned allocation plan -/
+
+open Aethel.CollectionBytes
+
+/-- Cantor pairing `(a+b)² + a`, injective on pairs. -/
+def pairNat (a b : Nat) : Nat := (a + b) * (a + b) + a
+
+theorem pairNat_inj {a b c d : Nat} (h : pairNat a b = pairNat c d) : a = c ∧ b = d := by
+  have hlt1 : pairNat a b < ((a + b) + 1) * ((a + b) + 1) := by
+    unfold pairNat
+    have hexp : ((a + b) + 1) * ((a + b) + 1) = (a + b) * (a + b) + 2 * (a + b) + 1 := by
+      rw [Nat.add_mul, Nat.mul_add, Nat.mul_add]
+      simp only [Nat.mul_one, Nat.one_mul]
+      omega
+    rw [hexp]
+    omega
+  have hlt2 : pairNat c d < ((c + d) + 1) * ((c + d) + 1) := by
+    unfold pairNat
+    have hexp : ((c + d) + 1) * ((c + d) + 1) = (c + d) * (c + d) + 2 * (c + d) + 1 := by
+      rw [Nat.add_mul, Nat.mul_add, Nat.mul_add]
+      simp only [Nat.mul_one, Nat.one_mul]
+      omega
+    rw [hexp]
+    omega
+  have hge1 : (a + b) * (a + b) ≤ pairNat a b := Nat.le_add_right _ _
+  have hge2 : (c + d) * (c + d) ≤ pairNat c d := Nat.le_add_right _ _
+  have hseq : a + b = c + d := by
+    rcases Nat.lt_trichotomy (a + b) (c + d) with hlt | heq | hgt
+    · exfalso
+      have hstep : ((a + b) + 1) * ((a + b) + 1) ≤ (c + d) * (c + d) :=
+        Nat.mul_le_mul (by omega) (by omega)
+      omega
+    · exact heq
+    · exfalso
+      have hstep : ((c + d) + 1) * ((c + d) + 1) ≤ (a + b) * (a + b) :=
+        Nat.mul_le_mul (by omega) (by omega)
+      omega
+  have hsq : (a + b) * (a + b) = (c + d) * (c + d) := by rw [hseq]
+  have hac : a = c := by
+    unfold pairNat at h
+    omega
+  exact ⟨hac, by omega⟩
+
+/-- Globally injective handle naming for the initial-state construction. -/
+def collectionHandle (owner i k : Nat) : Core.HandleId :=
+  pairNat (pairNat owner i) k
+
+theorem collectionHandle_inj : ∀ o₁ i₁ k₁ o₂ i₂ k₂,
+    collectionHandle o₁ i₁ k₁ = collectionHandle o₂ i₂ k₂ →
+    o₁ = o₂ ∧ i₁ = i₂ ∧ k₁ = k₂ := by
+  intro o₁ i₁ k₁ o₂ i₂ k₂ h
+  obtain ⟨h1, h2⟩ := pairNat_inj h
+  obtain ⟨h3, h4⟩ := pairNat_inj h1
+  exact ⟨h3, h4, h2⟩
+
+/-- Descriptor for array `id`: owner is the array ID itself (globally unique),
+capacity is the global bound, base is `id`-indexed eight-byte-aligned slot. -/
+def collectionAllocDescriptor (bound width id : Nat) : CollectionArrayAlloc :=
+  ⟨id, id, width, bound, id * bound * 8, (id + 1) * bound * 8⟩
+
+def collectionAllocOf (widths : ArrWidthCtx) (bound : Nat) (ids : List Nat) :
+    Nat → Option CollectionArrayAlloc :=
+  fun id => if id ∈ ids then
+    (widths.arrayBits id).map (collectionAllocDescriptor bound · id) else none
+
+theorem collectionAllocOf_eq_some_iff {widths : ArrWidthCtx} {bound : Nat} {ids : List Nat}
+    {id : Nat} {a : CollectionArrayAlloc} :
+    collectionAllocOf widths bound ids id = some a ↔
+      id ∈ ids ∧ ∃ w, widths.arrayBits id = some w ∧
+        a = collectionAllocDescriptor bound w id := by
+  by_cases hmem : id ∈ ids
+  · constructor
+    · intro h
+      have h2 : (widths.arrayBits id).map (collectionAllocDescriptor bound · id) = some a := by
+        simpa [collectionAllocOf, hmem] using h
+      obtain ⟨w, hw, rfl⟩ := Option.map_eq_some_iff.mp h2
+      exact ⟨hmem, w, hw, rfl⟩
+    · rintro ⟨-, w, hw, rfl⟩
+      simp [collectionAllocOf, hmem, hw]
+  · constructor
+    · intro h; simp [collectionAllocOf, hmem] at h
+    · rintro ⟨h2, -⟩; exact absurd h2 hmem
+
+theorem collectionAllocDescriptor_regionEnd {bound width id : Nat} :
+    (collectionAllocDescriptor bound width id).regionEnd =
+      id * bound * 8 + bound * 8 := by
+  simp only [CollectionArrayAlloc.regionEnd, CollectionArrayAlloc.regionSize,
+    collectionAllocDescriptor]
+
+theorem collectionAllocOf_valid {widths : ArrWidthCtx} {bound : Nat} {ids : List Nat}
+    (hWidthLe : ∀ id w, widths.arrayBits id = some w → w ≤ 32) :
+    AllocMapValid (collectionAllocOf widths bound ids) widths bound where
+  width_eq := by
+    intro id a h
+    obtain ⟨-, w, hw, rfl⟩ := collectionAllocOf_eq_some_iff.mp h
+    exact hw
+  width_le := by
+    intro id a h
+    obtain ⟨-, w, hw, rfl⟩ := collectionAllocOf_eq_some_iff.mp h
+    exact hWidthLe id w hw
+  fitsLimit := by
+    intro id a h
+    obtain ⟨-, w, _, rfl⟩ := collectionAllocOf_eq_some_iff.mp h
+    show (collectionAllocDescriptor bound w id).regionEnd ≤
+      (collectionAllocDescriptor bound w id).limit
+    rw [collectionAllocDescriptor_regionEnd]
+    have hlim : (collectionAllocDescriptor bound w id).limit =
+        id * bound * 8 + bound * 8 := by
+      show (id + 1) * bound * 8 = id * bound * 8 + bound * 8
+      rw [Nat.add_mul, Nat.add_mul]
+      simp only [Nat.one_mul]
+    rw [hlim]
+    exact Nat.le_refl _
+  aligned := by
+    intro id a h
+    obtain ⟨-, w, _, rfl⟩ := collectionAllocOf_eq_some_iff.mp h
+    show (collectionAllocDescriptor bound w id).base % 8 = 0
+    show (id * bound * 8) % 8 = 0
+    rw [Nat.mul_comm (id * bound) 8]
+    exact Nat.mul_mod_right 8 _
+  capacity_eq := by
+    intro id a h
+    obtain ⟨-, w, _, rfl⟩ := collectionAllocOf_eq_some_iff.mp h
+    rfl
+  nonoverlap := by
+    intro id₁ a₁ id₂ a₂ h1 h2 hne
+    obtain ⟨-, w₁, _, rfl⟩ := collectionAllocOf_eq_some_iff.mp h1
+    obtain ⟨-, w₂, _, rfl⟩ := collectionAllocOf_eq_some_iff.mp h2
+    left
+    exact hne
+
+def collectionAllocList (widths : ArrWidthCtx) (bound : Nat) (ids : List Nat) :
+    List (Nat × CollectionArrayAlloc) :=
+  ids.filterMap fun id => (widths.arrayBits id).map
+    (fun w => (id, collectionAllocDescriptor bound w id))
+
+theorem mem_collectionAllocList_iff {widths : ArrWidthCtx} {bound : Nat} {ids : List Nat}
+    {id : Nat} {a : CollectionArrayAlloc} :
+    (id, a) ∈ collectionAllocList widths bound ids ↔
+      id ∈ ids ∧ ∃ w, widths.arrayBits id = some w ∧
+        a = collectionAllocDescriptor bound w id := by
+  constructor
+  · intro h
+    obtain ⟨x, hx, hSome⟩ := List.mem_filterMap.mp h
+    obtain ⟨w, hw, hEq⟩ := Option.map_eq_some_iff.mp hSome
+    have hxid : x = id := congrArg Prod.fst hEq
+    subst hxid
+    exact ⟨hx, w, hw, (congrArg Prod.snd hEq).symm⟩
+  · rintro ⟨hx, w, hw, rfl⟩
+    exact List.mem_filterMap.mpr ⟨id, hx, by rw [hw]; rfl⟩
+
+private theorem nodup_filterMap_id (widths : ArrWidthCtx) :
+    ∀ (l : List Nat), l.Nodup →
+      (l.filterMap (fun id => (widths.arrayBits id).map (fun _ => id))).Nodup
+  | [], _ => by simp
+  | x :: xs, hnd => by
+    rw [List.nodup_cons] at hnd
+    obtain ⟨hxnot, hxs⟩ := hnd
+    cases hw : widths.arrayBits x with
+    | none =>
+      have hcons : (x :: xs).filterMap (fun id => (widths.arrayBits id).map (fun _ => id)) =
+          xs.filterMap (fun id => (widths.arrayBits id).map (fun _ => id)) := by
+        simp [hw]
+      rw [hcons]
+      exact nodup_filterMap_id widths xs hxs
+    | some _ =>
+      have hcons : (x :: xs).filterMap (fun id => (widths.arrayBits id).map (fun _ => id)) =
+          x :: xs.filterMap (fun id => (widths.arrayBits id).map (fun _ => id)) := by
+        simp [hw]
+      rw [hcons, List.nodup_cons]
+      constructor
+      · intro hmem
+        obtain ⟨y, hy, hySome⟩ := List.mem_filterMap.mp hmem
+        obtain ⟨wy, _, hEq⟩ := Option.map_eq_some_iff.mp hySome
+        obtain rfl : y = x := hEq
+        exact hxnot hy
+      · exact nodup_filterMap_id widths xs hxs
+
+theorem collectionAllocList_owner_nodup {widths : ArrWidthCtx} {bound : Nat}
+    {ids : List Nat} (hids : ids.Nodup) :
+    ((collectionAllocList widths bound ids).map (fun q => q.2.owner)).Nodup := by
+  have hmap : ∀ (l : List Nat),
+      (collectionAllocList widths bound l).map (fun q => q.2.owner) =
+        l.filterMap (fun id => (widths.arrayBits id).map (fun _ => id)) := by
+    intro l
+    induction l with
+    | nil => rfl
+    | cons x xs ih =>
+      have h1 : collectionAllocList widths bound (x :: xs) =
+          (match widths.arrayBits x with
+            | none => []
+            | some w => [(x, collectionAllocDescriptor bound w x)]) ++
+            collectionAllocList widths bound xs := by
+        cases hw : widths.arrayBits x <;> simp [collectionAllocList, hw]
+      rw [h1, List.map_append, ih]
+      cases hw : widths.arrayBits x with
+      | none => simp [hw]
+      | some w => simp [hw, collectionAllocDescriptor]
+  rw [hmap ids]
+  exact nodup_filterMap_id widths ids hids
+
+/-- Flows of all certificates in an admitted package (entry included). -/
+def collectionPlanFlows {package : CheckedSnapshot} (adm : AdmittedCollection package) :
+    List ArrFlow :=
+  adm.certificates.map ArrFunctionCertificate.flow
+
+def collectionExcludedIds {package : CheckedSnapshot} (adm : AdmittedCollection package) :
+    List Nat :=
+  (collectionPlanFlows adm).flatMap CollSource.byteExcludedArrayIds
+
+/-- Order-preserving deduplication (local, with a proved nodup lemma). -/
+def dedupNat (l : List Nat) : List Nat :=
+  l.foldl (fun acc id => if id ∈ acc then acc else acc ++ [id]) []
+
+private theorem nodup_append_singleton (acc : List Nat) (x : Nat) :
+    acc.Nodup → x ∉ acc → (acc ++ [x]).Nodup := by
+  induction acc with
+  | nil => intro _ _; simp
+  | cons a acc ih =>
+    intro hnd hx
+    simp only [List.cons_append]
+    rw [List.nodup_cons] at hnd ⊢
+    refine ⟨?_, ih hnd.2 (fun h => hx (List.mem_cons_of_mem a h))⟩
+    simp only [List.mem_append, List.mem_singleton]
+    rintro (h | rfl)
+    · exact hnd.1 h
+    · exact hx List.mem_cons_self
+
+theorem nodup_dedupNat (l : List Nat) : (dedupNat l).Nodup := by
+  have key : ∀ (l : List Nat) (acc : List Nat), acc.Nodup →
+      (l.foldl (fun acc id => if id ∈ acc then acc else acc ++ [id]) acc).Nodup := by
+    intro l
+    induction l with
+    | nil => intro acc hacc; exact hacc
+    | cons x xs ih =>
+      intro acc hacc
+      simp only [List.foldl_cons]
+      by_cases hx : x ∈ acc
+      · rw [ite_eq_left hx]; exact ih acc hacc
+      · rw [ite_eq_right hx]; exact ih _ (nodup_append_singleton acc x hacc hx)
+  exact key l [] (by simp)
+
+theorem mem_dedupNat {l : List Nat} {id : Nat} : id ∈ dedupNat l ↔ id ∈ l := by
+  have key : ∀ (l : List Nat) (acc : List Nat),
+      id ∈ l.foldl (fun acc x => if x ∈ acc then acc else acc ++ [x]) acc ↔
+        id ∈ acc ∨ id ∈ l := by
+    intro l
+    induction l with
+    | nil => intro acc; simp
+    | cons x xs ih =>
+      intro acc
+      simp only [List.foldl_cons, List.mem_cons]
+      by_cases hx : x ∈ acc
+      · rw [ite_eq_left hx, ih acc]
+        constructor
+        · rintro (h | h)
+          · exact Or.inl h
+          · exact Or.inr (Or.inr h)
+        · rintro (h | h | h)
+          · exact Or.inl h
+          · subst h; exact Or.inl hx
+          · exact Or.inr h
+      · rw [ite_eq_right hx]
+        have hmem : ∀ y, y ∈ acc ++ [x] ↔ y ∈ acc ∨ y = x := by
+          intro y; simp [List.mem_append]
+        rw [ih]
+        simp [hmem, or_assoc]
+  have := key l []
+  simpa [dedupNat] using this
+
+/-- Mapped array IDs: every array ID used by a certificate flow, except the
+excluded loop/call destinations. -/
+def collectionPlanIds {package : CheckedSnapshot} (adm : AdmittedCollection package) :
+    List Nat :=
+  (dedupNat ((collectionPlanFlows adm).flatMap usedArrayIds)).filter
+    (fun id => !(collectionExcludedIds adm).contains id)
+
+/-- Canonical finite capacity bound from the admitted package metadata. -/
+def collectionCapacityBound {package : CheckedSnapshot}
+    (adm : AdmittedCollection package) : Nat :=
+  CollSource.collectionBound adm.functions
+
+theorem collectionPlanIds_nodup {package : CheckedSnapshot}
+    (adm : AdmittedCollection package) : (collectionPlanIds adm).Nodup := by
+  unfold collectionPlanIds
+  exact List.Sublist.nodup List.filter_sublist (nodup_dedupNat _)
+
+theorem collectionAllocOf_excluded {package : CheckedSnapshot}
+    (adm : AdmittedCollection package) {id : Nat}
+    (hid : id ∈ collectionExcludedIds adm) :
+    collectionAllocOf adm.widths.toCtx (collectionCapacityBound adm)
+      (collectionPlanIds adm) id = none := by
+  have hnot : id ∉ collectionPlanIds adm := by
+    intro hmem
+    have hmem2 : id ∈ collectionExcludedIds adm := hid
+    simp only [collectionPlanIds, List.mem_filter] at hmem
+    obtain ⟨-, hnotc⟩ := hmem
+    have hcont : (collectionExcludedIds adm).contains id = true :=
+      List.contains_iff_mem.mpr hid
+    rw [hcont] at hnotc
+    simp at hnotc
+  simp [collectionAllocOf, hnot]
+
+/-- The finite allocation plan for an admitted collection package is valid,
+and the initial byte state (from the empty state, by allocation and alias
+steps) represents every mapped array with handle readiness. -/
+theorem collectionPlan_initial {package : CheckedSnapshot}
+    (adm : AdmittedCollection package)
+    (hWidthLe : ∀ id w, adm.widths.toCtx.arrayBits id = some w → w ≤ 32)
+    (st0 : ArrState)
+    (hLen : ∀ id ∈ collectionPlanIds adm,
+      (st0.2 id).len ≤ collectionCapacityBound adm)
+    (hFits : ∀ id ∈ collectionPlanIds adm, ∀ w,
+      adm.widths.toCtx.arrayBits id = some w → (st0.2 id).Fits w) :
+    AllocMapValid (collectionAllocOf adm.widths.toCtx (collectionCapacityBound adm)
+        (collectionPlanIds adm)) adm.widths.toCtx (collectionCapacityBound adm) ∧
+      ∃ s trace, Core.Runs {} trace s ∧
+        CollectionReps (collectionAllocOf adm.widths.toCtx (collectionCapacityBound adm)
+          (collectionPlanIds adm)) st0 s ∧
+        CellHandlesReady (collectionAllocOf adm.widths.toCtx (collectionCapacityBound adm)
+          (collectionPlanIds adm)) s ∧
+        s.OwnersValid ∧ s.ReferencesLive ∧ s.ViewsCompatible := by
+  have halloc := collectionAllocOf_valid (widths := adm.widths.toCtx)
+    (bound := collectionCapacityBound adm) (ids := collectionPlanIds adm) hWidthLe
+  refine ⟨halloc, ?_⟩
+  exact initial_ready halloc
+    (collectionAllocList adm.widths.toCtx (collectionCapacityBound adm)
+      (collectionPlanIds adm))
+    collectionHandle collectionHandle_inj
+    (collectionAllocList_owner_nodup (collectionPlanIds_nodup adm))
+    (by
+      intro id a ha
+      obtain ⟨hid, w, hw, rfl⟩ := collectionAllocOf_eq_some_iff.mp ha
+      exact mem_collectionAllocList_iff.mpr ⟨hid, w, hw, rfl⟩)
+    st0
+    (by
+      intro p hp
+      obtain ⟨pi, pa⟩ := p
+      obtain ⟨hid, w, hw, rfl⟩ := mem_collectionAllocList_iff.mp hp
+      refine ⟨rfl, hWidthLe _ w hw, ?_, ?_⟩
+      · show (st0.2 _).len ≤ (collectionAllocDescriptor _ w _).capacity
+        exact hLen _ hid
+      · exact hFits _ hid w hw)
 
 end Aethel.PointPackage

@@ -64,7 +64,7 @@ abbrev IntegerWidth.w256 : IntegerWidth := ⟨256, by decide, by decide⟩
 inductive IntegerType where
   | unsigned (width : IntegerWidth)
   | signed (width : IntegerWidth)
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, BEq
 
 def IntegerType.width : IntegerType → IntegerWidth
   | .unsigned width | .signed width => width

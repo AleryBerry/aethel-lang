@@ -20,6 +20,9 @@ inductive Instruction where
   | compareSlot (slot : Nat)
   | subtract (value : UInt8)
   | jump (condition : Condition) (rel : Int)
+  | maskHigh
+  | setSix
+  | extractHigh
   | resultAL
   | resultSlot (slot : Nat)
   | movAL (value : UInt8)
@@ -79,6 +82,15 @@ def decode (image : Image) (file : ByteArray) (pc : Nat) : Option (Nat × Instru
   | [0x2c] =>
     let [0x2c, value] ← fetch 2 | none
     return (2, .subtract value)
+  | [0x24] =>
+    let [0x24, 0xf0] ← fetch 2 | none
+    return (2, .maskHigh)
+  | [0x0c] =>
+    let [0x0c, 0x06] ← fetch 2 | none
+    return (2, .setSix)
+  | [0xc0] =>
+    let [0xc0, 0xe8, 0x04] ← fetch 3 | none
+    return (3, .extractHigh)
   | [0xb0] =>
     let [0xb0, value] ← fetch 2 | none
     return (2, .movAL value)
@@ -196,6 +208,15 @@ private def executeOrdinary (s : State) (width : Nat) (instruction : Instruction
     let taken ← test s condition
     let pc ← if taken then relativeTarget next.pc displacement else some next.pc
     return ([], .inl { next with pc })
+  | .maskHigh =>
+    let al ← s.al
+    return ([], .inl { next with al := some (al &&& 0xf0), flags := none })
+  | .setSix =>
+    let al ← s.al
+    return ([], .inl { next with al := some (al ||| 6), flags := none })
+  | .extractHigh =>
+    let al ← s.al
+    return ([], .inl { next with al := some (al >>> 4), flags := none })
   | .resultAL =>
     let al ← s.al
     return ([], .inl { next with rdi := some al.toNat, argSlot := none })
@@ -272,6 +293,15 @@ inductive OrdinaryStep (s : State) (width : Nat) :
       OrdinaryStep s width (.jump cond rel) [] (.inl { advance s width with pc })
   | fallthrough {cond rel} (fails : test s cond = some false) :
       OrdinaryStep s width (.jump cond rel) [] (.inl (advance s width))
+  | maskHigh {al} (value : s.al = some al) :
+      OrdinaryStep s width .maskHigh []
+        (.inl { advance s width with al := some (al &&& 0xf0), flags := none })
+  | setSix {al} (value : s.al = some al) :
+      OrdinaryStep s width .setSix []
+        (.inl { advance s width with al := some (al ||| 6), flags := none })
+  | extractHigh {al} (value : s.al = some al) :
+      OrdinaryStep s width .extractHigh []
+        (.inl { advance s width with al := some (al >>> 4), flags := none })
   | resultAL {al} (value : s.al = some al) :
       OrdinaryStep s width .resultAL []
         (.inl { advance s width with rdi := some al.toNat, argSlot := none })
@@ -361,6 +391,18 @@ private theorem executeOrdinary_sound {s width instruction events result}
     · cases ht : relativeTarget (advance s width).pc rel <;> simp [ht] at checked
       obtain ⟨rfl, rfl⟩ := checked
       exact .taken h ht
+  case maskHigh =>
+    cases h : s.al <;> simp [h] at checked
+    obtain ⟨rfl, rfl⟩ := checked
+    exact .maskHigh h
+  case setSix =>
+    cases h : s.al <;> simp [h] at checked
+    obtain ⟨rfl, rfl⟩ := checked
+    exact .setSix h
+  case extractHigh =>
+    cases h : s.al <;> simp [h] at checked
+    obtain ⟨rfl, rfl⟩ := checked
+    exact .extractHigh h
   case resultAL =>
     cases h : s.al <;> simp [h] at checked
     obtain ⟨rfl, rfl⟩ := checked

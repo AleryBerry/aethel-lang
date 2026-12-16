@@ -1,4 +1,6 @@
 import Aethel.Entities.StoreSpec
+import Aethel.Entities.Pool
+import Aethel.Entities.PoolLaws
 
 /-!
 # Entity-store counterexample tests
@@ -16,6 +18,10 @@ without any machinery. The exact law being broken is stated next to each test.
 namespace Aethel.Tests.EntityTests
 
 open Aethel.Entities
+
+example : Aethel.Entities.Pool.WellFormed
+    (Aethel.Entities.Pool.empty (T := Nat) 7 3) :=
+  Aethel.Entities.Pool.empty_wellFormed 7 3
 
 /-! ### 1. `stale_handle_reuse_aba`
 
@@ -187,3 +193,111 @@ theorem stale_epoch_cache : ¬ LawSpawnGet staleCacheBroken := by
 example : LawSpawnGet (refOps (T := Nat)) := ref_satisfies_spawn_get
 
 end Aethel.Tests.EntityTests
+
+namespace Aethel.Tests.EntityTests.PoolTests
+
+open Aethel.Entities
+
+/-! Concrete finite-pool regressions.  These are component checks and do not
+count as full-language litmus fixtures. -/
+
+#guard Aethel.Entities.Pool.unpackHandle 0 == none
+#guard Aethel.Entities.Pool.unpackHandle
+  (Aethel.Entities.Pool.packHandle 3 7 11) == some (3, 7, 11)
+
+example : Aethel.Entities.Pool.unpackHandle
+    (Aethel.Entities.Pool.packHandle 3 7 11) = some (3, 7, 11) := by
+  apply Aethel.Entities.Pool.unpack_packHandle <;>
+    (first | decide | (simp only [Aethel.Entities.Pool.brandLimit,
+      Aethel.Entities.Pool.generationLimit, Aethel.Entities.Pool.slotLimit]; decide))
+
+example (h : Handle) : Aethel.Entities.Pool.get
+    (Aethel.Entities.Pool.empty (T := Nat) 9 2) h =
+    Aethel.Entities.Pool.ghostMapValue
+      (Aethel.Entities.Pool.empty (T := Nat) 9 2) h := by
+  apply Aethel.Entities.Pool.get_eq_ghostMapValue
+  intro h row hrow
+  simp [Aethel.Entities.Pool.empty] at hrow
+
+example (h1 h2 : Handle) (hne : h1 ≠ h2) :
+    ∀ v e s', Aethel.Entities.Pool.spawn
+        (Aethel.Entities.Pool.empty (T := Nat) 9 2) v = .ok (e, s') →
+      e.handle = h1 → Aethel.Entities.Pool.get s' h2 =
+        Aethel.Entities.Pool.get (Aethel.Entities.Pool.empty (T := Nat) 9 2) h2 := by
+  apply Aethel.Entities.Pool.spawn_frame_on_wf
+  · intro h row hrow
+    simp [Aethel.Entities.Pool.empty] at hrow
+  · exact hne
+
+def oneSpawn := Aethel.Entities.Pool.spawn (Aethel.Entities.Pool.empty (T := Nat) 3 2) 99
+
+#guard (match oneSpawn with
+  | .ok (entity, store) => Aethel.Entities.Pool.get store entity.handle == some 99
+  | .err _ => false)
+
+def oneSpawnHandle : Handle := match oneSpawn with
+  | .ok (entity, _) => entity.handle
+  | .err _ => ⟨0, 0⟩
+
+#guard Aethel.Entities.Pool.get
+  (Aethel.Entities.Pool.empty (T := Nat) 4 2) oneSpawnHandle == none
+
+def spawnedPair :=
+  match Aethel.Entities.Pool.spawn (Aethel.Entities.Pool.empty (T := Nat) 5 2) 10 with
+  | .err _ => none
+  | .ok (first, s1) =>
+    match Aethel.Entities.Pool.spawn s1 20 with
+    | .err _ => none
+    | .ok (second, s2) => some (first, second, s2)
+
+def compacted := match spawnedPair with
+  | none => none
+  | some (first, second, s) =>
+    let (removed, s') := Aethel.Entities.Pool.despawn s first.handle
+    some (removed, Aethel.Entities.Pool.get s' second.handle,
+      s'.denseSlots 0, s'.denseLength)
+
+#guard compacted == some (some 10, some 20, some 1, 1)
+
+def oneSpawnAtCapacity : Result (Entity Nat × Pool.Store Nat) Full :=
+  Pool.spawn (Pool.empty (T := Nat) 3 1) 99
+
+def fullAfterOne : Bool := match oneSpawnAtCapacity with
+  | .err _ => false
+  | .ok (_, s) => match Pool.spawn s 100 with
+    | .err .full => true
+    | .ok _ => false
+
+#guard fullAfterOne
+
+example : LawSpawnGet (Pool.ops (T := Nat)) := Pool.spawn_satisfies_spawn_get
+example : LawFresh (Pool.ops (T := Nat)) := Pool.spawn_satisfies_fresh
+
+def staleAfterDespawn : Bool := match oneSpawn with
+  | .err _ => false
+  | .ok (entity, s) =>
+    let (_, s') := Aethel.Entities.Pool.despawn s entity.handle
+    Aethel.Entities.Pool.get s' entity.handle == none
+
+#guard staleAfterDespawn
+
+def reuseAfterDespawn : Bool := match oneSpawn with
+  | .err _ => false
+  | .ok (oldEntity, s) =>
+    let (_, released) := Aethel.Entities.Pool.despawn s oldEntity.handle
+    match Aethel.Entities.Pool.spawn released 101 with
+    | .err _ => false
+    | .ok (newEntity, reused) =>
+      oldEntity.handle.index == newEntity.handle.index &&
+        oldEntity.handle.generation != newEntity.handle.generation &&
+        Aethel.Entities.Pool.get reused oldEntity.handle == none &&
+        Aethel.Entities.Pool.get reused newEntity.handle == some 101
+
+#guard reuseAfterDespawn
+
+def saturatedEncoding : Nat := Aethel.Entities.Pool.packHandle 1
+  Aethel.Entities.Pool.generationMax (Aethel.Entities.Pool.slotLimit - 1)
+
+#guard saturatedEncoding != 0
+
+end Aethel.Tests.EntityTests.PoolTests

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const budget = @import("verify/budget.zig");
 const build_options = @import("build_options");
 const aethel = @import("aethel");
 
@@ -101,7 +102,8 @@ fn runCli(
         return try handleAdd(io, arena, args[2..], stdout, stderr);
     }
 
-    if (std.mem.eql(u8, args[1], "check") or
+    const goals = std.mem.eql(u8, args[1], "emit-law-goals");
+    if (goals or std.mem.eql(u8, args[1], "check") or
         std.mem.eql(u8, args[1], "emit-mir") or
         std.mem.eql(u8, args[1], "emit-zig") or
         std.mem.eql(u8, args[1], "emit-rust-adapter"))
@@ -116,9 +118,12 @@ fn runCli(
         var source_mir = false;
         var package_source = false;
         var proof_mir = false;
+        var all_goals = false;
         var path_opt: ?[]const u8 = null;
         for (args[2..]) |arg| {
-            if (emit_mir and std.mem.eql(u8, arg, "--proof")) {
+            if (goals and std.mem.eql(u8, arg, "--all")) {
+                all_goals = true;
+            } else if (emit_mir and std.mem.eql(u8, arg, "--proof")) {
                 proof_mir = true;
             } else if (emit_mir and std.mem.eql(u8, arg, "--package-source")) {
                 package_source = true;
@@ -161,18 +166,29 @@ fn runCli(
             return 1;
         }
 
+        if (fixedEntry(&loaded)) |entry| {
+            if (proof_mir or package_source or goals or explain_layout or emit_rust or container_trace) {
+                try stderr.writeAll("error: unsupported option for closed fix64 source\n");
+                try stderr.flush();
+                return 2;
+            }
+            const has_rust = resolved.hasRust(&loaded);
+            return handleFixedEntry((budget.Options{}).deadline(io), io, arena, entry, has_rust, if (emit_mir) .mir else if (emit_zig) .zig else .check, stdout, stderr);
+        }
+
         if (proof_mir) {
             if (source_record or source_mir or package_source) {
                 try stderr.writeAll("error: --proof cannot be combined with other MIR formats\n");
                 try stderr.flush();
                 return 2;
             }
-            const artifact = (try emitPointMIR(arena, &loaded, stderr)) orelse return 1;
+            const artifact = (try emitPointMIR(arena, &loaded, true, stderr)) orelse return 1;
             try stdout.print("{s}\n", .{artifact});
             try stdout.flush();
             return 0;
         }
 
+        if (goals) return verifyPointPackage((budget.Options{}).deadline(io), null, true, all_goals, io, arena, &loaded, true, stdout, stderr);
         if (package_source) {
             if (source_record or source_mir) {
                 try stderr.writeAll("error: --package-source cannot be combined with --source or --source-record\n");
@@ -211,6 +227,12 @@ fn runCli(
             merged_rust_src,
         );
         defer checked.deinit();
+        if (source_mir and isEntityPackage(&loaded) and !checked.hasErrors()) {
+            const admitted = (try entityPlan((budget.Options{}).deadline(io), io, arena, &loaded, null, stderr)) orelse return 1;
+            try stdout.writeAll(admitted);
+            try stdout.flush();
+            return 0;
+        }
         if (source_mir) {
             const original = readSourceFile(io, arena, path, stderr) orelse return 1;
             var source_tree = try aethel.parse(arena, original);
@@ -400,15 +422,24 @@ fn handleBuildOrRun(
     var rust_model_opt: ?[]const u8 = null;
     var opt_level: OptLevel = .debug;
     var backend_opt: ?BackendKind = null;
+    var arm_linux = false;
     var keep_zig = false;
+    var lib_mode = false;
+    var no_fold_laws = false;
     var offline = false;
     var release_flag = false;
     var validation: enum { default, checked, unchecked } = .default;
     var candidate_path: ?[]const u8 = null;
 
+    var proof_options: budget.Options = .{};
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const arg = rest[i];
+        if (proof_options.parse(rest, &i) catch {
+            try stderr.writeAll("error: invalid proof option (expected positive --proof-timeout-ms or --proofs FILE)\n");
+            try stderr.flush();
+            return 2;
+        }) continue;
         if (!is_run and std.mem.eql(u8, arg, "-o")) {
             i += 1;
             if (i >= rest.len) {
@@ -471,6 +502,14 @@ fn handleBuildOrRun(
                 try stderr.flush();
                 return 2;
             }
+        } else if (std.mem.eql(u8, arg, "--target")) {
+            i += 1;
+            if (i >= rest.len or arm_linux or !std.mem.eql(u8, rest[i], "aarch64-linux")) {
+                try stderr.writeAll("usage: aethel build --backend llvm --target aarch64-linux <file.aethel>\n");
+                try stderr.flush();
+                return 2;
+            }
+            arm_linux = true;
         } else if (std.mem.eql(u8, arg, "--backend")) {
             i += 1;
             if (i >= rest.len) {
@@ -490,6 +529,10 @@ fn handleBuildOrRun(
             }
         } else if (std.mem.eql(u8, arg, "--keep-zig")) {
             keep_zig = true;
+        } else if (std.mem.eql(u8, arg, "--lib")) {
+            lib_mode = true;
+        } else if (std.mem.eql(u8, arg, "--no-fold-laws")) {
+            no_fold_laws = true;
         } else if (std.mem.eql(u8, arg, "--offline")) {
             offline = true;
         } else if (std.mem.eql(u8, arg, "--release")) {
@@ -509,6 +552,11 @@ fn handleBuildOrRun(
 
     const validated = validation != .unchecked;
     const direct_llvm = backend_opt == .llvm;
+    if (arm_linux and (is_run or !direct_llvm or rust_path_opt != null or rust_model_opt != null)) {
+        try stderr.writeAll("error: --target aarch64-linux requires build --backend llvm without Rust\n");
+        try stderr.flush();
+        return 2;
+    }
     if ((rust_model_opt != null and !direct_llvm) or
         (direct_llvm and ((rust_path_opt != null) != (rust_model_opt != null))) or
         (direct_llvm and rust_path_opt != null and !std.mem.endsWith(u8, rust_path_opt.?, ".rs")))
@@ -522,6 +570,12 @@ fn handleBuildOrRun(
         try stderr.flush();
         return 2;
     }
+    if (lib_mode and (is_run or direct_llvm or arm_linux or !validated)) {
+        try stderr.writeAll("error: --lib requires build with the validated Zig backend\n");
+        try stderr.flush();
+        return 2;
+    }
+    const deadline = proof_options.deadline(io);
     const resolved = (try resolveCliTarget(io, arena, input_path, stderr)) orelse return 1;
     const path = resolved.entry_path;
 
@@ -557,11 +611,22 @@ fn handleBuildOrRun(
         merged_rust_src,
     );
     defer checked.deinit();
-    const needs_proof_admission = for (checked.diagnostics) |diag| {
+    const fixed = fixedEntry(&loaded) != null;
+    if (arm_linux and !fixed) {
+        try stderr.writeAll("error: --target aarch64-linux requires closed fix64 source\n");
+        try stderr.flush();
+        return 2;
+    }
+    if (fixed and (lib_mode or !validated or proof_options.proofs != null or hasNamedLaw(&tree) or isEntityPackage(&loaded))) {
+        try stderr.writeAll("error: closed fix64 programs require validation and do not support laws or entity packages\n");
+        try stderr.flush();
+        return 2;
+    }
+    const needs_proof_admission = !fixed and (lib_mode or proof_options.proofs != null or hasNamedLaw(&tree) or for (checked.diagnostics) |diag| {
         if (diag.kind == .proof_admission_required) break true;
-    } else false;
-    if (needs_proof_admission and direct_llvm) {
-        try stderr.writeAll("error: proof-bearing source requires the validated Zig backend\n");
+    } else false);
+    if (needs_proof_admission and !validated) {
+        try stderr.writeAll("error: proof-bearing source requires validation\n");
         try stderr.flush();
         return 2;
     }
@@ -626,9 +691,7 @@ fn handleBuildOrRun(
         const entry = for (loaded.slices) |slice| {
             if (slice.module_id == loaded.entry_module_id) break slice.source;
         } else return error.MissingEntrySource;
-        const has_rust = rust_path_opt != null or resolved.user_rust_bridge != null or
-            loaded.imported_rust_sources.len != 0 or
-            (resolved.manifest != null and resolved.manifest.?.rust_deps.len != 0);
+        const has_rust = rust_path_opt != null or resolved.hasRust(&loaded);
         if (direct_llvm and has_rust and rust_path_opt == null) {
             try stderr.writeAll("error: llvm foreign calls require an explicit Rust source and model\n");
             try stderr.flush();
@@ -640,21 +703,54 @@ fn handleBuildOrRun(
                 try stderr.flush();
                 return 2;
             }
-            if (!try lowerPointPackage(io, arena, &loaded, candidate_path, directory, &zig_buf.writer, stderr))
+            if (!try lowerPointPackage(deadline, proof_options.proofs, direct_llvm, lib_mode, no_fold_laws, io, arena, &loaded, candidate_path, directory, &zig_buf.writer, stderr))
                 return 1;
-        } else if (!try lowerValidatedSource(io, arena, path, entry, candidate_path, directory, has_rust, direct_llvm, &checked, &zig_buf.writer, stderr)) {
+        } else if (isEntityPackage(&loaded)) {
+            if (has_rust or direct_llvm or checked.hasErrors()) {
+                for (checked.diagnostics) |diag| try printLocatedCaretDiagnostic(stderr, loaded.slices, path, loaded.combined_source, diag.span, diag.message);
+                try stderr.writeAll("error: entity admission requires a well-typed package and the Zig backend without Rust\n");
+                try stderr.flush();
+                return 1;
+            }
+            const admitted = (try entityPlan(deadline, io, arena, &loaded, candidate_path, stderr)) orelse return 1;
+            const snapshot_path = try std.fmt.allocPrint(arena, "{s}/input.aethel", .{directory});
+            const mir_path = try std.fmt.allocPrint(arena, "{s}/input.mir", .{directory});
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot_path, .data = try aethel.point_package.encodeSnapshot(arena, loaded.slices, loaded.entry_module_id) });
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = mir_path, .data = admitted });
+            try @import("verify/entity_mir.zig").emit(arena, admitted, &zig_buf.writer);
+        } else if (!try lowerValidatedSource(deadline, io, arena, path, entry, candidate_path, directory, has_rust, direct_llvm, arm_linux, &checked, &zig_buf.writer, stderr)) {
             return 1;
         }
     } else {
         try aethel.emitZig(&tree, &checked, &zig_buf.writer);
     }
     const zig_src = zig_buf.written();
+    if (lib_mode) {
+        const lib_out = out_path_opt orelse try std.fmt.allocPrint(arena, "{s}/{s}.zig", .{ build_root, raw_stem });
+        if (std.fs.path.dirname(lib_out)) |parent| {
+            if (parent.len != 0) {
+                Io.Dir.cwd().createDirPath(io, parent) catch |err| {
+                    try stderr.print("error: failed to create output directory '{s}': {s}\n", .{ parent, @errorName(err) });
+                    try stderr.flush();
+                    return 1;
+                };
+            }
+        }
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = lib_out, .data = zig_src }) catch |err| {
+            try stderr.print("error: failed to write verified Zig module '{s}': {s}\n", .{ lib_out, @errorName(err) });
+            try stderr.flush();
+            return 1;
+        };
+        try stdout.print("Built {s} (verified Zig module)\n", .{lib_out});
+        try stdout.flush();
+        return 0;
+    }
     const zig_path = try std.fmt.allocPrint(arena, "{s}/{s}.zig", .{ private_dir orelse build_root, raw_stem });
     const output_directory = if (is_run) private_dir orelse build_root else build_root;
     const out_path = out_path_opt orelse try std.fmt.allocPrint(arena, "{s}/{s}", .{ output_directory, raw_stem });
 
     if (direct_llvm) {
-        return buildLlvmIR(io, arena, private_dir.?, zig_src, out_path, is_run, rust_path_opt, rust_model_opt, stdout, stderr);
+        return buildLlvmIR(deadline, io, arena, private_dir.?, zig_src, out_path, is_run, arm_linux, rust_path_opt, rust_model_opt, stdout, stderr);
     }
 
     if (std.fs.path.dirname(out_path)) |parent| {
@@ -683,7 +779,10 @@ fn handleBuildOrRun(
     }
 
     const backend: BackendKind = if (validated) .zig else backend_opt orelse if (release_flag or opt_level != .debug) .llvm else .zig;
-    const emit_bin_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_path});
+    const candidate_binary = if (private_dir) |directory|
+        try std.fmt.allocPrint(arena, "{s}/program", .{directory})
+    else out_path;
+    const emit_bin_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{candidate_binary});
 
     var rust_lib_opt: ?[]const u8 = null;
     var link_flags: []const []const u8 = &.{ "-lc", "-lgcc_s" };
@@ -755,7 +854,8 @@ fn handleBuildOrRun(
         rust_lib_opt = (try aethel.rust_ffi.compileRustStaticlibIn(io, arena, &tree, &checked, imported_rs_path, raw_stem, rust_output_dir, stderr)) orelse return 1;
     }
 
-    var build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, true, tried_cross_lto, stderr) orelse return 1;
+    const closed_entry = validated and !isEntityPackage(&loaded);
+    var build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, true, tried_cross_lto, closed_entry, stderr) orelse return 1;
     if (!build_res.term.success() and tried_cross_lto) {
         if (cargo_pm_opt) |pm| {
             // Fall back cleanly from Cross-Language ThinLTO bitcode to native staticlib `.a` linking
@@ -775,12 +875,12 @@ fn handleBuildOrRun(
             )) orelse return 1;
             rust_lib_opt = cargo_out.staticlib_path;
             link_flags = cargo_out.link_flags;
-            build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, true, false, stderr) orelse return 1;
+            build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, true, false, closed_entry, stderr) orelse return 1;
         }
     }
     if (!validated and !build_res.term.success() and rust_lib_opt != null and backend == .zig) {
         // Retry without `-fno-lld` (still strictly `-fno-llvm`) for large external Cargo archives.
-        build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, false, false, stderr) orelse return 1;
+        build_res = try runZigBuildExe(io, arena, zig_path, emit_bin_flag, cache_dir, opt_level, backend, release_flag, rust_lib_opt, link_flags, false, false, false, stderr) orelse return 1;
     }
     if (!build_res.term.success()) {
         try stderr.print("error: Zig compiler failed to build '{s}' ({f})\n{s}\n", .{
@@ -792,6 +892,23 @@ fn handleBuildOrRun(
         return 1;
     }
 
+    if (private_dir) |directory| {
+        const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+        const snapshot = try std.fmt.allocPrint(arena, "{s}/input.aethel", .{directory});
+        const mir = try std.fmt.allocPrint(arena, "{s}/input.mir", .{directory});
+        const check_args: []const []const u8 = if (needs_proof_admission)
+            &.{ checker, "--check-native", snapshot, mir, candidate_binary, "--zig-point" }
+        else
+            &.{ checker, "--check-native", snapshot, mir, candidate_binary };
+        const checked_image = (try budget.run(io, arena, check_args, deadline, stderr)) orelse return 1;
+        if (!checked_image.term.success() or checked_image.stderr.len != 0) {
+            try stderr.print("[MACHINE_MISMATCH] linked Zig executable rejected\n{s}", .{checked_image.stderr});
+            try stderr.flush();
+            return 1;
+        }
+        if (!is_run) try Io.Dir.cwd().rename(candidate_binary, Io.Dir.cwd(), out_path, io);
+    }
+
     if (!is_run) {
         try stdout.print("Built {s} ({s})\n", .{
             out_path,
@@ -801,7 +918,7 @@ fn handleBuildOrRun(
         return 0;
     }
 
-    const exec_path = if (!std.mem.startsWith(u8, out_path, "/") and std.mem.indexOfScalar(u8, out_path, '/') == null)
+    const exec_path = if (validated) candidate_binary else if (!std.mem.startsWith(u8, out_path, "/") and std.mem.indexOfScalar(u8, out_path, '/') == null)
         try std.fmt.allocPrint(arena, "./{s}", .{out_path})
     else
         out_path;
@@ -828,12 +945,14 @@ fn handleBuildOrRun(
 }
 
 fn buildLlvmIR(
+    deadline: Io.Timeout,
     io: Io,
     arena: std.mem.Allocator,
     directory: []const u8,
     ir: []const u8,
     output: []const u8,
     is_run: bool,
+    arm_linux: bool,
     rust_path: ?[]const u8,
     rust_model: ?[]const u8,
     stdout: *Io.Writer,
@@ -874,8 +993,12 @@ fn buildLlvmIR(
     }
     try dir.writeFile(io, .{ .sub_path = ir_path, .data = ir });
     var commands: std.ArrayList([]const []const u8) = .empty;
-    try commands.append(arena, &.{ "clang", "-target", "x86_64-unknown-linux-gnu", "-O2", "-x", "ir", "-c", ir_path, "-o", object });
-    if (rust_path) |path| {
+    const triple = if (arm_linux) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
+    try commands.append(arena, &.{ "clang", "-target", triple, "-O2", "-x", "ir", "-c", ir_path, "-o", object });
+    if (arm_linux) {
+        try commands.append(arena, &.{ "ld.lld", "-static", "-z", "max-page-size=4096", "-z", "noexecstack", "-e", "_start", "-o", binary, object });
+        try commands.append(arena, &.{ checker, "--check-native-arm", source, mir, binary });
+    } else if (rust_path) |path| {
         const rust_source = try std.fmt.allocPrint(arena, "{s}/foreign.rs", .{directory});
         const rust_object = try std.fmt.allocPrint(arena, "{s}/foreign.o", .{directory});
         const model_snapshot = try std.fmt.allocPrint(arena, "{s}/foreign.json", .{directory});
@@ -891,12 +1014,15 @@ fn buildLlvmIR(
         try commands.append(arena, &.{ checker, "--check-native", source, mir, binary });
     }
     for (commands.items) |argv| {
-        const result = std.process.run(arena, io, .{ .argv = argv }) catch |err| {
+        const checking = std.mem.eql(u8, argv[0], checker);
+        const result = if (checking)
+            (try budget.run(io, arena, argv, deadline, stderr)) orelse return 1
+        else std.process.run(arena, io, .{ .argv = argv }) catch |err| {
             try stderr.print("error: could not invoke {s}: {s}\n", .{ argv[0], @errorName(err) });
             try stderr.flush();
             return 1;
         };
-        if (!result.term.success()) {
+        if (!result.term.success() or (checking and result.stderr.len != 0)) {
             try stderr.print("error: {s} failed\n{s}{s}", .{ argv[0], result.stderr, result.stdout });
             try stderr.flush();
             return 1;
@@ -904,7 +1030,8 @@ fn buildLlvmIR(
     }
 
     if (!is_run) {
-        try dir.copyFile(binary, dir, output, io, .{ .make_path = true });
+        if (std.fs.path.dirname(output)) |parent| if (parent.len != 0) try dir.createDirPath(io, parent);
+        try dir.rename(binary, dir, output, io);
         try stdout.print("Built {s} (validated direct LLVM IR)\n", .{output});
         try stdout.flush();
         return 0;
@@ -921,7 +1048,108 @@ fn buildLlvmIR(
     };
 }
 
+fn isEntityPackage(loaded: *const aethel.module_loader.LoadedProgram) bool {
+    for (loaded.slices) |slice| {
+        if (std.mem.eql(u8, slice.module_key, "std/pool")) return true;
+    }
+    return false;
+}
+
+fn entityPlan(deadline: Io.Timeout, io: Io, arena: std.mem.Allocator, loaded: *const aethel.module_loader.LoadedProgram, candidate_path: ?[]const u8, stderr: *Io.Writer) !?[]const u8 {
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const dir = try std.fmt.allocPrint(arena, ".aethel-build/entity-{s}", .{&std.fmt.bytesToHex(random, .lower)});
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, ".aethel-build");
+    try cwd.createDir(io, dir, if (@hasDecl(Io.Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir);
+    defer cwd.deleteTree(io, dir) catch {};
+    const snapshot = try std.fmt.allocPrint(arena, "{s}/source.json", .{dir});
+    const mir = try std.fmt.allocPrint(arena, "{s}/candidate.json", .{dir});
+    try cwd.writeFile(io, .{ .sub_path = snapshot, .data = try aethel.point_package.encodeSnapshot(arena, loaded.slices, loaded.entry_module_id) });
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    const bytes = if (candidate_path) |path| readSourceFile(io, arena, path, stderr) orelse return null else (try invokePointChecker(deadline, io, arena, &.{ checker, "--emit-entity-mir", snapshot }, stderr)) orelse return null;
+    try cwd.writeFile(io, .{ .sub_path = mir, .data = bytes });
+    return invokePointChecker(deadline, io, arena, &.{ checker, "--admit-entity-mir", snapshot, mir }, stderr);
+}
+
+// Only select the closed fixed-point frontend for a real type annotation.
+// Lean independently parses and evaluates the entire entry snapshot.
+fn hasFixedAnnotation(source: [:0]const u8) bool {
+    var lexer = aethel.Lexer.init(source);
+    var after_colon = false;
+    while (true) {
+        const token = lexer.next();
+        if (token.tag == .eof) return false;
+        if (after_colon and token.tag == .ident and std.mem.eql(u8, token.loc.slice(source), "fix64")) return true;
+        after_colon = token.tag == .colon;
+    }
+}
+
+test "AArch64 lowering accepts a constant fix64 result and rejects ordinary record MIR" {
+    const allocator = std.testing.allocator;
+    var ir: Io.Writer.Allocating = .init(allocator);
+    defer ir.deinit();
+    try aethel.validated_llvm.emitFixedArm(allocator,
+        \\{"version":16,"contract":"aethel-fix64-v1","fields":[["answer",255]],"result":0,"body":"done"}
+    , &ir.writer);
+    try std.testing.expect(std.mem.indexOf(u8, ir.written(), "movz w0, #255") != null);
+    try std.testing.expectError(error.UnsupportedMIR, aethel.validated_llvm.emitFixedArm(allocator,
+        \\{"version":16,"fields":[["answer",0]],"result":0,"body":"done"}
+    , &ir.writer));
+}
+
+test "fixed-point frontend requires a fix64 type token" {
+    try std.testing.expect(hasFixedAnnotation("let a: // skip\n fix64 = 3.5"));
+    try std.testing.expect(!hasFixedAnnotation("// let a: fix64\nlet fix64: fix64_other = \": fix64\""));
+}
+
+fn fixedEntry(loaded: *const aethel.module_loader.LoadedProgram) ?[:0]const u8 {
+    for (loaded.slices) |slice| {
+        if (slice.module_id == loaded.entry_module_id and hasFixedAnnotation(slice.source)) return slice.source;
+    }
+    return null;
+}
+
+fn handleFixedEntry(
+    deadline: Io.Timeout,
+    io: Io,
+    arena: std.mem.Allocator,
+    source: [:0]const u8,
+    has_rust: bool,
+    output: enum { check, mir, zig },
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    if (has_rust) {
+        try stderr.writeAll("error: closed fix64 programs cannot use Rust calls\n");
+        try stderr.flush();
+        return 1;
+    }
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const dir = try std.fmt.allocPrint(arena, ".aethel-build/fixed-{s}", .{&std.fmt.bytesToHex(random, .lower)});
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, ".aethel-build");
+    try cwd.createDir(io, dir, if (@hasDecl(Io.Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir);
+    defer cwd.deleteTree(io, dir) catch {};
+    const snapshot = try std.fmt.allocPrint(arena, "{s}/input.aethel", .{dir});
+    const mir = try std.fmt.allocPrint(arena, "{s}/input.mir", .{dir});
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    try cwd.writeFile(io, .{ .sub_path = snapshot, .data = source });
+    const artifact = (try invokePointChecker(deadline, io, arena, &.{ checker, "--emit-fixed-mir", snapshot }, stderr)) orelse return 1;
+    try cwd.writeFile(io, .{ .sub_path = mir, .data = artifact });
+    _ = (try invokePointChecker(deadline, io, arena, &.{ checker, "--admit-source-mir", snapshot, mir }, stderr)) orelse return 1;
+    switch (output) {
+        .check => try stdout.writeAll("Lean admitted closed fix64 source and exit byte\n"),
+        .mir => try stdout.writeAll(artifact),
+        .zig => try aethel.validated_source.emit(.record, arena, artifact, stdout),
+    }
+    try stdout.flush();
+    return 0;
+}
+
 fn lowerValidatedSource(
+    deadline: Io.Timeout,
     io: Io,
     arena: std.mem.Allocator,
     path: []const u8,
@@ -930,6 +1158,7 @@ fn lowerValidatedSource(
     directory: []const u8,
     has_rust: bool,
     direct_llvm: bool,
+    arm_linux: bool,
     checked: *const aethel.CheckedModule,
     writer: *Io.Writer,
     stderr: *Io.Writer,
@@ -939,15 +1168,19 @@ fn lowerValidatedSource(
     // loader. The same candidate bytes go to Lean and native lowering.
     const snapshot = try std.fmt.allocPrint(arena, "{s}/input.aethel", .{directory});
     const mir = try std.fmt.allocPrint(arena, "{s}/input.mir", .{directory});
-    defer if (!direct_llvm) {
-        Io.Dir.cwd().deleteFile(io, snapshot) catch {};
-        Io.Dir.cwd().deleteFile(io, mir) catch {};
-    };
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot, .data = source });
 
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    const fixed = hasFixedAnnotation(source);
+    if (fixed and has_rust) {
+        try stderr.writeAll("error: closed fix64 programs cannot use Rust calls\n");
+        try stderr.flush();
+        return false;
+    }
     const artifact = if (candidate_path) |candidate|
         readSourceFile(io, arena, candidate, stderr) orelse return false
+    else if (fixed)
+        (try invokePointChecker(deadline, io, arena, &.{ checker, "--emit-fixed-mir", snapshot }, stderr)) orelse return false
     else blk: {
         var tree = try aethel.parse(arena, source);
         defer tree.deinit();
@@ -977,7 +1210,12 @@ fn lowerValidatedSource(
         },
         else => return err,
     };
-    if (format != .@"packed" and checked.hasErrors()) {
+    if (fixed and format != .record) {
+        try stderr.writeAll("error: closed fix64 programs require byte-record MIR\n");
+        try stderr.flush();
+        return false;
+    }
+    if (!fixed and format != .@"packed" and checked.hasErrors()) {
         for (checked.diagnostics) |diagnostic| {
             try stderr.print("{s}: error: {s}\n", .{ path, diagnostic.message });
         }
@@ -1010,18 +1248,29 @@ fn lowerValidatedSource(
     // Mixed validation returns a physical plan derived from the admitted
     // envelope at the handoff. Other formats lower the input artifact itself.
     const admitted = if (format == .mixed or format == .@"packed") result.stdout else artifact;
-    if (direct_llvm and format != .record and format != .rust) {
-        try stderr.writeAll("error: the llvm backend requires straight-line byte-record MIR\n");
+    if (direct_llvm and format != .record and format != .rust and format != .@"packed" and format != .mixed) {
+        try stderr.writeAll("error: unsupported source MIR format for the llvm backend\n");
         try stderr.flush();
         return false;
     }
-    const lowering = if (direct_llvm)
+    if (!direct_llvm and format != .mixed and format != .@"packed" and format != .record) {
+        try stderr.print("[MACHINE_UNSUPPORTED] no Zig machine checker for {s} MIR\n", .{@tagName(format)});
+        try stderr.flush();
+        return false;
+    }
+    const lowering = if (arm_linux)
+        aethel.validated_llvm.emitFixedArm(arena, admitted, writer)
+    else if (format == .mixed)
+        aethel.validated_llvm.emitMixed(!direct_llvm, arena, artifact, admitted, writer)
+    else if (format == .@"packed")
+        aethel.validated_llvm.emitPacked(!direct_llvm, arena, artifact, admitted, writer)
+    else if (direct_llvm)
         aethel.validated_llvm.emit(arena, admitted, writer)
     else
-        backend.emit(format, arena, admitted, writer);
+        aethel.validated_llvm.emitZigRecord(arena, admitted, writer);
     lowering catch |err| switch (err) {
         error.UnsupportedMIR => {
-            try stderr.writeAll("error: unsupported native operation in admitted source MIR\n");
+            try stderr.writeAll("[MACHINE_UNSUPPORTED] unsupported native operation in admitted source MIR\n");
             try stderr.flush();
             return false;
         },
@@ -1058,13 +1307,15 @@ fn isPointRecord(arena: std.mem.Allocator, loaded: *const aethel.module_loader.L
     return false;
 }
 
-fn emitPointMIR(arena: std.mem.Allocator, loaded: *const aethel.module_loader.LoadedProgram, stderr: *Io.Writer) !?[]const u8 {
+fn emitPointMIR(arena: std.mem.Allocator, loaded: *const aethel.module_loader.LoadedProgram, report_error: bool, stderr: *Io.Writer) !?[]const u8 {
     if (try isPointRecord(arena, loaded)) {
         return aethel.point_record_mir.encode(arena, loaded) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
-                try stderr.writeAll("error: unsupported record proof MIR source\n");
-                try stderr.flush();
+                if (report_error) {
+                    try stderr.writeAll("error: unsupported record proof MIR source\n");
+                    try stderr.flush();
+                }
                 return null;
             },
         };
@@ -1073,14 +1324,38 @@ fn emitPointMIR(arena: std.mem.Allocator, loaded: *const aethel.module_loader.Lo
         error.OutOfMemory => return err,
         error.CollectionProofSource => return error.CollectionProofSource,
         else => {
-            try stderr.writeAll("error: source is outside the Zig proof MIR emitter's scalar fragment\n");
-            try stderr.flush();
+            if (report_error) {
+                try stderr.writeAll("error: source is outside the Zig proof MIR emitter's scalar fragment\n");
+                try stderr.flush();
+            }
             return null;
         },
     };
 }
 
+fn hasNamedLaw(tree: anytype) bool {
+    for (tree.module.decls) |decl| {
+        if (decl.kind == .law_decl and decl.kind.law_decl.params.len != 0) return true;
+    }
+    return false;
+}
+
+fn companion(deadline: Io.Timeout, io: Io, arena: std.mem.Allocator, checker: []const u8, snapshot: []const u8, proofs: []const u8, mode: []const u8, mir: ?[]const u8, stderr: *Io.Writer) !?[]const u8 {
+    const driver = (try invokePointChecker(deadline, io, arena, &.{ checker, "--proof-driver", snapshot }, stderr)) orelse return null;
+    const evidence = readSourceFile(io, arena, proofs, stderr) orelse return null;
+    const script = try std.mem.concat(arena, u8, &.{ snapshot, ".lean" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data = try std.mem.concat(arena, u8, &.{ evidence, "\n", driver }) });
+    const env = try std.fmt.allocPrint(arena, "LEAN_PATH={s}/.lake/build/lib/lean", .{build_options.lean_dir});
+    const argv = [_][]const u8{ "env", env, "ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0", "lean", "-M2048", "--run", script, mode, snapshot, mir orelse "" };
+    return invokePointChecker(deadline, io, arena, argv[0..if (mir == null) @as(usize, 9) else 10], stderr);
+}
+
 fn lowerPointPackage(
+    deadline: Io.Timeout,
+    proofs: ?[]const u8,
+    direct_llvm: bool,
+    lib_mode: bool,
+    no_fold_laws: bool,
     io: Io,
     arena: std.mem.Allocator,
     loaded: *const aethel.module_loader.LoadedProgram,
@@ -1090,47 +1365,91 @@ fn lowerPointPackage(
     stderr: *Io.Writer,
 ) !bool {
     const source = try aethel.point_package.encodeSnapshot(arena, loaded.slices, loaded.entry_module_id);
-    const snapshot_path = try std.fmt.allocPrint(arena, "{s}/proof-source.json", .{directory});
-    const mir_path = try std.fmt.allocPrint(arena, "{s}/proof.mir", .{directory});
+    const snapshot_path = try std.fmt.allocPrint(arena, "{s}/input.aethel", .{directory});
+    const mir_path = try std.fmt.allocPrint(arena, "{s}/input.mir", .{directory});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot_path, .data = source });
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    if (proofs) |file| {
+        if (direct_llvm) {
+            try stderr.writeAll("error: --proofs is not yet supported with --backend llvm\n");
+            try stderr.flush();
+            return false;
+        }
+        const artifact = if (candidate_path) |path|
+            readSourceFile(io, arena, path, stderr) orelse return false
+        else
+            (try companion(deadline, io, arena, checker, snapshot_path, file, "emit", null, stderr)) orelse return false;
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = mir_path, .data = artifact });
+        const mode: []const u8 = if (lib_mode)
+            (if (no_fold_laws) "lib-raw" else "lib")
+        else if (no_fold_laws) "lower-raw" else "lower";
+        const code = (try companion(deadline, io, arena, checker, snapshot_path, file, mode, mir_path, stderr)) orelse return false;
+        try writer.writeAll(code);
+        return true;
+    }
     const candidate = if (candidate_path) |path|
         readSourceFile(io, arena, path, stderr) orelse return false
     else blk: {
-        const emitted = emitPointMIR(arena, loaded, stderr) catch |err| switch (err) {
+        const emitted = emitPointMIR(arena, loaded, false, stderr) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.CollectionProofSource => {
-                const canonical = (try invokePointChecker(io, arena, &.{ checker, "--emit-proof-mir", snapshot_path }, stderr)) orelse return false;
+                const canonical = (try invokePointChecker(deadline, io, arena, &.{ checker, "--emit-proof-mir", snapshot_path }, stderr)) orelse return false;
                 break :blk canonical;
             },
             else => return false,
         };
-        break :blk emitted orelse return false;
+        if (emitted) |candidate_mir| break :blk candidate_mir;
+        const canonical = (try invokePointChecker(deadline, io, arena, &.{ checker, "--emit-proof-mir", snapshot_path }, stderr)) orelse return false;
+        break :blk canonical;
     };
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = mir_path, .data = candidate });
     if (try isPointRecord(arena, loaded)) {
-        const admitted = (try invokePointChecker(io, arena, &.{ checker, "--admit-record-proof-mir", snapshot_path, mir_path }, stderr)) orelse return false;
-        try aethel.validated_source.emit(.record, arena, admitted, writer);
+        if (lib_mode) {
+            try stderr.writeAll("error: record proof packages require an executable entry point\n");
+            try stderr.flush();
+            return false;
+        }
+        if (direct_llvm) {
+            try stderr.writeAll("error: record proof packages require the Zig backend\n");
+            try stderr.flush();
+            return false;
+        }
+        const admitted = (try invokePointChecker(deadline, io, arena, &.{ checker, "--lower-record-proof-mir", snapshot_path, mir_path }, stderr)) orelse return false;
+        try writer.writeAll(admitted);
         return true;
     }
-    const zig = (try invokePointChecker(io, arena, &.{ checker, "--lower-proof-mir", snapshot_path, mir_path }, stderr)) orelse return false;
+    var lower_argv: std.ArrayList([]const u8) = .empty;
+    try lower_argv.append(arena, checker);
+    try lower_argv.append(arena, if (lib_mode) "--lower-proof-mir-lib" else if (direct_llvm) "--lower-proof-mir-llvm" else "--lower-proof-mir");
+    try lower_argv.append(arena, snapshot_path);
+    try lower_argv.append(arena, mir_path);
+    if (no_fold_laws) try lower_argv.append(arena, "--no-fold-laws");
+    const zig = (try invokePointChecker(deadline, io, arena, lower_argv.items, stderr)) orelse return false;
+    if (direct_llvm) {
+        aethel.validated_llvm.emitPointScalar(arena, zig, writer) catch |err| switch (err) {
+            error.UnsupportedMIR => {
+                try stderr.writeAll("[MACHINE_UNSUPPORTED] unsupported native operation in admitted proof MIR\n");
+                try stderr.flush();
+                return false;
+            },
+            else => return err,
+        };
+        return true;
+    }
     try writer.writeAll(zig);
     return true;
 }
 
 fn invokePointChecker(
+    deadline: Io.Timeout,
     io: Io,
     arena: std.mem.Allocator,
     argv: []const []const u8,
     stderr: *Io.Writer,
 ) !?[]const u8 {
-    const result = std.process.run(arena, io, .{ .argv = argv }) catch |err| {
-        try stderr.print("error: failed to invoke Lean proof checker: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        return null;
-    };
+    const result = (try budget.run(io, arena, argv, deadline, stderr)) orelse return null;
     if (!result.term.success() or result.stderr.len != 0) {
-        try stderr.print("error: Lean proof checker failed\n{s}", .{result.stderr});
+        try stderr.print("error: Lean proof checker failed\n{s}{s}", .{ result.stderr, result.stdout });
         try stderr.flush();
         return null;
     }
@@ -1138,6 +1457,10 @@ fn invokePointChecker(
 }
 
 fn verifyPointPackage(
+    deadline: Io.Timeout,
+    proofs: ?[]const u8,
+    goals: bool,
+    all_goals: bool,
     io: Io,
     arena: std.mem.Allocator,
     loaded: *const aethel.module_loader.LoadedProgram,
@@ -1161,12 +1484,14 @@ fn verifyPointPackage(
     const path = try std.fmt.allocPrint(arena, "{s}/source.json", .{dir});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = snapshot });
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
-    const mode: []const u8 = if (try isPointRecord(arena, loaded)) "--verify-record-proof-source" else "--verify-proof-source";
-    const result = std.process.run(arena, io, .{ .argv = &.{ checker, mode, path } }) catch |err| {
-        try stderr.print("error: failed to invoke Lean proof source verifier: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        return 1;
-    };
+    if (proofs) |file| {
+        const output = (try companion(deadline, io, arena, checker, path, file, "verify", null, stderr)) orelse return 1;
+        try stdout.writeAll(output);
+        try stdout.flush();
+        return 0;
+    }
+    const mode: []const u8 = if (goals) "--emit-law-goals" else if (try isPointRecord(arena, loaded)) "--verify-record-proof-source" else "--verify-proof-source";
+    const result = (try budget.run(io, arena, if (all_goals) &.{ checker, mode, path, "--all" } else &.{ checker, mode, path }, deadline, stderr)) orelse return 1;
     if (!result.term.success() or result.stderr.len != 0) {
         try stderr.print("error: Lean proof source verification failed\n{s}", .{result.stderr});
         try stderr.flush();
@@ -1212,6 +1537,7 @@ fn hasCollectionSourceLaws(arena: std.mem.Allocator, source: [:0]const u8, laws:
 }
 
 fn verifyCollectionSourceLaws(
+    deadline: Io.Timeout,
     io: Io,
     arena: std.mem.Allocator,
     source: []const u8,
@@ -1237,7 +1563,7 @@ fn verifyCollectionSourceLaws(
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = source });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = laws_path, .data = laws });
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
-    const output = (try invokePointChecker(io, arena, &.{ checker, "--source-law", source_path, laws_path }, stderr)) orelse return 1;
+    const output = (try invokePointChecker(deadline, io, arena, &.{ checker, "--source-law", source_path, laws_path }, stderr)) orelse return 1;
     try stdout.writeAll(output);
     try stdout.flush();
     return 0;
@@ -1250,6 +1576,7 @@ fn verifyTraitComparison(
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
+    const deadline = (budget.Options{}).deadline(io);
     const source = readSourceFile(io, arena, path, stderr) orelse return 1;
     var tree = try aethel.parse(arena, source);
     defer tree.deinit();
@@ -1281,7 +1608,7 @@ fn verifyTraitComparison(
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot, .data = source });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = artifact, .data = candidate });
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
-    const result = (try invokePointChecker(io, arena, &.{ checker, "--check-trait-comparison", snapshot, artifact }, stderr)) orelse return 1;
+    const result = (try invokePointChecker(deadline, io, arena, &.{ checker, "--check-trait-comparison", snapshot, artifact }, stderr)) orelse return 1;
     try stdout.writeAll(result);
     try stdout.flush();
     return 0;
@@ -1294,6 +1621,7 @@ fn verifyContainerStorage(
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
+    const deadline = (budget.Options{}).deadline(io);
     const source = readSourceFile(io, arena, path, stderr) orelse return 1;
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);
@@ -1306,7 +1634,7 @@ fn verifyContainerStorage(
     const snapshot = try std.fmt.allocPrint(arena, "{s}/source.aethel", .{dir});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot, .data = source });
     const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-container-check", .{build_options.lean_dir});
-    _ = (try invokePointChecker(io, arena, &.{ checker, "--preflight", snapshot }, stderr)) orelse return 1;
+    _ = (try invokePointChecker(deadline, io, arena, &.{ checker, "--preflight", snapshot }, stderr)) orelse return 1;
 
     var loaded = try aethel.module_loader.loadFromMemory(arena, "main", &.{
         .{ .module_key = "main", .path = path, .source = source },
@@ -1343,8 +1671,7 @@ fn verifyContainerStorage(
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = zig_path, .data = generated.written() });
     const executable = try std.fmt.allocPrint(arena, "{s}/native", .{dir});
     const emit_bin = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{executable});
-    const built = (try runZigBuildExe(io, arena, zig_path, emit_bin, ".aethel-build/cache",
-        .debug, .zig, false, null, &.{}, true, false, stderr)) orelse return 1;
+    const built = (try runZigBuildExe(io, arena, zig_path, emit_bin, ".aethel-build/cache", .debug, .zig, false, null, &.{}, true, false, false, stderr)) orelse return 1;
     if (!built.term.success()) {
         try stderr.print("error: failed to build the instrumented container program\n{s}", .{built.stderr});
         try stderr.flush();
@@ -1366,7 +1693,7 @@ fn verifyContainerStorage(
     }
     const observations = try std.fmt.allocPrint(arena, "{s}/trace.jsonl", .{dir});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = observations, .data = captured.stdout });
-    const result = (try invokePointChecker(io, arena, &.{ checker, "--source", snapshot, observations }, stderr)) orelse return 1;
+    const result = (try invokePointChecker(deadline, io, arena, &.{ checker, "--source", snapshot, observations }, stderr)) orelse return 1;
     try stdout.writeAll(result);
     try stdout.flush();
     return 0;
@@ -1401,9 +1728,15 @@ fn handleVerify(
     var explicit_laws: ?[]const u8 = null;
     var run_lean = true;
 
+    var proof_options: budget.Options = .{};
     var i: usize = 0;
     while (i < rest.len) : (i += 1) {
         const arg = rest[i];
+        if (proof_options.parse(rest, &i) catch {
+            try stderr.writeAll("error: invalid proof option (expected positive --proof-timeout-ms or --proofs FILE)\n");
+            try stderr.flush();
+            return 2;
+        }) continue;
         if (std.mem.eql(u8, arg, "--laws")) {
             i += 1;
             if (i >= rest.len) {
@@ -1429,6 +1762,7 @@ fn handleVerify(
         }
     }
 
+    const deadline = proof_options.deadline(io);
     const resolved = (try resolveCliTarget(io, arena, input_path, stderr)) orelse return 1;
     const path = resolved.entry_path;
 
@@ -1464,7 +1798,7 @@ fn handleVerify(
         const source = readSourceFile(io, arena, path, stderr) orelse return 1;
         const laws = readSourceFile(io, arena, laws_path, stderr) orelse return 1;
         if (try hasCollectionSourceLaws(arena, source, laws))
-            return verifyCollectionSourceLaws(io, arena, source, laws, run_lean, stdout, stderr);
+            return verifyCollectionSourceLaws(deadline, io, arena, source, laws, run_lean, stdout, stderr);
     }
 
     var loaded = try aethel.module_loader.loadProgram(arena, io, path, companion_path);
@@ -1475,6 +1809,16 @@ fn handleVerify(
         }
         try stderr.flush();
         return 1;
+    }
+
+    if (fixedEntry(&loaded)) |entry| {
+        if (!run_lean or companion_path != null or proof_options.proofs != null) {
+            try stderr.writeAll("error: closed fix64 verification requires Lean and does not support companion laws or proofs\n");
+            try stderr.flush();
+            return 2;
+        }
+        const has_rust = resolved.hasRust(&loaded);
+        return handleFixedEntry(deadline, io, arena, entry, has_rust, .check, stdout, stderr);
     }
 
     var tree = try aethel.parse(arena, loaded.combined_source);
@@ -1500,10 +1844,9 @@ fn handleVerify(
     );
     defer checked.deinit();
 
-    for (checked.diagnostics) |diag| {
-        if (diag.kind == .proof_admission_required)
-            return verifyPointPackage(io, arena, &loaded, run_lean, stdout, stderr);
-    }
+    if (proof_options.proofs != null or hasNamedLaw(&tree) or for (checked.diagnostics) |diag| {
+        if (diag.kind == .proof_admission_required) break true;
+    } else false) return verifyPointPackage(deadline, proof_options.proofs, false, false, io, arena, &loaded, run_lean, stdout, stderr);
 
     var has_non_law_error = false;
     for (checked.diagnostics) |diag| {
@@ -1527,7 +1870,10 @@ fn handleVerify(
     }
 
     var lean_summary: ?[]const u8 = null;
-    if (run_lean and !checked.hasErrors()) {
+    if (run_lean and !checked.hasErrors() and isEntityPackage(&loaded)) {
+        _ = (try entityPlan(deadline, io, arena, &loaded, null, stderr)) orelse return 1;
+        lean_summary = "Lean admitted aethel.entity.v1 typed package and operations";
+    } else if (run_lean and !checked.hasErrors()) {
         var mir_buf: Io.Writer.Allocating = .init(arena);
         try aethel.emitMir(&checked, &mir_buf.writer);
 
@@ -1546,11 +1892,7 @@ fn handleVerify(
         defer Io.Dir.cwd().deleteFile(io, mir_path) catch {};
 
         const checker_bin = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
-        const lean_res = std.process.run(arena, io, .{ .argv = &.{ checker_bin, mir_path } }) catch |err| {
-            try stderr.print("error: failed to invoke Lean MIR validator '{s}': {s}\n", .{ checker_bin, @errorName(err) });
-            try stderr.flush();
-            return 1;
-        };
+        const lean_res = (try budget.run(io, arena, &.{ checker_bin, mir_path }, deadline, stderr)) orelse return 1;
         if (!lean_res.term.success()) {
             any_blocked = true;
             try stderr.print("error: Lean Tier 3 verifier rejected '{s}':\n{s}\n", .{ path, lean_res.stderr });
@@ -1714,15 +2056,18 @@ fn printUsage(writer: *Io.Writer) Io.Writer.Error!void {
         \\  aethel parse <file.aethel>
         \\  aethel check [--explain-layout] [<file.aethel|dir>]
         \\  aethel verify [<file.aethel|dir>] [--laws <LAWS.aethel>] [--lean|--no-lean]
+        \\  Proof options for verify/build/run: [--proof-timeout-ms N] [--extended] [--proofs FILE]
         \\  aethel verify --trait-comparison <file.aethel>
         \\  aethel verify --container-storage <file.aethel>
         \\  aethel emit-mir [--source-record] [<file.aethel|dir>]
         \\  aethel emit-mir --source <file.aethel>
         \\  aethel emit-mir --proof <file.aethel>
+        \\  aethel emit-law-goals [--all] <file.aethel>
+        \\  aethel build [--lib] [--no-fold-laws] <file.aethel>
         \\  aethel emit-mir --package-source <file.aethel>
         \\  aethel emit-zig [--container-trace] [<file.aethel|dir>]
         \\  aethel emit-rust-adapter [<file.aethel|dir>]
-        \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm] [--release] [--offline] [--keep-zig]
+        \\  aethel build [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-o <out>] [-O debug|safe|fast|small] [--backend zig|llvm] [--target aarch64-linux] [--release] [--offline] [--keep-zig]
         \\  aethel run [--validated-mir <file.mir>|--unchecked] [<file.aethel|dir>] [--rust <lib.rs|crate_dir>] [--rust-model <file.json>] [-O debug|safe|fast|small] [--backend zig|llvm] [--release] [--offline] [--keep-zig]
         \\
     , .{});
@@ -1735,6 +2080,11 @@ const CliTarget = struct {
     pkg_name: ?[]const u8,
     declared_crates: ?[]const []const u8,
     user_rust_bridge: ?[]const u8,
+
+    fn hasRust(self: *const CliTarget, loaded: *const aethel.module_loader.LoadedProgram) bool {
+        return self.user_rust_bridge != null or loaded.imported_rust_sources.len != 0 or
+            (self.manifest != null and self.manifest.?.rust_deps.len != 0);
+    }
 };
 
 fn resolveCliTarget(
@@ -1846,14 +2196,18 @@ fn runZigBuildExe(
     link_flags: []const []const u8,
     use_fno_lld: bool,
     use_flto: bool,
+    closed_entry: bool,
     stderr: *Io.Writer,
 ) !?std.process.RunResult {
     var argv_list: std.ArrayList([]const u8) = .empty;
     try argv_list.appendSlice(arena, &.{
         build_options.zig_exe,
         "build-exe",
-        zig_path,
+        "--dep",
+        "aethel_pool",
     });
+    try argv_list.append(arena, try std.fmt.allocPrint(arena, "-Mroot={s}", .{zig_path}));
+    try argv_list.append(arena, try std.fmt.allocPrint(arena, "-Maethel_pool={s}/pool.zig", .{build_options.runtime_dir}));
     if (backend == .llvm) {
         try argv_list.append(arena, "-fllvm");
         if (use_flto) {
@@ -1866,6 +2220,7 @@ fn runZigBuildExe(
             try argv_list.append(arena, "-fno-lld");
         }
     }
+    if (closed_entry) try argv_list.appendSlice(arena, &.{ "-fno-unwind-tables", "-fno-compiler-rt", "-fno-ubsan-rt", "-fno-stack-check" });
     if (rust_lib_opt) |rlib| {
         try argv_list.append(arena, rlib);
         for (link_flags) |lf| {

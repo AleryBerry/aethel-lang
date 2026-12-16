@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
     build_options.addOption([]const u8, "lean_dir", b.pathResolve(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, "../aethel-lean" }));
     build_options.addOption([]const u8, "std_dir", b.pathResolve(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, "../std" }));
+    build_options.addOption([]const u8, "runtime_dir", b.pathResolve(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, "src/runtime" }));
 
     const build_options_mod = build_options.createModule();
 
@@ -16,7 +17,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     mod.addImport("build_options", build_options_mod);
-    const std_modules = [_][]const u8{ "cmp", "traits", "option", "result", "math", "str", "io", "vec", "map", "set", "deque", "complex" };
+    const std_modules = [_][]const u8{ "cmp", "traits", "option", "result", "math", "str", "io", "vec", "pool", "map", "set", "deque", "complex" };
     for (std_modules) |name| {
         const filename = b.fmt("{s}.aethel", .{name});
         mod.addAnonymousImport(filename, .{

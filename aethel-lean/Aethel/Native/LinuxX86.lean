@@ -24,9 +24,9 @@ private def readLoad (file : ByteArray) (header : Nat) : Option Segment := do
   let fileSize ← word file (header + 32) 8
   let memSize ← word file (header + 40) 8
   let align ← word file (header + 48) 8
-  -- The initial profile uses read-only file-backed pages. Linux maps the entire
+  -- Zig may also emit non-executable, file-backed data. Linux maps the entire
   -- page, so check both file congruence and virtual page separation.
-  if (flags != 4 && flags != 5) || align != 4096 ||
+  if (flags != 4 && flags != 5 && flags != 6) || align != 4096 ||
       offset % 4096 != address % 4096 || address < 65536 ||
       fileSize == 0 || fileSize != memSize ||
       offset + fileSize > file.size || address + fileSize ≥ 2 ^ 47 then
@@ -36,11 +36,11 @@ private def readLoad (file : ByteArray) (header : Nat) : Option Segment := do
 
 private def endPage (s : Segment) : Nat := (s.address + s.size + 4095) / 4096
 
-/-- Recognize the static, read-only ELF profile used by the direct LLVM
+/-- Recognize the static ELF profile with immutable code used by the x86
 backend. The correspondence theorem assumes Linux loads these file-backed
 segments at their stated virtual addresses and begins at the ELF entry. It
 models instruction execution after loading, including the exit syscall. -/
-def parse (file : ByteArray) : Option Image := do
+def parseFor (expectedMachine : Nat) (file : ByteArray) : Option Image := do
   let ident ← word file 0 8
   let kind ← word file 16 2
   let machine ← word file 18 2
@@ -51,7 +51,7 @@ def parse (file : ByteArray) : Option Image := do
   let headerSize ← word file 52 2
   let headerStride ← word file 54 2
   let count ← word file 56 2
-  if ident != 0x00010102464c457f || kind != 2 || machine != 62 || version != 1 ||
+  if ident != 0x00010102464c457f || kind != 2 || machine != expectedMachine || version != 1 ||
       flags != 0 || headerSize != 64 || headerStride != 56 ||
       headers != 64 || count == 0 || count > 64 || headers + count * 56 > file.size then
     return ← none
@@ -85,6 +85,16 @@ def parse (file : ByteArray) : Option Image := do
           headerMemSize != headerFileSize || headerAlign != 8 then
         return ← none
       phdr := some headerAddress
+    else if tag == 0x6474e550 && expectedMachine == 62 then
+      -- GNU_EH_FRAME is non-loading metadata. The closed entry never unwinds.
+      let metadataFlags ← word file (atHeader + 4) 4
+      let offset ← word file (atHeader + 8) 8
+      let address ← word file (atHeader + 16) 8
+      let size ← word file (atHeader + 32) 8
+      let extent ← word file (atHeader + 40) 8
+      if metadataFlags != 4 || size != extent || !(segments.any fun seg =>
+          !seg.executable && seg.offset ≤ offset && offset + size ≤ seg.offset + seg.size &&
+          address = seg.address + (offset - seg.offset)) then return ← none
     else if tag != 0 then
       return ← none
   let ordered := segments.reverse
@@ -94,6 +104,8 @@ def parse (file : ByteArray) : Option Image := do
   if let some address := phdr then
     if address != first.address + headers then return ← none
   return ⟨ordered, entry⟩
+
+def parse (file : ByteArray) : Option Image := parseFor 62 file
 
 /-- Fetch only bytes inside the file-backed extent of a read/execute segment. -/
 def Image.fetch (image : Image) (file : ByteArray) (pc width : Nat) :

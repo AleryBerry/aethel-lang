@@ -1,0 +1,2408 @@
+{
+  "aliasing-scopes": {
+    "callee_direct_write_outside_contract": {
+      "programs": [
+        "source-verification/callee_direct_write_outside_contract.aethel"
+      ],
+      "purpose": "Callee direct write outside contract."
+    },
+    "callee_reservation_does_not_capture_caller": {
+      "programs": [
+        "source-verification/callee_reservation_does_not_capture_caller.aethel"
+      ],
+      "purpose": "Callee reservation does not capture caller."
+    },
+    "callee_runtime_bound_outside_contract": {
+      "programs": [
+        "source-verification/callee_runtime_bound_outside_contract.aethel"
+      ],
+      "purpose": "Callee runtime bound outside contract."
+    },
+    "copy_cannot_write_through_shared_reservation": {
+      "programs": [
+        "source-verification/copy_cannot_write_through_shared_reservation.aethel"
+      ],
+      "purpose": "Copy cannot write through shared reservation."
+    },
+    "copy_in_helper_respects_live_sibling_view": {
+      "programs": [
+        "source-verification/copy_in_helper_respects_live_sibling_view.aethel"
+      ],
+      "purpose": "Copy in helper respects live sibling view."
+    },
+    "copy_reads_disjoint_exclusive_view": {
+      "programs": [
+        "source-verification/copy_reads_disjoint_exclusive_view.aethel"
+      ],
+      "purpose": "Copy reads disjoint exclusive view."
+    },
+    "copy_reads_rhs_before_overwriting": {
+      "programs": [
+        "source-verification/copy_reads_rhs_before_overwriting.aethel"
+      ],
+      "purpose": "Copy reads rhs before overwriting."
+    },
+    "copy_rejects_escaped_source_view": {
+      "programs": [
+        "source-verification/copy_rejects_escaped_source_view.aethel"
+      ],
+      "purpose": "Copy rejects escaped source view."
+    },
+    "copy_self_field_is_read_then_write": {
+      "programs": [
+        "source-verification/copy_self_field_is_read_then_write.aethel"
+      ],
+      "purpose": "Copy self field is read then write."
+    },
+    "exclusive_field_store": {
+      "programs": [
+        "litmus-source/aliasing-scopes/exclusive_east_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/exclusive_east_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/exclusive_east_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/exclusive_east_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/exclusive_north_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/exclusive_north_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/exclusive_north_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/exclusive_north_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/exclusive_south_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/exclusive_south_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/exclusive_south_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/exclusive_south_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/exclusive_west_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/exclusive_west_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/exclusive_west_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/exclusive_west_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/owner_store_bypasses_exclusive_view.aethel",
+        "litmus-source/aliasing-scopes/sibling_store_with_exclusive_view.aethel"
+      ],
+      "purpose": "Compare a direct store with a live exclusive loan of the same or another field."
+    },
+    "exclusive_view_blocks_direct_read": {
+      "programs": [
+        "source-verification/exclusive_view_blocks_direct_read.aethel"
+      ],
+      "purpose": "Exclusive view blocks direct read."
+    },
+    "exclusive_view_blocks_overlapping_reservation": {
+      "programs": [
+        "source-verification/exclusive_view_blocks_overlapping_reservation.aethel"
+      ],
+      "purpose": "Exclusive view blocks overlapping reservation."
+    },
+    "exclusive_views_on_disjoint_fields": {
+      "programs": [
+        "source-verification/exclusive_views_on_disjoint_fields.aethel"
+      ],
+      "purpose": "Exclusive views on disjoint fields."
+    },
+    "helper_store_under_loan": {
+      "programs": [
+        "source-verification/call_conflicts_with_caller_view.aethel",
+        "source-verification/call_under_disjoint_view.aethel"
+      ],
+      "purpose": "Compare a helper store with the field reserved by the caller."
+    },
+    "last_use_branch_releases_before_common_store": {
+      "programs": [
+        "source-verification/last_use_branch_releases_before_common_store.aethel"
+      ],
+      "purpose": "Last use branch releases before common store."
+    },
+    "last_use_case_releases_after_read_in_one_arm": {
+      "programs": [
+        "source-verification/last_use_case_releases_after_read_in_one_arm.aethel"
+      ],
+      "purpose": "Last use case releases after read in one arm."
+    },
+    "last_use_copy_releases_after_multiple_reads": {
+      "programs": [
+        "source-verification/last_use_copy_releases_after_multiple_reads.aethel"
+      ],
+      "purpose": "Last use copy releases after multiple reads."
+    },
+    "last_use_ends_shared_view_before_same_block_store": {
+      "programs": [
+        "source-verification/last_use_ends_shared_view_before_same_block_store.aethel"
+      ],
+      "purpose": "Last use ends shared view before same block store."
+    },
+    "last_use_in_range_bound_releases_after_loop": {
+      "programs": [
+        "source-verification/last_use_in_range_bound_releases_after_loop.aethel"
+      ],
+      "purpose": "Last use in range bound releases after loop."
+    },
+    "last_use_keeps_view_live_for_another_branch_arm": {
+      "programs": [
+        "source-verification/last_use_keeps_view_live_for_another_branch_arm.aethel"
+      ],
+      "purpose": "Last use keeps view live for another branch arm."
+    },
+    "last_use_keeps_view_live_for_later_branch_guard": {
+      "programs": [
+        "source-verification/last_use_keeps_view_live_for_later_branch_guard.aethel"
+      ],
+      "purpose": "Last use keeps view live for later branch guard."
+    },
+    "last_use_keeps_view_live_for_later_loop_body": {
+      "programs": [
+        "source-verification/last_use_keeps_view_live_for_later_loop_body.aethel"
+      ],
+      "purpose": "Last use keeps view live for later loop body."
+    },
+    "last_use_keeps_view_live_for_later_runtime_bound": {
+      "programs": [
+        "source-verification/last_use_keeps_view_live_for_later_runtime_bound.aethel"
+      ],
+      "purpose": "Last use keeps view live for later runtime bound."
+    },
+    "last_use_preserves_parent_slot_in_suffix": {
+      "programs": [
+        "source-verification/last_use_preserves_parent_slot_in_suffix.aethel"
+      ],
+      "purpose": "Last use preserves parent slot in suffix."
+    },
+    "release_restores_write_authority": {
+      "programs": [
+        "source-verification/release_restores_write_authority.aethel"
+      ],
+      "purpose": "Release restores write authority."
+    },
+    "released_view_cannot_be_read": {
+      "programs": [
+        "source-verification/released_view_cannot_be_read.aethel"
+      ],
+      "purpose": "Released view cannot be read."
+    },
+    "shadowed_view_binding": {
+      "programs": [
+        "source-verification/shadowed_view_binding.aethel"
+      ],
+      "purpose": "Shadowed view binding."
+    },
+    "shared_field_store": {
+      "programs": [
+        "litmus-source/aliasing-scopes/shared_east_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/shared_east_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/shared_east_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/shared_east_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/shared_north_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/shared_north_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/shared_north_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/shared_north_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/shared_south_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/shared_south_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/shared_south_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/shared_south_view_owner_store_west.aethel",
+        "litmus-source/aliasing-scopes/shared_west_view_owner_store_east.aethel",
+        "litmus-source/aliasing-scopes/shared_west_view_owner_store_north.aethel",
+        "litmus-source/aliasing-scopes/shared_west_view_owner_store_south.aethel",
+        "litmus-source/aliasing-scopes/shared_west_view_owner_store_west.aethel",
+        "source-verification/shared_view_allows_sibling_write.aethel",
+        "source-verification/shared_view_blocks_earlier_write.aethel"
+      ],
+      "purpose": "Check a direct store against a live shared loan of the same or another field."
+    },
+    "shared_views_overlap": {
+      "programs": [
+        "source-verification/shared_views_overlap.aethel"
+      ],
+      "purpose": "Shared views overlap."
+    },
+    "transitive_callee_exceeds_contract": {
+      "programs": [
+        "source-verification/transitive_callee_exceeds_contract.aethel"
+      ],
+      "purpose": "Transitive callee exceeds contract."
+    },
+    "unused_helper_must_be_safe": {
+      "programs": [
+        "source-verification/unused_helper_must_be_safe.aethel"
+      ],
+      "purpose": "Unused helper must be safe."
+    },
+    "unused_value_helper_return_must_follow_contract": {
+      "programs": [
+        "source-verification/unused_value_helper_return_must_follow_contract.aethel"
+      ],
+      "purpose": "Unused value helper return must follow contract."
+    },
+    "value_call_assigns_after_call_when_destination_aliases": {
+      "programs": [
+        "source-verification/value_call_assigns_after_call_when_destination_aliases.aethel"
+      ],
+      "purpose": "Value call assigns after call when destination aliases."
+    },
+    "value_call_checks_callee_return_access_under_live_view": {
+      "programs": [
+        "source-verification/value_call_checks_callee_return_access_under_live_view.aethel"
+      ],
+      "purpose": "Value call checks callee return access under live view."
+    },
+    "value_call_discard_still_runs_side_effects": {
+      "programs": [
+        "source-verification/value_call_discard_still_runs_side_effects.aethel"
+      ],
+      "purpose": "Value call discard still runs side effects."
+    },
+    "value_call_reads_callee_updated_field": {
+      "programs": [
+        "source-verification/value_call_reads_callee_updated_field.aethel"
+      ],
+      "purpose": "Value call reads callee updated field."
+    },
+    "value_call_rejects_destination_write_under_live_view": {
+      "programs": [
+        "source-verification/value_call_rejects_destination_write_under_live_view.aethel"
+      ],
+      "purpose": "Value call rejects destination write under live view."
+    },
+    "value_call_rejects_unit_result": {
+      "programs": [
+        "source-verification/value_call_rejects_unit_result.aethel"
+      ],
+      "purpose": "Value call rejects unit result."
+    },
+    "value_call_transitive_return": {
+      "programs": [
+        "source-verification/value_call_transitive_return.aethel"
+      ],
+      "purpose": "Value call transitive return."
+    },
+    "view_names_can_be_reused": {
+      "programs": [
+        "source-verification/view_names_can_be_reused.aethel"
+      ],
+      "purpose": "View names can be reused."
+    },
+    "view_store_copy_reads_disjoint_shared_view": {
+      "programs": [
+        "source-verification/view_store_copy_reads_disjoint_shared_view.aethel"
+      ],
+      "purpose": "View store copy reads disjoint shared view."
+    },
+    "view_store_counts_as_measure_write": {
+      "programs": [
+        "source-verification/view_store_counts_as_measure_write.aethel"
+      ],
+      "purpose": "View store counts as measure write."
+    },
+    "view_store_helper_preserves_callers_sibling_reservation": {
+      "programs": [
+        "source-verification/view_store_helper_preserves_callers_sibling_reservation.aethel"
+      ],
+      "purpose": "View store helper preserves callers sibling reservation."
+    },
+    "view_store_keeps_reservation_live_past_last_read": {
+      "programs": [
+        "source-verification/view_store_keeps_reservation_live_past_last_read.aethel"
+      ],
+      "purpose": "View store keeps reservation live past last read."
+    },
+    "view_store_literal_updates_origin": {
+      "programs": [
+        "source-verification/view_store_literal_updates_origin.aethel"
+      ],
+      "purpose": "View store literal updates origin."
+    },
+    "view_store_rejects_callee_return_that_bypasses_reservation": {
+      "programs": [
+        "source-verification/view_store_rejects_callee_return_that_bypasses_reservation.aethel"
+      ],
+      "purpose": "View store rejects callee return that bypasses reservation."
+    },
+    "view_store_rejects_expired_binding": {
+      "programs": [
+        "source-verification/view_store_rejects_expired_binding.aethel"
+      ],
+      "purpose": "View store rejects expired binding."
+    },
+    "view_store_rejects_shared_child_of_exclusive_view": {
+      "programs": [
+        "source-verification/view_store_rejects_shared_child_of_exclusive_view.aethel"
+      ],
+      "purpose": "View store rejects shared child of exclusive view."
+    },
+    "view_store_rejects_shared_view": {
+      "programs": [
+        "source-verification/view_store_rejects_shared_view.aethel"
+      ],
+      "purpose": "View store rejects shared view."
+    },
+    "view_store_returned_view_accepts_disjoint_call_result": {
+      "programs": [
+        "source-verification/view_store_returned_view_accepts_disjoint_call_result.aethel"
+      ],
+      "purpose": "View store returned view accepts disjoint call result."
+    },
+    "view_store_saturation_reads_before_mutation": {
+      "programs": [
+        "source-verification/view_store_saturation_reads_before_mutation.aethel"
+      ],
+      "purpose": "View store saturation reads before mutation."
+    },
+    "wrong_call_argument_root": {
+      "programs": [
+        "source-verification/wrong_call_argument_root.aethel"
+      ],
+      "purpose": "Wrong call argument root."
+    }
+  },
+  "branch-joins": {
+    "branch_conflict_in_non_taken_arm": {
+      "programs": [
+        "source-verification/branch_conflict_in_non_taken_arm.aethel"
+      ],
+      "purpose": "Branch conflict in non taken arm."
+    },
+    "branch_dynamic_comparison_uses_both_view_slots": {
+      "programs": [
+        "source-verification/branch_dynamic_comparison_uses_both_view_slots.aethel"
+      ],
+      "purpose": "Branch dynamic comparison uses both view slots."
+    },
+    "branch_dynamic_comparison_uses_current_fields": {
+      "programs": [
+        "source-verification/branch_dynamic_comparison_uses_current_fields.aethel"
+      ],
+      "purpose": "Branch dynamic comparison uses current fields."
+    },
+    "branch_dynamic_equality_selects_fallback": {
+      "programs": [
+        "source-verification/branch_dynamic_equality_selects_fallback.aethel"
+      ],
+      "purpose": "Branch dynamic equality selects fallback."
+    },
+    "branch_field_store": {
+      "programs": [
+        "litmus-source/branch-joins/join_releases_shared_view_before_write.aethel",
+        "litmus-source/branch-joins/untaken_branch_cannot_write_shared_field.aethel"
+      ],
+      "purpose": "Check stores in the untaken branch against the live field reservation."
+    },
+    "branch_guard_reads_through_view": {
+      "programs": [
+        "source-verification/branch_guard_reads_through_view.aethel"
+      ],
+      "purpose": "Branch guard reads through view."
+    },
+    "branch_read_under_loan": {
+      "programs": [
+        "litmus-source/branch-joins/branch_reads_east_while_east_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_east_while_north_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_east_while_south_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_east_while_west_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_north_while_east_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_north_while_north_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_north_while_south_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_north_while_west_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_south_while_east_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_south_while_north_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_south_while_south_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_south_while_west_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_west_while_east_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_west_while_north_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_west_while_south_borrowed.aethel",
+        "litmus-source/branch-joins/branch_reads_west_while_west_borrowed.aethel"
+      ],
+      "purpose": "Check branch reads of borrowed and unborrowed fields."
+    },
+    "branch_reads_updated_value": {
+      "programs": [
+        "source-verification/branch_reads_updated_value.aethel"
+      ],
+      "purpose": "Branch reads updated value."
+    },
+    "branch_releases_nested_view": {
+      "programs": [
+        "source-verification/branch_releases_nested_view.aethel"
+      ],
+      "purpose": "Branch releases nested view."
+    },
+    "branch_rhs_keeps_view_live_before_guard": {
+      "programs": [
+        "source-verification/branch_rhs_keeps_view_live_before_guard.aethel"
+      ],
+      "purpose": "Branch rhs keeps view live before guard."
+    },
+    "branch_rhs_last_use_releases_before_store": {
+      "programs": [
+        "source-verification/branch_rhs_last_use_releases_before_store.aethel"
+      ],
+      "purpose": "Branch rhs last use releases before store."
+    },
+    "branch_rhs_rejects_bypassing_exclusive_view": {
+      "programs": [
+        "source-verification/branch_rhs_rejects_bypassing_exclusive_view.aethel"
+      ],
+      "purpose": "Branch rhs rejects bypassing exclusive view."
+    },
+    "branch_rhs_rejects_unknown_view": {
+      "programs": [
+        "source-verification/branch_rhs_rejects_unknown_view.aethel"
+      ],
+      "purpose": "Branch rhs rejects unknown view."
+    },
+    "branch_rhs_rejects_unlisted_field": {
+      "programs": [
+        "source-verification/branch_rhs_rejects_unlisted_field.aethel"
+      ],
+      "purpose": "Branch rhs rejects unlisted field."
+    },
+    "branch_taken_then_join": {
+      "programs": [
+        "source-verification/branch_taken_then_join.aethel"
+      ],
+      "purpose": "Branch taken then join."
+    },
+    "byte_bound_checks_read_authority_for_constant_guard": {
+      "programs": [
+        "source-verification/byte_bound_checks_read_authority_for_constant_guard.aethel"
+      ],
+      "purpose": "Byte bound checks read authority for constant guard."
+    },
+    "byte_bound_resolves_names_in_unreachable_arm": {
+      "programs": [
+        "source-verification/byte_bound_resolves_names_in_unreachable_arm.aethel"
+      ],
+      "purpose": "Byte bound resolves names in unreachable arm."
+    },
+    "byte_bound_skips_unreachable_false_arm": {
+      "programs": [
+        "source-verification/byte_bound_skips_unreachable_false_arm.aethel"
+      ],
+      "purpose": "Byte bound skips unreachable false arm."
+    },
+    "byte_bound_skips_unreachable_true_arm": {
+      "programs": [
+        "source-verification/byte_bound_skips_unreachable_true_arm.aethel"
+      ],
+      "purpose": "Byte bound skips unreachable true arm."
+    },
+    "case_matches_updated_byte": {
+      "programs": [
+        "source-verification/case_matches_updated_byte.aethel"
+      ],
+      "purpose": "Case matches updated byte."
+    },
+    "case_reads_through_exclusive_view": {
+      "programs": [
+        "source-verification/case_reads_through_exclusive_view.aethel"
+      ],
+      "purpose": "Case reads through exclusive view."
+    },
+    "case_rejects_conflict_in_untaken_arm": {
+      "programs": [
+        "source-verification/case_rejects_conflict_in_untaken_arm.aethel"
+      ],
+      "purpose": "Case rejects conflict in untaken arm."
+    },
+    "case_rejects_unknown_scrutinee_field": {
+      "programs": [
+        "source-verification/case_rejects_unknown_scrutinee_field.aethel"
+      ],
+      "purpose": "Case rejects unknown scrutinee field."
+    },
+    "case_requires_wildcard_for_other_bytes": {
+      "programs": [
+        "source-verification/case_requires_wildcard_for_other_bytes.aethel"
+      ],
+      "purpose": "Case requires wildcard for other bytes."
+    },
+    "case_wildcard_runs_and_reaches_continuation": {
+      "programs": [
+        "source-verification/case_wildcard_runs_and_reaches_continuation.aethel"
+      ],
+      "purpose": "Case wildcard runs and reaches continuation."
+    },
+    "self_guard_does_not_equate_distinct_equal_initial_fields": {
+      "programs": [
+        "source-verification/self_guard_does_not_equate_distinct_equal_initial_fields.aethel"
+      ],
+      "purpose": "Self guard does not equate distinct equal initial fields."
+    },
+    "self_guard_false_arm_uses_live_shared_field": {
+      "programs": [
+        "source-verification/self_guard_false_arm_uses_live_shared_field.aethel"
+      ],
+      "purpose": "Self guard false arm uses live shared field."
+    },
+    "self_guard_preserves_name_resolution_in_dead_arm": {
+      "programs": [
+        "source-verification/self_guard_preserves_name_resolution_in_dead_arm.aethel"
+      ],
+      "purpose": "Self guard preserves name resolution in dead arm."
+    },
+    "self_guard_reads_exclusive_view_twice": {
+      "programs": [
+        "source-verification/self_guard_reads_exclusive_view_twice.aethel"
+      ],
+      "purpose": "Self guard reads exclusive view twice."
+    },
+    "self_guard_rejects_unauthorized_read": {
+      "programs": [
+        "source-verification/self_guard_rejects_unauthorized_read.aethel"
+      ],
+      "purpose": "Self guard rejects unauthorized read."
+    },
+    "self_guard_true_arm_keeps_lexical_loan": {
+      "programs": [
+        "source-verification/self_guard_true_arm_keeps_lexical_loan.aethel"
+      ],
+      "purpose": "Self guard true arm keeps lexical loan."
+    }
+  },
+  "closures-captures": {
+    "capture_and_store": {
+      "programs": [
+        "litmus-source/closures-captures/capture_east_write_east.aethel",
+        "litmus-source/closures-captures/capture_east_write_north.aethel",
+        "litmus-source/closures-captures/capture_east_write_south.aethel",
+        "litmus-source/closures-captures/capture_east_write_west.aethel",
+        "litmus-source/closures-captures/capture_north_write_east.aethel",
+        "litmus-source/closures-captures/capture_north_write_north.aethel",
+        "litmus-source/closures-captures/capture_north_write_south.aethel",
+        "litmus-source/closures-captures/capture_north_write_west.aethel",
+        "litmus-source/closures-captures/capture_south_write_east.aethel",
+        "litmus-source/closures-captures/capture_south_write_north.aethel",
+        "litmus-source/closures-captures/capture_south_write_south.aethel",
+        "litmus-source/closures-captures/capture_south_write_west.aethel",
+        "litmus-source/closures-captures/capture_west_write_east.aethel",
+        "litmus-source/closures-captures/capture_west_write_north.aethel",
+        "litmus-source/closures-captures/capture_west_write_south.aethel",
+        "litmus-source/closures-captures/capture_west_write_west.aethel"
+      ],
+      "purpose": "Compare the captured field with the field written before invocation."
+    },
+    "closure_call_through_parenthesized_lambda": {
+      "programs": [
+        "source-verification/closure_call_through_parenthesized_lambda.aethel"
+      ],
+      "purpose": "Closure call through parenthesized lambda."
+    },
+    "closure_can_be_passed_as_argument": {
+      "programs": [
+        "source-verification/closure_can_be_passed_as_argument.aethel"
+      ],
+      "purpose": "Closure can be passed as argument."
+    },
+    "closure_captures_before_shadowing": {
+      "programs": [
+        "source-verification/closure_captures_before_shadowing.aethel"
+      ],
+      "purpose": "Closure captures before shadowing."
+    },
+    "closure_is_selected_by_boolean_argument": {
+      "programs": [
+        "source-verification/closure_is_selected_by_boolean_argument.aethel"
+      ],
+      "purpose": "Closure is selected by boolean argument."
+    },
+    "closure_parameter_shadows_outer_value": {
+      "programs": [
+        "source-verification/closure_parameter_shadows_outer_value.aethel"
+      ],
+      "purpose": "Closure parameter shadows outer value."
+    },
+    "closure_rejects_incompatible_callback": {
+      "programs": [
+        "source-verification/closure_rejects_incompatible_callback.aethel"
+      ],
+      "purpose": "Closure rejects incompatible callback."
+    },
+    "closure_rejects_read_of_later_binding": {
+      "programs": [
+        "source-verification/closure_rejects_read_of_later_binding.aethel"
+      ],
+      "purpose": "Closure rejects read of later binding."
+    },
+    "closure_rejects_self_reference": {
+      "programs": [
+        "source-verification/closure_rejects_self_reference.aethel"
+      ],
+      "purpose": "Closure rejects self reference."
+    },
+    "collection_scoped_callback_rejects_escaped_local": {
+      "programs": [
+        "source-verification/collection_scoped_callback_rejects_escaped_local.aethel"
+      ],
+      "purpose": "Collection scoped callback rejects escaped local."
+    },
+    "collection_scoped_callback_rejects_expired_capture": {
+      "programs": [
+        "source-verification/collection_scoped_callback_rejects_expired_capture.aethel"
+      ],
+      "purpose": "Collection scoped callback rejects expired capture."
+    },
+    "collection_scoped_callback_rejects_shared_capture_write": {
+      "programs": [
+        "source-verification/collection_scoped_callback_rejects_shared_capture_write.aethel"
+      ],
+      "purpose": "Collection scoped callback rejects shared capture write."
+    },
+    "collection_scoped_callback_writes_captured_view": {
+      "programs": [
+        "source-verification/collection_scoped_callback_writes_captured_view.aethel"
+      ],
+      "purpose": "Collection scoped callback writes captured view."
+    },
+    "ownership_nested_once_rejects_second_call": {
+      "programs": [
+        "source-verification/ownership_nested_once_rejects_second_call.aethel"
+      ],
+      "purpose": "Ownership nested once rejects second call."
+    },
+    "ownership_nested_once_returns_capture": {
+      "programs": [
+        "source-verification/ownership_nested_once_returns_capture.aethel"
+      ],
+      "purpose": "Ownership nested once returns capture."
+    },
+    "returned_closure_keeps_outer_argument": {
+      "programs": [
+        "source-verification/returned_closure_keeps_outer_argument.aethel"
+      ],
+      "purpose": "Returned closure keeps outer argument."
+    },
+    "scoped_callback_authority": {
+      "programs": [
+        "litmus-source/closures-captures/exclusive_capture_updates_gauge.aethel",
+        "litmus-source/closures-captures/shared_capture_cannot_update_gauge.aethel",
+        "source-verification/scoped_callback_invokes_under_captured_view.aethel",
+        "source-verification/scoped_callback_rejects_shared_capture_write.aethel"
+      ],
+      "purpose": "Check a scoped callback against the captured view's access mode."
+    },
+    "scoped_callback_rejects_expired_capture": {
+      "programs": [
+        "source-verification/scoped_callback_rejects_expired_capture.aethel"
+      ],
+      "purpose": "Scoped callback rejects expired capture."
+    },
+    "scoped_callback_rejects_return_escape": {
+      "programs": [
+        "source-verification/scoped_callback_rejects_return_escape.aethel"
+      ],
+      "purpose": "Scoped callback rejects return escape."
+    },
+    "scoped_callback_skipped_body": {
+      "programs": [
+        "source-verification/scoped_callback_skipped_body.aethel"
+      ],
+      "purpose": "Scoped callback skipped body."
+    }
+  },
+  "collection-slices": {
+    "collection_adjacent_slices_allow_exclusive_views": {
+      "programs": [
+        "source-verification/collection_adjacent_slices_allow_exclusive_views.aethel"
+      ],
+      "purpose": "Collection adjacent slices allow exclusive views."
+    },
+    "collection_affine_slice_checks_every_guarded_boundary": {
+      "programs": [
+        "source-verification/collection_affine_slice_checks_every_guarded_boundary.aethel"
+      ],
+      "purpose": "Collection affine slice checks every guarded boundary."
+    },
+    "collection_affine_slice_rejects_wrapping_endpoint": {
+      "programs": [
+        "source-verification/collection_affine_slice_rejects_wrapping_endpoint.aethel"
+      ],
+      "purpose": "Collection affine slice rejects wrapping endpoint."
+    },
+    "collection_affine_slices_share_captured_boundary": {
+      "programs": [
+        "source-verification/collection_affine_slices_share_captured_boundary.aethel"
+      ],
+      "purpose": "Collection affine slices share captured boundary."
+    },
+    "collection_aosoa_accesses_partial_last_tile": {
+      "programs": [
+        "source-verification/collection_aosoa_accesses_partial_last_tile.aethel"
+      ],
+      "purpose": "Collection aosoa accesses partial last tile."
+    },
+    "collection_checked_branch_skips_out_of_bounds_input": {
+      "programs": [
+        "source-verification/collection_checked_branch_skips_out_of_bounds_input.aethel"
+      ],
+      "purpose": "Collection checked branch skips out of bounds input."
+    },
+    "collection_empty_slice_cannot_index": {
+      "programs": [
+        "source-verification/collection_empty_slice_cannot_index.aethel"
+      ],
+      "purpose": "Collection empty slice cannot index."
+    },
+    "collection_empty_slice_does_not_reserve_a_row": {
+      "programs": [
+        "source-verification/collection_empty_slice_does_not_reserve_a_row.aethel"
+      ],
+      "purpose": "Collection empty slice does not reserve a row."
+    },
+    "collection_overlapping_slices_reject_exclusive_views": {
+      "programs": [
+        "source-verification/collection_overlapping_slices_reject_exclusive_views.aethel"
+      ],
+      "purpose": "Collection overlapping slices reject exclusive views."
+    },
+    "collection_rejects_bypassing_indexed_exclusive_view": {
+      "programs": [
+        "source-verification/collection_rejects_bypassing_indexed_exclusive_view.aethel"
+      ],
+      "purpose": "Collection rejects bypassing indexed exclusive view."
+    },
+    "collection_rejects_runtime_index_without_bound": {
+      "programs": [
+        "source-verification/collection_rejects_runtime_index_without_bound.aethel"
+      ],
+      "purpose": "Collection rejects runtime index without bound."
+    },
+    "collection_rejects_two_exclusive_borrows_without_inequality": {
+      "programs": [
+        "source-verification/collection_rejects_two_exclusive_borrows_without_inequality.aethel"
+      ],
+      "purpose": "Collection rejects two exclusive borrows without inequality."
+    },
+    "collection_slice_index_uses_guarded_capture": {
+      "programs": [
+        "source-verification/collection_slice_index_uses_guarded_capture.aethel"
+      ],
+      "purpose": "Collection slice index uses guarded capture."
+    },
+    "collection_slice_rejects_out_of_bounds_endpoint": {
+      "programs": [
+        "source-verification/collection_slice_rejects_out_of_bounds_endpoint.aethel"
+      ],
+      "purpose": "Collection slice rejects out of bounds endpoint."
+    },
+    "collection_slice_reserves_actual_indexed_bytes": {
+      "programs": [
+        "source-verification/collection_slice_reserves_actual_indexed_bytes.aethel"
+      ],
+      "purpose": "Collection slice reserves actual indexed bytes."
+    },
+    "collection_soa_same_row_borrows_disjoint_columns": {
+      "programs": [
+        "source-verification/collection_soa_same_row_borrows_disjoint_columns.aethel"
+      ],
+      "purpose": "Collection soa same row borrows disjoint columns."
+    },
+    "collection_view_does_not_escape_its_scope": {
+      "programs": [
+        "source-verification/collection_view_does_not_escape_its_scope.aethel"
+      ],
+      "purpose": "Collection view does not escape its scope."
+    },
+    "soa_exclusive_slice_copy": {
+      "programs": [
+        "litmus-source/collection-slices/soa_adjacent_slices_transfer_sample.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_1_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_1_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_1_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_1_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_1_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_1_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_2_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_2_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_2_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_0_3_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_2_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_2_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_2_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_2_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_3_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_3_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_1_4_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_3_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_3_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_3_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_3_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_4_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_4_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_2_4_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_3_4_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_3_4_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_3_4_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_3_4_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_3_4_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_copy_disjoint_3_4_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_overlapping_slices_cannot_both_be_exclusive.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_1_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_1_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_1_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_1_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_2_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_3_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_0_1.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_0_4_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_2_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_2_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_2_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_2_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_2_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_2_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_3_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_0_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_1_2.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_1_4_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_3_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_3_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_3_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_3_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_3_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_3_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_0_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_1_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_2_3.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_2_4_with_3_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_3_4_with_0_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_3_4_with_1_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_3_4_with_2_4.aethel",
+        "litmus-source/collection-slices/soa_reject_overlap_3_4_with_3_4.aethel"
+      ],
+      "purpose": "Compare touching, separated and overlapping exclusive slice intervals before copying."
+    },
+    "tile_lane_arithmetic": {
+      "programs": [
+        "litmus-source/collection-slices/linear_tile_and_lane_reject_wrapping_endpoint.aethel",
+        "litmus-source/collection-slices/linear_tile_and_lane_select_row.aethel"
+      ],
+      "purpose": "Check affine tile and lane endpoints including wrapping arithmetic."
+    }
+  },
+  "core-types": {
+    "duplicate_field": {
+      "programs": [
+        "source-verification/duplicate_field.aethel"
+      ],
+      "purpose": "Duplicate field."
+    },
+    "field_store_literal": {
+      "programs": [
+        "source-verification/direct_store_then_read.aethel",
+        "source-verification/out_of_range_literal.aethel",
+        "source-verification/production_mir_distinguishes_cold_setting.aethel",
+        "source-verification/production_mir_distinguishes_hot_setting.aethel"
+      ],
+      "purpose": "Validate a byte literal before storing it and reading the new field value."
+    },
+    "initializers_by_field": {
+      "programs": [
+        "source-verification/initializers_by_field.aethel"
+      ],
+      "purpose": "Initializers by field."
+    },
+    "law_cap_applies_to_current_source": {
+      "programs": [
+        "source-verification/law_cap_applies_to_current_source.aethel"
+      ],
+      "purpose": "Law cap applies to current source."
+    },
+    "law_limit_uses_current_pair_fields": {
+      "programs": [
+        "source-verification/law_limit_uses_current_pair_fields.aethel"
+      ],
+      "purpose": "Law limit uses current pair fields."
+    },
+    "law_pure_checks_both_sum_variants": {
+      "programs": [
+        "source-verification/law_pure_checks_both_sum_variants.aethel"
+      ],
+      "purpose": "Law pure checks both sum variants."
+    },
+    "law_pure_detects_changed_predicate": {
+      "programs": [
+        "source-verification/law_pure_detects_changed_predicate.aethel"
+      ],
+      "purpose": "Law pure detects changed predicate."
+    },
+    "missing_field": {
+      "programs": [
+        "source-verification/missing_field.aethel"
+      ],
+      "purpose": "Missing field."
+    },
+    "missing_initializer": {
+      "programs": [
+        "source-verification/missing_initializer.aethel"
+      ],
+      "purpose": "Missing initializer."
+    },
+    "pure_branch_checks_both_result_types": {
+      "programs": [
+        "source-verification/pure_branch_checks_both_result_types.aethel"
+      ],
+      "purpose": "Pure branch checks both result types."
+    },
+    "pure_function_rejects_wrong_result_type": {
+      "programs": [
+        "source-verification/pure_function_rejects_wrong_result_type.aethel"
+      ],
+      "purpose": "Pure function rejects wrong result type."
+    },
+    "pure_literal_rejects_overflow": {
+      "programs": [
+        "source-verification/pure_literal_rejects_overflow.aethel"
+      ],
+      "purpose": "Pure literal rejects overflow."
+    },
+    "pure_multi_arguments_call_through_product_typed_callback": {
+      "programs": [
+        "source-verification/pure_multi_arguments_call_through_product_typed_callback.aethel"
+      ],
+      "purpose": "Pure multi arguments call through product typed callback."
+    },
+    "pure_multi_arguments_keep_parameter_order": {
+      "programs": [
+        "source-verification/pure_multi_arguments_keep_parameter_order.aethel"
+      ],
+      "purpose": "Pure multi arguments keep parameter order."
+    },
+    "pure_multi_arguments_mix_shadowing_and_nested_calls": {
+      "programs": [
+        "source-verification/pure_multi_arguments_mix_shadowing_and_nested_calls.aethel"
+      ],
+      "purpose": "Pure multi arguments mix shadowing and nested calls."
+    },
+    "pure_multi_arguments_monomorphic_function_argument": {
+      "programs": [
+        "source-verification/pure_multi_arguments_monomorphic_function_argument.aethel"
+      ],
+      "purpose": "Pure multi arguments monomorphic function argument."
+    },
+    "pure_multi_arguments_reject_duplicate_parameter": {
+      "programs": [
+        "source-verification/pure_multi_arguments_reject_duplicate_parameter.aethel"
+      ],
+      "purpose": "Pure multi arguments reject duplicate parameter."
+    },
+    "pure_multi_arguments_reject_extra_operand": {
+      "programs": [
+        "source-verification/pure_multi_arguments_reject_extra_operand.aethel"
+      ],
+      "purpose": "Pure multi arguments reject extra operand."
+    },
+    "pure_multi_arguments_reject_missing_operand": {
+      "programs": [
+        "source-verification/pure_multi_arguments_reject_missing_operand.aethel"
+      ],
+      "purpose": "Pure multi arguments reject missing operand."
+    },
+    "pure_multi_arguments_reject_wrong_operand_type": {
+      "programs": [
+        "source-verification/pure_multi_arguments_reject_wrong_operand_type.aethel"
+      ],
+      "purpose": "Pure multi arguments reject wrong operand type."
+    },
+    "pure_multi_arguments_return_captured_callback": {
+      "programs": [
+        "source-verification/pure_multi_arguments_return_captured_callback.aethel"
+      ],
+      "purpose": "Pure multi arguments return captured callback."
+    },
+    "pure_named_helper_can_be_passed_as_callback": {
+      "programs": [
+        "source-verification/pure_named_helper_can_be_passed_as_callback.aethel"
+      ],
+      "purpose": "Pure named helper can be passed as callback."
+    },
+    "pure_named_helper_checks_unused_declaration": {
+      "programs": [
+        "source-verification/pure_named_helper_checks_unused_declaration.aethel"
+      ],
+      "purpose": "Pure named helper checks unused declaration."
+    },
+    "pure_named_helper_keeps_earlier_binding": {
+      "programs": [
+        "source-verification/pure_named_helper_keeps_earlier_binding.aethel"
+      ],
+      "purpose": "Pure named helper keeps earlier binding."
+    },
+    "pure_named_helper_rejects_duplicate_declaration": {
+      "programs": [
+        "source-verification/pure_named_helper_rejects_duplicate_declaration.aethel"
+      ],
+      "purpose": "Pure named helper rejects duplicate declaration."
+    },
+    "pure_named_helper_rejects_forward_reference": {
+      "programs": [
+        "source-verification/pure_named_helper_rejects_forward_reference.aethel"
+      ],
+      "purpose": "Pure named helper rejects forward reference."
+    },
+    "pure_named_helper_rejects_recursive_definition": {
+      "programs": [
+        "source-verification/pure_named_helper_rejects_recursive_definition.aethel"
+      ],
+      "purpose": "Pure named helper rejects recursive definition."
+    },
+    "pure_named_helper_rejects_wrong_callback_signature": {
+      "programs": [
+        "source-verification/pure_named_helper_rejects_wrong_callback_signature.aethel"
+      ],
+      "purpose": "Pure named helper rejects wrong callback signature."
+    },
+    "pure_named_helper_returns_closure": {
+      "programs": [
+        "source-verification/pure_named_helper_returns_closure.aethel"
+      ],
+      "purpose": "Pure named helper returns closure."
+    },
+    "pure_tuple_callback_projection": {
+      "programs": [
+        "source-verification/pure_tuple_callback_projection.aethel"
+      ],
+      "purpose": "Pure tuple callback projection."
+    },
+    "pure_tuple_nested_capture": {
+      "programs": [
+        "source-verification/pure_tuple_nested_capture.aethel"
+      ],
+      "purpose": "Pure tuple nested capture."
+    },
+    "pure_tuple_project_right": {
+      "programs": [
+        "source-verification/pure_tuple_project_right.aethel"
+      ],
+      "purpose": "Pure tuple project right."
+    },
+    "pure_tuple_rejects_ignored_unknown_member": {
+      "programs": [
+        "source-verification/pure_tuple_rejects_ignored_unknown_member.aethel"
+      ],
+      "purpose": "Pure tuple rejects ignored unknown member."
+    },
+    "pure_tuple_rejects_incompatible_component": {
+      "programs": [
+        "source-verification/pure_tuple_rejects_incompatible_component.aethel"
+      ],
+      "purpose": "Pure tuple rejects incompatible component."
+    },
+    "pure_tuple_rejects_out_of_range_projection": {
+      "programs": [
+        "source-verification/pure_tuple_rejects_out_of_range_projection.aethel"
+      ],
+      "purpose": "Pure tuple rejects out of range projection."
+    },
+    "pure_tuple_rejects_scalar_projection": {
+      "programs": [
+        "source-verification/pure_tuple_rejects_scalar_projection.aethel"
+      ],
+      "purpose": "Pure tuple rejects scalar projection."
+    },
+    "pure_unit_argument_evaluates_function_body": {
+      "programs": [
+        "source-verification/pure_unit_argument_evaluates_function_body.aethel"
+      ],
+      "purpose": "Pure unit argument evaluates function body."
+    },
+    "pure_zero_argument_named_functions_compose": {
+      "programs": [
+        "source-verification/pure_zero_argument_named_functions_compose.aethel"
+      ],
+      "purpose": "Pure zero argument named functions compose."
+    },
+    "pure_zero_argument_rejects_required_operand": {
+      "programs": [
+        "source-verification/pure_zero_argument_rejects_required_operand.aethel"
+      ],
+      "purpose": "Pure zero argument rejects required operand."
+    },
+    "result_helper_checks_unselected_variant_type": {
+      "programs": [
+        "source-verification/result_helper_checks_unselected_variant_type.aethel"
+      ],
+      "purpose": "Result helper checks unselected variant type."
+    },
+    "result_helper_returns_either_variant": {
+      "programs": [
+        "source-verification/result_helper_returns_either_variant.aethel"
+      ],
+      "purpose": "Result helper returns either variant."
+    },
+    "result_injection_rejects_wrong_payload_type": {
+      "programs": [
+        "source-verification/result_injection_rejects_wrong_payload_type.aethel"
+      ],
+      "purpose": "Result injection rejects wrong payload type."
+    },
+    "result_match_accepts_reversed_arm_order": {
+      "programs": [
+        "source-verification/result_match_accepts_reversed_arm_order.aethel"
+      ],
+      "purpose": "Result match accepts reversed arm order."
+    },
+    "result_match_applies_callable_payload": {
+      "programs": [
+        "source-verification/result_match_applies_callable_payload.aethel"
+      ],
+      "purpose": "Result match applies callable payload."
+    },
+    "result_match_binding_is_lexical": {
+      "programs": [
+        "source-verification/result_match_binding_is_lexical.aethel"
+      ],
+      "purpose": "Result match binding is lexical."
+    },
+    "result_match_checks_inactive_arm_type": {
+      "programs": [
+        "source-verification/result_match_checks_inactive_arm_type.aethel"
+      ],
+      "purpose": "Result match checks inactive arm type."
+    },
+    "result_match_nested_sum_payload": {
+      "programs": [
+        "source-verification/result_match_nested_sum_payload.aethel"
+      ],
+      "purpose": "Result match nested sum payload."
+    },
+    "result_match_projects_error_payload": {
+      "programs": [
+        "source-verification/result_match_projects_error_payload.aethel"
+      ],
+      "purpose": "Result match projects error payload."
+    },
+    "result_match_reads_selected_payload": {
+      "programs": [
+        "source-verification/result_match_reads_selected_payload.aethel"
+      ],
+      "purpose": "Result match reads selected payload."
+    },
+    "result_match_rejects_duplicate_constructor": {
+      "programs": [
+        "source-verification/result_match_rejects_duplicate_constructor.aethel"
+      ],
+      "purpose": "Result match rejects duplicate constructor."
+    },
+    "result_match_rejects_missing_variant": {
+      "programs": [
+        "source-verification/result_match_rejects_missing_variant.aethel"
+      ],
+      "purpose": "Result match rejects missing variant."
+    },
+    "result_match_rejects_other_arm_binding": {
+      "programs": [
+        "source-verification/result_match_rejects_other_arm_binding.aethel"
+      ],
+      "purpose": "Result match rejects other arm binding."
+    },
+    "result_match_rejects_pair_disguised_as_sum": {
+      "programs": [
+        "source-verification/result_match_rejects_pair_disguised_as_sum.aethel"
+      ],
+      "purpose": "Result match rejects pair disguised as sum."
+    },
+    "result_match_returns_closure_capturing_payload": {
+      "programs": [
+        "source-verification/result_match_returns_closure_capturing_payload.aethel"
+      ],
+      "purpose": "Result match returns closure capturing payload."
+    },
+    "saturating_sub_cannot_write_borrowed_destination": {
+      "programs": [
+        "source-verification/saturating_sub_cannot_write_borrowed_destination.aethel"
+      ],
+      "purpose": "Saturating sub cannot write borrowed destination."
+    },
+    "saturating_sub_clamps_past_zero": {
+      "programs": [
+        "source-verification/saturating_sub_clamps_past_zero.aethel"
+      ],
+      "purpose": "Saturating sub clamps past zero."
+    },
+    "saturating_sub_reads_view_without_touching_its_origin": {
+      "programs": [
+        "source-verification/saturating_sub_reads_view_without_touching_its_origin.aethel"
+      ],
+      "purpose": "Saturating sub reads view without touching its origin."
+    },
+    "saturating_sub_uses_current_contents": {
+      "programs": [
+        "source-verification/saturating_sub_uses_current_contents.aethel"
+      ],
+      "purpose": "Saturating sub uses current contents."
+    },
+    "unknown_operation_after_valid_store": {
+      "programs": [
+        "source-verification/unknown_operation_after_valid_store.aethel"
+      ],
+      "purpose": "Unknown operation after valid store."
+    },
+    "unknown_record_root": {
+      "programs": [
+        "source-verification/unknown_record_root.aethel"
+      ],
+      "purpose": "Unknown record root."
+    }
+  },
+  "foreign-calls": {
+    "foreign_write_aliasing": {
+      "programs": [
+        "litmus-source/aliasing-scopes/foreign_write_cannot_alias_shared_input.aethel",
+        "litmus-source/aliasing-scopes/foreign_write_uses_disjoint_byte.aethel",
+        "source-verification/rust_call_rejects_shared_and_mutable_alias.aethel"
+      ],
+      "purpose": "Check overlapping and disjoint arguments passed to a mutable foreign adapter."
+    },
+    "rust_call_allows_two_shared_arguments_on_same_byte": {
+      "programs": [
+        "source-verification/rust_call_allows_two_shared_arguments_on_same_byte.aethel"
+      ],
+      "purpose": "Rust call allows two shared arguments on same byte."
+    },
+    "rust_call_rejects_adapter_write_through_shared_argument": {
+      "programs": [
+        "source-verification/rust_call_rejects_adapter_write_through_shared_argument.aethel"
+      ],
+      "purpose": "Rust call rejects adapter write through shared argument."
+    },
+    "rust_call_rejects_retired_owner_argument": {
+      "programs": [
+        "source-verification/rust_call_rejects_retired_owner_argument.aethel"
+      ],
+      "purpose": "Rust call rejects retired owner argument."
+    },
+    "rust_call_rejects_unknown_import": {
+      "programs": [
+        "source-verification/rust_call_rejects_unknown_import.aethel"
+      ],
+      "purpose": "Rust call rejects unknown import."
+    },
+    "rust_call_rejects_wrong_arity": {
+      "programs": [
+        "source-verification/rust_call_rejects_wrong_arity.aethel"
+      ],
+      "purpose": "Rust call rejects wrong arity."
+    },
+    "rust_call_updates_moved_owner_in_call_order": {
+      "programs": [
+        "source-verification/rust_call_updates_moved_owner_in_call_order.aethel"
+      ],
+      "purpose": "Rust call updates moved owner in call order."
+    }
+  },
+  "invalidation-generations": {
+    "collection_vec_growth_after_view_release": {
+      "programs": [
+        "source-verification/collection_vec_growth_after_view_release.aethel"
+      ],
+      "purpose": "Collection vec growth after view release."
+    },
+    "collection_vec_growth_preserves_mutated_soa_rows": {
+      "programs": [
+        "source-verification/collection_vec_growth_preserves_mutated_soa_rows.aethel"
+      ],
+      "purpose": "Collection vec growth preserves mutated soa rows."
+    },
+    "collection_vec_growth_rejects_expired_path": {
+      "programs": [
+        "source-verification/collection_vec_growth_rejects_expired_path.aethel"
+      ],
+      "purpose": "Collection vec growth rejects expired path."
+    },
+    "collection_vec_growth_rejects_live_view": {
+      "programs": [
+        "source-verification/collection_vec_growth_rejects_live_view.aethel"
+      ],
+      "purpose": "Collection vec growth rejects live view."
+    },
+    "collection_vec_push_within_capacity_keeps_view_live": {
+      "programs": [
+        "source-verification/collection_vec_push_within_capacity_keeps_view_live.aethel"
+      ],
+      "purpose": "Collection vec push within capacity keeps view live."
+    },
+    "replace_tag_after_payload_view_exits": {
+      "programs": [
+        "litmus-source/invalidation-generations/replace_tag_after_payload_view_exits.aethel"
+      ],
+      "purpose": "Replace tag after payload view exits."
+    },
+    "variant_payload_after_replacement": {
+      "programs": [
+        "source-verification/ownership_variant_replace_reads_new_payload.aethel",
+        "source-verification/ownership_variant_replace_rejects_old_path.aethel"
+      ],
+      "purpose": "Allow only the new payload path after replacing the variant."
+    },
+    "variant_replacement_live": {
+      "programs": [
+        "litmus-source/invalidation-generations/replace_tag_while_payload_view_is_live.aethel",
+        "source-verification/ownership_variant_replace_rejects_live_view.aethel"
+      ],
+      "purpose": "Reject replacing a tag while an active loan still references its payload."
+    }
+  },
+  "layout-packing": {
+    "packed_nibble_sibling": {
+      "programs": [
+        "packed-source/packed_nibble_sibling.aethel"
+      ],
+      "purpose": "Packed nibble sibling."
+    },
+    "shared_view_cannot_write": {
+      "programs": [
+        "packed-source/shared_view_cannot_write.aethel"
+      ],
+      "purpose": "Shared view cannot write."
+    }
+  },
+  "ownership-moves": {
+    "move_chain": {
+      "programs": [
+        "litmus-source/ownership-moves/read_intermediate_owner_after_second_transfer.aethel",
+        "litmus-source/ownership-moves/return_field_after_two_transfers.aethel",
+        "source-verification/move_chain_preserves_record_bytes.aethel"
+      ],
+      "purpose": "Check reads of the surviving and retired owners after successive ownership transfers."
+    },
+    "move_new_owner_can_lend_to_helper": {
+      "programs": [
+        "source-verification/move_new_owner_can_lend_to_helper.aethel"
+      ],
+      "purpose": "Move new owner can lend to helper."
+    },
+    "move_rejects_read_through_old_owner": {
+      "programs": [
+        "source-verification/move_rejects_read_through_old_owner.aethel"
+      ],
+      "purpose": "Move rejects read through old owner."
+    },
+    "move_rejects_reuse_of_retired_name": {
+      "programs": [
+        "source-verification/move_rejects_reuse_of_retired_name.aethel"
+      ],
+      "purpose": "Move rejects reuse of retired name."
+    },
+    "move_rejects_second_consumption": {
+      "programs": [
+        "source-verification/move_rejects_second_consumption.aethel"
+      ],
+      "purpose": "Move rejects second consumption."
+    },
+    "ownership_nested_drop_after_last_view_use": {
+      "programs": [
+        "source-verification/ownership_nested_drop_after_last_view_use.aethel"
+      ],
+      "purpose": "Ownership nested drop after last view use."
+    },
+    "ownership_nested_drop_rejects_live_view": {
+      "programs": [
+        "source-verification/ownership_nested_drop_rejects_live_view.aethel"
+      ],
+      "purpose": "Ownership nested drop rejects live view."
+    },
+    "ownership_nested_owner_drop_preserves_sibling": {
+      "programs": [
+        "source-verification/ownership_nested_owner_drop_preserves_sibling.aethel"
+      ],
+      "purpose": "Ownership nested owner drop preserves sibling."
+    },
+    "ownership_nested_owner_drop_rejects_second_drop": {
+      "programs": [
+        "source-verification/ownership_nested_owner_drop_rejects_second_drop.aethel"
+      ],
+      "purpose": "Ownership nested owner drop rejects second drop."
+    },
+    "ownership_nested_owner_move_rejects_consumed_source": {
+      "programs": [
+        "source-verification/ownership_nested_owner_move_rejects_consumed_source.aethel"
+      ],
+      "purpose": "Ownership nested owner move rejects consumed source."
+    },
+    "ownership_nested_owner_transfers_through_call": {
+      "programs": [
+        "source-verification/ownership_nested_owner_transfers_through_call.aethel"
+      ],
+      "purpose": "Ownership nested owner transfers through call."
+    }
+  },
+  "reborrowing": {
+    "child_reservation": {
+      "programs": [
+        "source-verification/reborrow_blocks_parent_inside_child.aethel",
+        "source-verification/reborrow_child_uses_parent_reservation.aethel"
+      ],
+      "purpose": "Require access through the active child while its parent is suspended."
+    },
+    "collection_reborrow_cannot_upgrade_shared_parent": {
+      "programs": [
+        "source-verification/collection_reborrow_cannot_upgrade_shared_parent.aethel"
+      ],
+      "purpose": "Collection reborrow cannot upgrade shared parent."
+    },
+    "collection_reborrow_nested_restores_outer_view": {
+      "programs": [
+        "source-verification/collection_reborrow_nested_restores_outer_view.aethel"
+      ],
+      "purpose": "Collection reborrow nested restores outer view."
+    },
+    "collection_reborrow_restores_parent": {
+      "programs": [
+        "source-verification/collection_reborrow_restores_parent.aethel"
+      ],
+      "purpose": "Collection reborrow restores parent."
+    },
+    "collection_reborrow_shared_child_cannot_write": {
+      "programs": [
+        "source-verification/collection_reborrow_shared_child_cannot_write.aethel"
+      ],
+      "purpose": "Collection reborrow shared child cannot write."
+    },
+    "collection_reborrow_suspends_parent": {
+      "programs": [
+        "source-verification/collection_reborrow_suspends_parent.aethel"
+      ],
+      "purpose": "Collection reborrow suspends parent."
+    },
+    "last_use_reborrow_releases_parent_after_child": {
+      "programs": [
+        "source-verification/last_use_reborrow_releases_parent_after_child.aethel"
+      ],
+      "purpose": "Last use reborrow releases parent after child."
+    },
+    "reborrow_blocks_mutation_through_owner": {
+      "programs": [
+        "source-verification/reborrow_blocks_mutation_through_owner.aethel"
+      ],
+      "purpose": "Reborrow blocks mutation through owner."
+    },
+    "reborrow_child_binding_cannot_escape": {
+      "programs": [
+        "source-verification/reborrow_child_binding_cannot_escape.aethel"
+      ],
+      "purpose": "Reborrow child binding cannot escape."
+    },
+    "reborrow_liveness_preserves_parent_until_scope": {
+      "programs": [
+        "source-verification/reborrow_liveness_preserves_parent_until_scope.aethel"
+      ],
+      "purpose": "Reborrow liveness preserves parent until scope."
+    },
+    "reborrow_outer_index_with_inner_sibling": {
+      "programs": [
+        "source-verification/reborrow_outer_index_with_inner_sibling.aethel"
+      ],
+      "purpose": "Reborrow outer index with inner sibling."
+    },
+    "reborrow_parent_resumes_after_child": {
+      "programs": [
+        "source-verification/reborrow_parent_resumes_after_child.aethel"
+      ],
+      "purpose": "Reborrow parent resumes after child."
+    },
+    "reborrow_rejects_exclusive_from_shared": {
+      "programs": [
+        "source-verification/reborrow_rejects_exclusive_from_shared.aethel"
+      ],
+      "purpose": "Reborrow rejects exclusive from shared."
+    },
+    "reborrow_rejects_strengthening_a_downgraded_loan": {
+      "programs": [
+        "source-verification/reborrow_rejects_strengthening_a_downgraded_loan.aethel"
+      ],
+      "purpose": "Reborrow rejects strengthening a downgraded loan."
+    },
+    "reborrow_respects_returned_view_origin": {
+      "programs": [
+        "source-verification/reborrow_respects_returned_view_origin.aethel"
+      ],
+      "purpose": "Reborrow respects returned view origin."
+    },
+    "two_record_reborrow_rejects_downgraded_write": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_reborrow_rejects_downgraded_write.aethel"
+      ],
+      "purpose": "Two record reborrow rejects downgraded write."
+    },
+    "two_record_reborrow_rejects_parent_in_child_scope": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_reborrow_rejects_parent_in_child_scope.aethel"
+      ],
+      "purpose": "Two record reborrow rejects parent in child scope."
+    },
+    "two_record_reborrow_rejects_upgrade": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_reborrow_rejects_upgrade.aethel"
+      ],
+      "purpose": "Two record reborrow rejects upgrade."
+    },
+    "two_record_reborrow_restores_exclusive_parent": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_reborrow_restores_exclusive_parent.aethel"
+      ],
+      "purpose": "Two record reborrow restores exclusive parent."
+    },
+    "view_store_exclusive_reborrow_resumes_parent_value": {
+      "programs": [
+        "source-verification/view_store_exclusive_reborrow_resumes_parent_value.aethel"
+      ],
+      "purpose": "View store exclusive reborrow resumes parent value."
+    }
+  },
+  "returned-origins": {
+    "conditional_shared_view_rejects_write": {
+      "programs": [
+        "litmus-source/returned-origins/conditional_shared_view_rejects_write.aethel"
+      ],
+      "purpose": "Conditional shared view rejects write."
+    },
+    "conditional_view_discard_checks_both_arms": {
+      "programs": [
+        "litmus-source/returned-origins/conditional_view_discard_checks_both_arms.aethel"
+      ],
+      "purpose": "Conditional view discard checks both arms."
+    },
+    "conditional_view_rejects_undeclared_untaken_arm": {
+      "programs": [
+        "litmus-source/returned-origins/conditional_view_rejects_undeclared_untaken_arm.aethel"
+      ],
+      "purpose": "Conditional view rejects undeclared untaken arm."
+    },
+    "conditional_view_selection": {
+      "programs": [
+        "litmus-source/returned-origins/conditional_view_binds_false_arm.aethel",
+        "litmus-source/returned-origins/conditional_view_binds_true_arm.aethel"
+      ],
+      "purpose": "Bind a conditional view from either branch."
+    },
+    "range_store_under_shared_loan": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_shared_loan_empty_range_skips_store.aethel",
+        "litmus-source/returned-origins/two_record_shared_loan_nonempty_range_rejects_store.aethel"
+      ],
+      "purpose": "Check whether a range executes a conflicting store during a shared loan."
+    },
+    "returned_compatible_shared_views_overlap": {
+      "programs": [
+        "source-verification/returned_compatible_shared_views_overlap.aethel"
+      ],
+      "purpose": "Returned compatible shared views overlap."
+    },
+    "returned_exclusive_view_follows_callee_mutation": {
+      "programs": [
+        "source-verification/returned_exclusive_view_follows_callee_mutation.aethel"
+      ],
+      "purpose": "Returned exclusive view follows callee mutation."
+    },
+    "returned_field_contract": {
+      "programs": [
+        "litmus-source/returned-origins/contract_east_return_east.aethel",
+        "litmus-source/returned-origins/contract_east_return_north.aethel",
+        "litmus-source/returned-origins/contract_east_return_south.aethel",
+        "litmus-source/returned-origins/contract_east_return_west.aethel",
+        "litmus-source/returned-origins/contract_north_return_east.aethel",
+        "litmus-source/returned-origins/contract_north_return_north.aethel",
+        "litmus-source/returned-origins/contract_north_return_south.aethel",
+        "litmus-source/returned-origins/contract_north_return_west.aethel",
+        "litmus-source/returned-origins/contract_south_return_east.aethel",
+        "litmus-source/returned-origins/contract_south_return_north.aethel",
+        "litmus-source/returned-origins/contract_south_return_south.aethel",
+        "litmus-source/returned-origins/contract_south_return_west.aethel",
+        "litmus-source/returned-origins/contract_west_return_east.aethel",
+        "litmus-source/returned-origins/contract_west_return_north.aethel",
+        "litmus-source/returned-origins/contract_west_return_south.aethel",
+        "litmus-source/returned-origins/contract_west_return_west.aethel",
+        "litmus-source/returned-origins/returned_view_cannot_select_uncontracted_field.aethel",
+        "litmus-source/returned-origins/returned_view_uses_contracted_caller_field.aethel"
+      ],
+      "purpose": "Check that the selected field is among the contracted origins."
+    },
+    "returned_shared_view_restores_field_after_branch": {
+      "programs": [
+        "source-verification/returned_shared_view_restores_field_after_branch.aethel"
+      ],
+      "purpose": "Returned shared view restores field after branch."
+    },
+    "returned_view_blocks_write_until_scope_end": {
+      "programs": [
+        "source-verification/returned_view_blocks_write_until_scope_end.aethel"
+      ],
+      "purpose": "Returned view blocks write until scope end."
+    },
+    "returned_view_cannot_escape_branch": {
+      "programs": [
+        "source-verification/returned_view_cannot_escape_branch.aethel"
+      ],
+      "purpose": "Returned view cannot escape branch."
+    },
+    "returned_view_cannot_strengthen_existing_shared_authority": {
+      "programs": [
+        "source-verification/returned_view_cannot_strengthen_existing_shared_authority.aethel"
+      ],
+      "purpose": "Returned view cannot strengthen existing shared authority."
+    },
+    "returned_view_guard_effect": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_helper_rejects_undeclared_write.aethel",
+        "litmus-source/returned-origins/two_record_view_guard_reads_callee_update.aethel"
+      ],
+      "purpose": "Check a helper update observed by a guard against the path contract."
+    },
+    "returned_view_last_use_allows_later_exclusive_result": {
+      "programs": [
+        "source-verification/returned_view_last_use_allows_later_exclusive_result.aethel"
+      ],
+      "purpose": "Returned view last use allows later exclusive result."
+    },
+    "returned_view_last_use_keeps_origin_locked_for_nested_read": {
+      "programs": [
+        "source-verification/returned_view_last_use_keeps_origin_locked_for_nested_read.aethel"
+      ],
+      "purpose": "Returned view last use keeps origin locked for nested read."
+    },
+    "returned_view_last_use_reads_before_replacing_origin": {
+      "programs": [
+        "source-verification/returned_view_last_use_reads_before_replacing_origin.aethel"
+      ],
+      "purpose": "Returned view last use reads before replacing origin."
+    },
+    "returned_view_rejects_undeclared_origin": {
+      "programs": [
+        "source-verification/returned_view_rejects_undeclared_origin.aethel"
+      ],
+      "purpose": "Returned view rejects undeclared origin."
+    },
+    "returned_view_rejects_unlisted_origin_field": {
+      "programs": [
+        "source-verification/returned_view_rejects_unlisted_origin_field.aethel"
+      ],
+      "purpose": "Returned view rejects unlisted origin field."
+    },
+    "three_origin_selection": {
+      "programs": [
+        "litmus-source/returned-origins/three_origin_return_tree_rejects_undeclared_untaken_leaf.aethel",
+        "litmus-source/returned-origins/three_origin_return_tree_selects_first.aethel",
+        "litmus-source/returned-origins/three_origin_return_tree_selects_second.aethel",
+        "litmus-source/returned-origins/three_origin_return_tree_selects_third.aethel"
+      ],
+      "purpose": "Check the selected origin and validate every leaf against the contract."
+    },
+    "three_record_view_arguments": {
+      "programs": [
+        "litmus-source/returned-origins/three_record_view_preserves_permuted_actuals.aethel",
+        "litmus-source/returned-origins/three_record_view_rejects_repeated_actual.aethel",
+        "litmus-source/returned-origins/three_record_view_selects_third_owner.aethel"
+      ],
+      "purpose": "Map three origins through permutations and reject repeated arguments."
+    },
+    "two_record_countdown_rejects_local_view_counter_write": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_countdown_rejects_local_view_counter_write.aethel"
+      ],
+      "purpose": "Two record countdown rejects local view counter write."
+    },
+    "two_record_exclusive_loan_measured_while": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_exclusive_loan_measured_while.aethel"
+      ],
+      "purpose": "Two record exclusive loan measured while."
+    },
+    "two_record_exclusive_loan_range_writes": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_exclusive_loan_range_writes.aethel"
+      ],
+      "purpose": "Two record exclusive loan range writes."
+    },
+    "two_record_exclusive_loan_writes_then_reads": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_exclusive_loan_writes_then_reads.aethel"
+      ],
+      "purpose": "Two record exclusive loan writes then reads."
+    },
+    "two_record_helper_while_updates_return_field": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_helper_while_updates_return_field.aethel"
+      ],
+      "purpose": "Two record helper while updates return field."
+    },
+    "two_record_loan_lives_across_branch": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_loan_lives_across_branch.aethel"
+      ],
+      "purpose": "Two record loan lives across branch."
+    },
+    "two_record_local_scope_preserves_returned_loan": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_local_scope_preserves_returned_loan.aethel"
+      ],
+      "purpose": "Two record local scope preserves returned loan."
+    },
+    "two_record_local_scope_rejects_overlapping_loan": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_local_scope_rejects_overlapping_loan.aethel"
+      ],
+      "purpose": "Two record local scope rejects overlapping loan."
+    },
+    "two_record_measured_while_rejects_counter_alias": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_measured_while_rejects_counter_alias.aethel"
+      ],
+      "purpose": "Two record measured while rejects counter alias."
+    },
+    "two_record_nested_conditional_view_checks_overlapping_arm": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_conditional_view_checks_overlapping_arm.aethel"
+      ],
+      "purpose": "Two record nested conditional view checks overlapping arm."
+    },
+    "two_record_nested_conditional_view_reads_selected_field": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_conditional_view_reads_selected_field.aethel"
+      ],
+      "purpose": "Two record nested conditional view reads selected field."
+    },
+    "two_record_nested_pair_arguments": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_pair_preserves_reversed_order.aethel",
+        "litmus-source/returned-origins/two_record_nested_pair_rejects_repeated_argument.aethel",
+        "litmus-source/returned-origins/two_record_nested_pair_selects_second_owner.aethel"
+      ],
+      "purpose": "Check argument identity and order through a nested pair call."
+    },
+    "two_record_nested_unit_countdown_rejects_counter_write": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_unit_countdown_rejects_counter_write.aethel"
+      ],
+      "purpose": "Two record nested unit countdown rejects counter write."
+    },
+    "two_record_nested_unit_keeps_returned_loan": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_unit_keeps_returned_loan.aethel"
+      ],
+      "purpose": "Two record nested unit keeps returned loan."
+    },
+    "two_record_nested_unit_rejects_uncovered_effect": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_unit_rejects_uncovered_effect.aethel"
+      ],
+      "purpose": "Two record nested unit rejects uncovered effect."
+    },
+    "two_record_nested_view_binds_disjoint_origin": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_view_binds_disjoint_origin.aethel"
+      ],
+      "purpose": "Two record nested view binds disjoint origin."
+    },
+    "two_record_nested_view_rejects_overlapping_origin": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_nested_view_rejects_overlapping_origin.aethel"
+      ],
+      "purpose": "Two record nested view rejects overlapping origin."
+    },
+    "two_record_shared_loan_rejects_view_store": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_shared_loan_rejects_view_store.aethel"
+      ],
+      "purpose": "Two record shared loan rejects view store."
+    },
+    "two_record_view_arguments": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_view_follows_argument_order.aethel",
+        "litmus-source/returned-origins/two_record_view_rejects_repeated_actual.aethel",
+        "litmus-source/returned-origins/two_record_view_selects_second_owner.aethel"
+      ],
+      "purpose": "Map two origins through permutations and reject repeated arguments."
+    },
+    "two_record_view_rejects_owner_write_during_loan": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_view_rejects_owner_write_during_loan.aethel"
+      ],
+      "purpose": "Two record view rejects owner write during loan."
+    },
+    "two_record_view_releases_before_caller_write": {
+      "programs": [
+        "litmus-source/returned-origins/two_record_view_releases_before_caller_write.aethel"
+      ],
+      "purpose": "Two record view releases before caller write."
+    }
+  },
+  "scoped-parallel": {
+    "fork_disjoint_stores_keep_task_order": {
+      "programs": [
+        "source-verification/fork_disjoint_stores_keep_task_order.aethel"
+      ],
+      "purpose": "Fork disjoint stores keep task order."
+    },
+    "fork_does_not_disturb_callers_disjoint_view": {
+      "programs": [
+        "source-verification/fork_does_not_disturb_callers_disjoint_view.aethel"
+      ],
+      "purpose": "Fork does not disturb callers disjoint view."
+    },
+    "fork_empty_task_group_leaves_bytes_intact": {
+      "programs": [
+        "source-verification/fork_empty_task_group_leaves_bytes_intact.aethel"
+      ],
+      "purpose": "Fork empty task group leaves bytes intact."
+    },
+    "fork_four_tasks_preserve_parent_view": {
+      "programs": [
+        "source-verification/fork_four_tasks_preserve_parent_view.aethel"
+      ],
+      "purpose": "Fork four tasks preserve parent view."
+    },
+    "fork_join_releases_read_footprint_before_write": {
+      "programs": [
+        "source-verification/fork_join_releases_read_footprint_before_write.aethel"
+      ],
+      "purpose": "Fork join releases read footprint before write."
+    },
+    "fork_overlapping_reads_keep_parent_shared_view": {
+      "programs": [
+        "source-verification/fork_overlapping_reads_keep_parent_shared_view.aethel"
+      ],
+      "purpose": "Fork overlapping reads keep parent shared view."
+    },
+    "fork_preserves_helper_path_contract": {
+      "programs": [
+        "source-verification/fork_preserves_helper_path_contract.aethel"
+      ],
+      "purpose": "Fork preserves helper path contract."
+    },
+    "fork_read_rejects_parent_exclusive_view": {
+      "programs": [
+        "source-verification/fork_read_rejects_parent_exclusive_view.aethel"
+      ],
+      "purpose": "Fork read rejects parent exclusive view."
+    },
+    "fork_read_respects_helper_path_contract": {
+      "programs": [
+        "source-verification/fork_read_respects_helper_path_contract.aethel"
+      ],
+      "purpose": "Fork read respects helper path contract."
+    },
+    "fork_rejects_nonadjacent_task_overlap": {
+      "programs": [
+        "source-verification/fork_rejects_nonadjacent_task_overlap.aethel"
+      ],
+      "purpose": "Fork rejects nonadjacent task overlap."
+    },
+    "fork_rejects_parent_shared_view_on_task_store": {
+      "programs": [
+        "source-verification/fork_rejects_parent_shared_view_on_task_store.aethel"
+      ],
+      "purpose": "Fork rejects parent shared view on task store."
+    },
+    "fork_rejects_read_of_nonadjacent_writer": {
+      "programs": [
+        "source-verification/fork_rejects_read_of_nonadjacent_writer.aethel"
+      ],
+      "purpose": "Fork rejects read of nonadjacent writer."
+    },
+    "fork_rejects_store_to_earlier_reader": {
+      "programs": [
+        "source-verification/fork_rejects_store_to_earlier_reader.aethel"
+      ],
+      "purpose": "Fork rejects store to earlier reader."
+    },
+    "fork_rejects_tasks_writing_the_same_field": {
+      "programs": [
+        "source-verification/fork_rejects_tasks_writing_the_same_field.aethel"
+      ],
+      "purpose": "Fork rejects tasks writing the same field."
+    },
+    "fork_releases_tasks_for_following_store": {
+      "programs": [
+        "source-verification/fork_releases_tasks_for_following_store.aethel"
+      ],
+      "purpose": "Fork releases tasks for following store."
+    },
+    "fork_shares_read_only_input_between_writers": {
+      "programs": [
+        "source-verification/fork_shares_read_only_input_between_writers.aethel"
+      ],
+      "purpose": "Fork shares read only input between writers."
+    },
+    "fork_task_reads_its_own_repeated_write": {
+      "programs": [
+        "source-verification/fork_task_reads_its_own_repeated_write.aethel"
+      ],
+      "purpose": "Fork task reads its own repeated write."
+    },
+    "fork_third_task_respects_helper_contract": {
+      "programs": [
+        "source-verification/fork_third_task_respects_helper_contract.aethel"
+      ],
+      "purpose": "Fork third task respects helper contract."
+    },
+    "fork_third_task_respects_live_parent_reservation": {
+      "programs": [
+        "source-verification/fork_third_task_respects_live_parent_reservation.aethel"
+      ],
+      "purpose": "Fork third task respects live parent reservation."
+    },
+    "fork_three_tasks_preserve_task_local_order": {
+      "programs": [
+        "source-verification/fork_three_tasks_preserve_task_local_order.aethel"
+      ],
+      "purpose": "Fork three tasks preserve task local order."
+    },
+    "last_use_unblocks_same_field_for_fork_task": {
+      "programs": [
+        "source-verification/last_use_unblocks_same_field_for_fork_task.aethel"
+      ],
+      "purpose": "Last use unblocks same field for fork task."
+    },
+    "packed_fork_read_write": {
+      "programs": [
+        "litmus-source/layout-packing/disjoint_packed_fork_fields.aethel",
+        "litmus-source/layout-packing/fork_write_east_read_east.aethel",
+        "litmus-source/layout-packing/fork_write_east_read_north.aethel",
+        "litmus-source/layout-packing/fork_write_east_read_south.aethel",
+        "litmus-source/layout-packing/fork_write_east_read_west.aethel",
+        "litmus-source/layout-packing/fork_write_north_read_east.aethel",
+        "litmus-source/layout-packing/fork_write_north_read_north.aethel",
+        "litmus-source/layout-packing/fork_write_north_read_south.aethel",
+        "litmus-source/layout-packing/fork_write_north_read_west.aethel",
+        "litmus-source/layout-packing/fork_write_south_read_east.aethel",
+        "litmus-source/layout-packing/fork_write_south_read_north.aethel",
+        "litmus-source/layout-packing/fork_write_south_read_south.aethel",
+        "litmus-source/layout-packing/fork_write_south_read_west.aethel",
+        "litmus-source/layout-packing/fork_write_west_read_east.aethel",
+        "litmus-source/layout-packing/fork_write_west_read_north.aethel",
+        "litmus-source/layout-packing/fork_write_west_read_south.aethel",
+        "litmus-source/layout-packing/fork_write_west_read_west.aethel",
+        "litmus-source/layout-packing/overlapping_packed_fork_fields.aethel"
+      ],
+      "purpose": "Check packed fork reads against simultaneous field writes."
+    }
+  },
+  "stale-facts": {
+    "collection_affine_slice_rejects_fresh_capture_without_bound": {
+      "programs": [
+        "source-verification/collection_affine_slice_rejects_fresh_capture_without_bound.aethel"
+      ],
+      "purpose": "Collection affine slice rejects fresh capture without bound."
+    },
+    "collection_fresh_index_cannot_use_stale_inequality": {
+      "programs": [
+        "source-verification/collection_fresh_index_cannot_use_stale_inequality.aethel"
+      ],
+      "purpose": "Collection fresh index cannot use stale inequality."
+    },
+    "collection_guarded_unequal_rows_borrow_exclusively": {
+      "programs": [
+        "source-verification/collection_guarded_unequal_rows_borrow_exclusively.aethel"
+      ],
+      "purpose": "Collection guarded unequal rows borrow exclusively."
+    },
+    "collection_join_restores_outer_index_binding": {
+      "programs": [
+        "source-verification/collection_join_restores_outer_index_binding.aethel"
+      ],
+      "purpose": "Collection join restores outer index binding."
+    }
+  },
+  "termination-loops": {
+    "countdown_progress": {
+      "programs": [
+        "source-verification/while_countdown_rejects_mismatched_measure.aethel",
+        "source-verification/while_countdown_rejects_no_decrease.aethel",
+        "source-verification/while_countdown_runs_from_maximum_byte.aethel",
+        "source-verification/while_stride_rejects_counter_copy_to_another_field.aethel"
+      ],
+      "purpose": "Check that a countdown updates the measured field by a positive stride."
+    },
+    "loop_borrow_conflict": {
+      "programs": [
+        "source-verification/loop_body_conflicts_with_live_view.aethel",
+        "source-verification/zero_iterations_skip_conflicting_body.aethel"
+      ],
+      "purpose": "Check a conflicting loop body under zero and nonzero iteration counts."
+    },
+    "loop_bound_reads_exclusive_view": {
+      "programs": [
+        "source-verification/loop_bound_reads_exclusive_view.aethel"
+      ],
+      "purpose": "Loop bound reads exclusive view."
+    },
+    "loop_bound_rejects_bypass_of_exclusive_view": {
+      "programs": [
+        "source-verification/loop_bound_rejects_bypass_of_exclusive_view.aethel"
+      ],
+      "purpose": "Loop bound rejects bypass of exclusive view."
+    },
+    "loop_calls_named_helper": {
+      "programs": [
+        "source-verification/loop_calls_named_helper.aethel"
+      ],
+      "purpose": "Loop calls named helper."
+    },
+    "loop_checks_join_and_runs_255_iterations": {
+      "programs": [
+        "source-verification/loop_checks_join_and_runs_255_iterations.aethel"
+      ],
+      "purpose": "Loop checks join and runs 255 iterations."
+    },
+    "loop_runtime_zero_keeps_body_safety_obligation": {
+      "programs": [
+        "source-verification/loop_runtime_zero_keeps_body_safety_obligation.aethel"
+      ],
+      "purpose": "Loop runtime zero keeps body safety obligation."
+    },
+    "loop_runtime_zero_skips_checked_body": {
+      "programs": [
+        "source-verification/loop_runtime_zero_skips_checked_body.aethel"
+      ],
+      "purpose": "Loop runtime zero skips checked body."
+    },
+    "loop_snapshots_bound_before_body_writes": {
+      "programs": [
+        "source-verification/loop_snapshots_bound_before_body_writes.aethel"
+      ],
+      "purpose": "Loop snapshots bound before body writes."
+    },
+    "mutual_byte_call_result_is_bounded_before_reuse": {
+      "programs": [
+        "litmus-source/termination-loops/mutual_byte_call_result_is_bounded_before_reuse.aethel"
+      ],
+      "purpose": "Mutual byte call result is bounded before reuse."
+    },
+    "mutual_byte_measure": {
+      "programs": [
+        "litmus-source/termination-loops/mutual_byte_calls_alternate_to_base.aethel",
+        "litmus-source/termination-loops/mutual_byte_rejects_nondecreasing_edge.aethel"
+      ],
+      "purpose": "Check measure progress on alternating call edges."
+    },
+    "mutual_byte_rejects_unbounded_call_result_reuse": {
+      "programs": [
+        "litmus-source/termination-loops/mutual_byte_rejects_unbounded_call_result_reuse.aethel"
+      ],
+      "purpose": "Mutual byte rejects unbounded call result reuse."
+    },
+    "range_dynamic_endpoints_snapshot_before_both_stores": {
+      "programs": [
+        "source-verification/range_dynamic_endpoints_snapshot_before_both_stores.aethel"
+      ],
+      "purpose": "Range dynamic endpoints snapshot before both stores."
+    },
+    "range_dynamic_first_rejects_bypassing_live_view": {
+      "programs": [
+        "source-verification/range_dynamic_first_rejects_bypassing_live_view.aethel"
+      ],
+      "purpose": "Range dynamic first rejects bypassing live view."
+    },
+    "range_dynamic_first_respects_helper_path_contract": {
+      "programs": [
+        "source-verification/range_dynamic_first_respects_helper_path_contract.aethel"
+      ],
+      "purpose": "Range dynamic first respects helper path contract."
+    },
+    "range_dynamic_first_uses_byte_maximum_as_stop": {
+      "programs": [
+        "source-verification/range_dynamic_first_uses_byte_maximum_as_stop.aethel"
+      ],
+      "purpose": "Range dynamic first uses byte maximum as stop."
+    },
+    "range_dynamic_first_view_releases_after_loop": {
+      "programs": [
+        "source-verification/range_dynamic_first_view_releases_after_loop.aethel"
+      ],
+      "purpose": "Range dynamic first view releases after loop."
+    },
+    "range_dynamic_reversed_keeps_body_safety_obligation": {
+      "programs": [
+        "source-verification/range_dynamic_reversed_keeps_body_safety_obligation.aethel"
+      ],
+      "purpose": "Range dynamic reversed keeps body safety obligation."
+    },
+    "range_literal_uses_exclusive_upper_bound": {
+      "programs": [
+        "source-verification/range_literal_uses_exclusive_upper_bound.aethel"
+      ],
+      "purpose": "Range literal uses exclusive upper bound."
+    },
+    "range_maximum_start_requires_stop_contract": {
+      "programs": [
+        "source-verification/range_maximum_start_requires_stop_contract.aethel"
+      ],
+      "purpose": "Range maximum start requires stop contract."
+    },
+    "range_maximum_start_skips_conflicting_store": {
+      "programs": [
+        "source-verification/range_maximum_start_skips_conflicting_store.aethel"
+      ],
+      "purpose": "Range maximum start skips conflicting store."
+    },
+    "range_reversed_literals_skip_conflicting_body": {
+      "programs": [
+        "source-verification/range_reversed_literals_skip_conflicting_body.aethel"
+      ],
+      "purpose": "Range reversed literals skip conflicting body."
+    },
+    "range_same_field_still_requires_read_authority": {
+      "programs": [
+        "source-verification/range_same_field_still_requires_read_authority.aethel"
+      ],
+      "purpose": "Range same field still requires read authority."
+    },
+    "range_same_view_skips_conflicting_store": {
+      "programs": [
+        "source-verification/range_same_view_skips_conflicting_store.aethel"
+      ],
+      "purpose": "Range same view skips conflicting store."
+    },
+    "range_zero_stop_releases_view_after_endpoint": {
+      "programs": [
+        "source-verification/range_zero_stop_releases_view_after_endpoint.aethel"
+      ],
+      "purpose": "Range zero stop releases view after endpoint."
+    },
+    "range_zero_stop_still_resolves_body": {
+      "programs": [
+        "source-verification/range_zero_stop_still_resolves_body.aethel"
+      ],
+      "purpose": "Range zero stop still resolves body."
+    },
+    "recursive_byte_measure": {
+      "programs": [
+        "litmus-source/termination-loops/recursive_byte_countdown_reaches_base.aethel",
+        "litmus-source/termination-loops/recursive_byte_rejects_unchanged_measure.aethel"
+      ],
+      "purpose": "Check recursive calls against the byte measure."
+    },
+    "recursive_byte_rejects_shadowed_larger_local": {
+      "programs": [
+        "litmus-source/termination-loops/recursive_byte_rejects_shadowed_larger_local.aethel"
+      ],
+      "purpose": "Recursive byte rejects shadowed larger local."
+    },
+    "recursive_byte_uses_shadowed_decreasing_local": {
+      "programs": [
+        "litmus-source/termination-loops/recursive_byte_uses_shadowed_decreasing_local.aethel"
+      ],
+      "purpose": "Recursive byte uses shadowed decreasing local."
+    },
+    "recursive_call_rejected": {
+      "programs": [
+        "source-verification/recursive_call_rejected.aethel"
+      ],
+      "purpose": "Recursive call rejected."
+    },
+    "stride_countdown": {
+      "programs": [
+        "litmus-source/termination-loops/countdown_0_to_0_by_1.aethel",
+        "litmus-source/termination-loops/countdown_0_to_0_by_255.aethel",
+        "litmus-source/termination-loops/countdown_0_to_0_by_3.aethel",
+        "litmus-source/termination-loops/countdown_0_to_3_by_1.aethel",
+        "litmus-source/termination-loops/countdown_0_to_3_by_255.aethel",
+        "litmus-source/termination-loops/countdown_0_to_3_by_3.aethel",
+        "litmus-source/termination-loops/countdown_1_to_0_by_1.aethel",
+        "litmus-source/termination-loops/countdown_1_to_0_by_255.aethel",
+        "litmus-source/termination-loops/countdown_1_to_0_by_3.aethel",
+        "litmus-source/termination-loops/countdown_1_to_3_by_1.aethel",
+        "litmus-source/termination-loops/countdown_1_to_3_by_255.aethel",
+        "litmus-source/termination-loops/countdown_1_to_3_by_3.aethel",
+        "litmus-source/termination-loops/countdown_254_to_0_by_1.aethel",
+        "litmus-source/termination-loops/countdown_254_to_0_by_255.aethel",
+        "litmus-source/termination-loops/countdown_254_to_0_by_3.aethel",
+        "litmus-source/termination-loops/countdown_254_to_3_by_1.aethel",
+        "litmus-source/termination-loops/countdown_254_to_3_by_255.aethel",
+        "litmus-source/termination-loops/countdown_254_to_3_by_3.aethel",
+        "litmus-source/termination-loops/countdown_255_to_0_by_1.aethel",
+        "litmus-source/termination-loops/countdown_255_to_0_by_255.aethel",
+        "litmus-source/termination-loops/countdown_255_to_0_by_3.aethel",
+        "litmus-source/termination-loops/countdown_255_to_3_by_1.aethel",
+        "litmus-source/termination-loops/countdown_255_to_3_by_255.aethel",
+        "litmus-source/termination-loops/countdown_255_to_3_by_3.aethel",
+        "litmus-source/termination-loops/countdown_3_to_0_by_1.aethel",
+        "litmus-source/termination-loops/countdown_3_to_0_by_255.aethel",
+        "litmus-source/termination-loops/countdown_3_to_0_by_3.aethel",
+        "litmus-source/termination-loops/countdown_3_to_3_by_1.aethel",
+        "litmus-source/termination-loops/countdown_3_to_3_by_255.aethel",
+        "litmus-source/termination-loops/countdown_3_to_3_by_3.aethel",
+        "litmus-source/termination-loops/countdown_4_to_0_by_1.aethel",
+        "litmus-source/termination-loops/countdown_4_to_0_by_255.aethel",
+        "litmus-source/termination-loops/countdown_4_to_0_by_3.aethel",
+        "litmus-source/termination-loops/countdown_4_to_3_by_1.aethel",
+        "litmus-source/termination-loops/countdown_4_to_3_by_255.aethel",
+        "litmus-source/termination-loops/countdown_4_to_3_by_3.aethel",
+        "litmus-source/termination-loops/countdown_copies_final_measure.aethel",
+        "litmus-source/termination-loops/zero_stride_in_multi_statement_loop.aethel"
+      ],
+      "purpose": "Observe the last measure across initial values, thresholds and strides including zero stride."
+    },
+    "threshold_stride": {
+      "programs": [
+        "source-verification/while_threshold_clamps_when_stride_exceeds_counter.aethel",
+        "source-verification/while_threshold_crosses_bound_with_nonzero_counter.aethel",
+        "source-verification/while_threshold_stops_at_nonzero_bound.aethel"
+      ],
+      "purpose": "Observe where a countdown with a nonzero threshold and variable stride stops."
+    },
+    "while_countdown_preserves_live_sibling_view": {
+      "programs": [
+        "source-verification/while_countdown_preserves_live_sibling_view.aethel"
+      ],
+      "purpose": "While countdown preserves live sibling view."
+    },
+    "while_countdown_rejects_borrowed_counter": {
+      "programs": [
+        "source-verification/while_countdown_rejects_borrowed_counter.aethel"
+      ],
+      "purpose": "While countdown rejects borrowed counter."
+    },
+    "while_countdown_zero_skips_body_and_continues": {
+      "programs": [
+        "source-verification/while_countdown_zero_skips_body_and_continues.aethel"
+      ],
+      "purpose": "While countdown zero skips body and continues."
+    },
+    "while_effect_ignores_reflexive_dead_counter_reset": {
+      "programs": [
+        "source-verification/while_effect_ignores_reflexive_dead_counter_reset.aethel"
+      ],
+      "purpose": "While effect ignores reflexive dead counter reset."
+    },
+    "while_effect_ignores_same_field_range_counter_reset": {
+      "programs": [
+        "source-verification/while_effect_ignores_same_field_range_counter_reset.aethel"
+      ],
+      "purpose": "While effect ignores same field range counter reset."
+    },
+    "while_effect_ignores_type_infeasible_counter_reset": {
+      "programs": [
+        "source-verification/while_effect_ignores_type_infeasible_counter_reset.aethel"
+      ],
+      "purpose": "While effect ignores type infeasible counter reset."
+    },
+    "while_effect_ignores_zero_trip_counter_reset": {
+      "programs": [
+        "source-verification/while_effect_ignores_zero_trip_counter_reset.aethel"
+      ],
+      "purpose": "While effect ignores zero trip counter reset."
+    },
+    "while_effect_invokes_helper_with_the_current_counter": {
+      "programs": [
+        "source-verification/while_effect_invokes_helper_with_the_current_counter.aethel"
+      ],
+      "purpose": "While effect invokes helper with the current counter."
+    },
+    "while_effect_nested_measure_frames_the_outer_counter": {
+      "programs": [
+        "source-verification/while_effect_nested_measure_frames_the_outer_counter.aethel"
+      ],
+      "purpose": "While effect nested measure frames the outer counter."
+    },
+    "while_effect_reads_counter_after_decrement": {
+      "programs": [
+        "source-verification/while_effect_reads_counter_after_decrement.aethel"
+      ],
+      "purpose": "While effect reads counter after decrement."
+    },
+    "while_effect_rejects_reset_through_helper": {
+      "programs": [
+        "source-verification/while_effect_rejects_reset_through_helper.aethel"
+      ],
+      "purpose": "While effect rejects reset through helper."
+    },
+    "while_effect_rejects_rewriting_counter_in_branch": {
+      "programs": [
+        "source-verification/while_effect_rejects_rewriting_counter_in_branch.aethel"
+      ],
+      "purpose": "While effect rejects rewriting counter in branch."
+    },
+    "while_effect_runs_once_per_taken_iteration": {
+      "programs": [
+        "source-verification/while_effect_runs_once_per_taken_iteration.aethel"
+      ],
+      "purpose": "While effect runs once per taken iteration."
+    },
+    "while_stride_in_helper_under_sibling_view": {
+      "programs": [
+        "source-verification/while_stride_in_helper_under_sibling_view.aethel"
+      ],
+      "purpose": "While stride in helper under sibling view."
+    },
+    "while_stride_lands_exactly_on_zero": {
+      "programs": [
+        "source-verification/while_stride_lands_exactly_on_zero.aethel"
+      ],
+      "purpose": "While stride lands exactly on zero."
+    },
+    "while_stride_larger_than_counter_clamps": {
+      "programs": [
+        "source-verification/while_stride_larger_than_counter_clamps.aethel"
+      ],
+      "purpose": "While stride larger than counter clamps."
+    },
+    "while_stride_rejects_an_out_of_range_decrement": {
+      "programs": [
+        "source-verification/while_stride_rejects_an_out_of_range_decrement.aethel"
+      ],
+      "purpose": "While stride rejects an out of range decrement."
+    },
+    "while_stride_rounds_up_after_partial_step": {
+      "programs": [
+        "source-verification/while_stride_rounds_up_after_partial_step.aethel"
+      ],
+      "purpose": "While stride rounds up after partial step."
+    },
+    "while_threshold_reads_after_nested_helper": {
+      "programs": [
+        "source-verification/while_threshold_reads_after_nested_helper.aethel"
+      ],
+      "purpose": "While threshold reads after nested helper."
+    },
+    "while_threshold_rejects_measure_reset_by_reachable_branch": {
+      "programs": [
+        "source-verification/while_threshold_rejects_measure_reset_by_reachable_branch.aethel"
+      ],
+      "purpose": "While threshold rejects measure reset by reachable branch."
+    },
+    "while_threshold_rejects_out_of_range_guard": {
+      "programs": [
+        "source-verification/while_threshold_rejects_out_of_range_guard.aethel"
+      ],
+      "purpose": "While threshold rejects out of range guard."
+    },
+    "while_threshold_skips_equal_initial_counter": {
+      "programs": [
+        "source-verification/while_threshold_skips_equal_initial_counter.aethel"
+      ],
+      "purpose": "While threshold skips equal initial counter."
+    }
+  }
+}

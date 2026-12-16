@@ -50,6 +50,7 @@ const CheckedLawClause = types.CheckedLawClause;
 const CheckedLaw = types.CheckedLaw;
 const StdIntrinsicKind = types.StdIntrinsicKind;
 const StdIntrinsicCall = types.StdIntrinsicCall;
+const PoolIntrinsicCall = types.PoolIntrinsicCall;
 const CheckedModule = types.CheckedModule;
 
 pub const ParamFieldEffect = struct {
@@ -305,6 +306,8 @@ pub const Analyzer = struct {
     const_types: std.StringHashMapUnmanaged(*const Ty),
     call_type_args: std.AutoHashMapUnmanaged(*const ast.Expr, []const *const Ty) = .empty,
     std_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, StdIntrinsicCall) = .empty,
+    pool_intrinsic_calls: std.AutoHashMapUnmanaged(*const ast.Expr, PoolIntrinsicCall) = .empty,
+    pool_projections: std.AutoHashMapUnmanaged(*const ast.Expr, types.PoolProjection) = .empty,
     inlined_rust_cbs: []const rust_lift.InlinedRustCbSpec = &.{},
     utf8_rust_strs: []const rust_lift.Utf8VerifiedStrSpec = &.{},
     trait_defs: std.ArrayList(TraitDef) = .empty,
@@ -923,6 +926,7 @@ pub const Analyzer = struct {
             .slice => |sl| try self.collectTypeVars(sl.elem, list),
             .collection => |c| try self.collectTypeVars(c.elem_ty, list),
             .vec => |v| try self.collectTypeVars(v.elem_ty, list),
+            .pool => |v| try self.collectTypeVars(v.elem_ty, list),
             .map => |m| {
                 try self.collectTypeVars(m.key_ty, list);
                 try self.collectTypeVars(m.val_ty, list);
@@ -954,6 +958,7 @@ pub const Analyzer = struct {
             .slice => |sl| containsUnresolvedTypeVar(sl.elem, subst),
             .collection => |c| containsUnresolvedTypeVar(c.elem_ty, subst),
             .vec => |v| containsUnresolvedTypeVar(v.elem_ty, subst),
+        .pool => |v| containsUnresolvedTypeVar(v.elem_ty, subst),
             .map => |m| containsUnresolvedTypeVar(m.key_ty, subst) or containsUnresolvedTypeVar(m.val_ty, subst),
             .set => |s| containsUnresolvedTypeVar(s.elem_ty, subst),
             .deque => |d| containsUnresolvedTypeVar(d.elem_ty, subst),
@@ -1022,6 +1027,10 @@ pub const Analyzer = struct {
             .vec => |fv| {
                 if (actual.* != .vec) return false;
                 return try self.unifyType(fv.elem_ty, actual.vec.elem_ty, subst);
+            },
+            .pool => |fv| {
+                if (actual.* != .pool) return false;
+                return try self.unifyType(fv.elem_ty, actual.pool.elem_ty, subst);
             },
             .map => |fm| {
                 if (actual.* != .map or !std.mem.eql(u8, fm.key_dictionary, actual.map.key_dictionary)) return false;
@@ -1152,6 +1161,10 @@ pub const Analyzer = struct {
                     .elem_record = recordOfType(sub),
                     .elem_ty = sub,
                 } });
+            },
+            .pool => |v| {
+                const sub = try self.substituteType(v.elem_ty, subst);
+                return if (sub == v.elem_ty) ty else try self.allocTy(.{ .pool = .{ .elem_record = recordOfType(sub), .elem_ty = sub } });
             },
             .map => |m| {
                 const sk = try self.substituteType(m.key_ty, subst);
@@ -1902,6 +1915,13 @@ pub const Analyzer = struct {
                         .elem_ty = elem,
                     } });
                 }
+                if (std.mem.eql(u8, head_name, "Pool")) {
+                    const elem = if (n.args.len == 1) try self.resolveType(n.args[0]) else try self.allocTy(.err);
+                    if (n.args.len != 1) self.addError(.type_mismatch, n.span, "Pool(T) requires exactly one payload type");
+                    const ridx_opt = recordOfType(elem);
+                    if (ridx_opt) |ri| self.record_defs.items[ri].used_in_dyn_vec = true;
+                    return try self.allocTy(.{ .pool = .{ .elem_record = ridx_opt, .elem_ty = elem } });
+                }
                 if (std.mem.eql(u8, head_name, "Map")) {
                     const key_ty = if (n.args.len > 0) try self.resolveType(n.args[0]) else try self.allocTy(.err);
                     const val_ty = if (n.args.len > 1) try self.resolveType(n.args[1]) else try self.allocTy(.err);
@@ -2052,6 +2072,14 @@ pub const Analyzer = struct {
                 if (self.findTypeAliasInModule(self.current_module_id, name)) |ta| return ta.ty;
                 if (self.type_aliases.get(name)) |aliased| return aliased;
                 return try self.allocTy(.{ .type_var = name });
+            },
+            .identity => |identity| {
+                const target = try self.resolveType(identity.target);
+                if (recordOfType(target) == null) {
+                    self.addError(.type_mismatch, identity.span, "typed identity @T requires a record payload type");
+                    return try self.allocTy(.err);
+                }
+                return try self.allocTy(.{ .hkt_app = .{ .ctor = "AethelIdentity", .arg = target } });
             },
             .path_borrow => |pb| {
                 const base = try self.resolveType(pb.base);
@@ -3133,6 +3161,7 @@ pub const Analyzer = struct {
     pub const stdModuleNsOfKey = expr_mod.stdModuleNsOfKey;
     pub const resolveStdNsForCall = expr_mod.resolveStdNsForCall;
     pub const tryCheckStdIntrinsicCall = expr_mod.tryCheckStdIntrinsicCall;
+    pub const tryCheckPoolIntrinsicCall = expr_mod.tryCheckPoolIntrinsicCall;
     pub const checkCall = expr_mod.checkCall;
     pub const combineBinary = expr_mod.combineBinary;
     pub const isTraitDispatchableScalarTarget = expr_mod.isTraitDispatchableScalarTarget;

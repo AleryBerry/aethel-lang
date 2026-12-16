@@ -1,0 +1,30 @@
+name: Fixed-point native conformance
+
+on:
+  push:
+    paths:
+      - 'research/fix64/**'
+      - '.github/workflows/fix64.yml'
+  pull_request:
+    paths:
+      - 'research/fix64/**'
+      - '.github/workflows/fix64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 research/fix64/conformance.py --cc gcc
+      - run: python3 research/fix64/conformance.py --cc clang

@@ -1,0 +1,23 @@
+//// Fixed-capacity generational entity storage.
+////
+//// The compiler provides Pool(T), `@T` identities, and these receiver
+//// intrinsics. Pool storage is reserved up front; spawn/despawn do not
+//// allocate. A pool is tied to one nonzero brand and stale generations are
+//// rejected. `spawn` reports StoreFull in its Result error branch.
+
+pub type PoolError {
+  OutOfMemory,
+  CapacityTooLarge,
+  BrandExhausted,
+  StoreFull,
+}
+////
+//// Intrinsics exposed via `import std/pool as pool`:
+////   pool.with_capacity(capacity) -> Result(Pool(T), PoolError) (requires an annotated Pool(T) payload)
+////   my_pool |> pool.spawn(value) -> Result(@T, ())
+////   my_pool |> pool.despawn(id) / pool.lookup(id) / pool.contains(id)
+////   my_pool |> pool.len()
+
+pub fn initial_capacity() -> u64 {
+  8
+}

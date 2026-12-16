@@ -1,0 +1,7 @@
+type Pair { low: u4, high: u4, }
+
+fn main() -> u4 {
+  let mut pair = Pair { low: 3, high: 10, };
+  pair.low = 6;
+  pair.high
+}

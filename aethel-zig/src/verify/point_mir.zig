@@ -7,7 +7,7 @@ const package = @import("point_package.zig");
 
 const Json = std.json.Value;
 const Error = std.mem.Allocator.Error || error{ MissingEntryModule, UnsupportedProofSource, CollectionProofSource };
-const Local = struct { name: []const u8, bits: usize, slot: usize, entry_slot: usize = 0, mutable: bool, record_type: ?[]const u8 = null };
+const Local = struct { name: []const u8, bits: usize, slot: usize, entry_slot: usize = 0, mutable: bool, is_float: bool = false, record_type: ?[]const u8 = null };
 const RecordType = struct { name: []const u8, fields: []const Local };
 const Helper = struct {
     name: []const u8,
@@ -23,14 +23,7 @@ const VerifiedSig = struct {
     result_bits: usize,
     measure: ?Json = null,
 };
-const CallStep = struct {
-    slot: usize,
-    callee: []const u8,
-    args: []const Json,
-    obls: []const Json,
-    dec_obl: ?Json,
-};
-const LiftedOut = struct { op: Operand, next_slot: usize, calls: []const CallStep = &.{} };
+const LiftedOut = struct { op: Operand, next_slot: usize, prefix: ?Json = null };
 const BlockOut = struct { flow: Json, locals: []const Local, next_slot: usize };
 
 fn str(s: []const u8) Json {
@@ -42,12 +35,18 @@ fn num(n: usize) Json {
 }
 
 fn bits(ty: *const ast.TypeExpr) Error!usize {
-    if (ty.* != .primitive or ty.primitive.prim != .unsigned) return error.UnsupportedProofSource;
-    const width = ty.primitive.prim.unsigned;
-    return switch (width) {
-        8, 16, 32 => width,
+    if (ty.* != .primitive) return error.UnsupportedProofSource;
+    return switch (ty.primitive.prim) {
+        .unsigned => |width| width,
+        .signed => |width| width,
+        .f32 => 32,
+        .f64 => 64,
         else => error.UnsupportedProofSource,
     };
+}
+
+fn isFloatType(ty: *const ast.TypeExpr) bool {
+    return ty.* == .primitive and (ty.primitive.prim == .f32 or ty.primitive.prim == .f64);
 }
 
 const Emitter = struct {
@@ -75,6 +74,23 @@ const Emitter = struct {
         try list.append(str(tag));
         try list.appendSlice(items);
         return .{ .array = list };
+    }
+
+    fn natural(self: Emitter, value: usize) Error!Json {
+        if (value <= std.math.maxInt(i64)) return num(value);
+        return .{ .number_string = try std.fmt.allocPrint(self.allocator, "{d}", .{value}) };
+    }
+
+    fn powerOfTwo(self: Emitter, width: usize) Error!Json {
+        if (width > 64) return error.UnsupportedProofSource;
+        if (width == 64) return .{ .number_string = "18446744073709551616" };
+        return self.natural(@as(usize, 1) << @intCast(width));
+    }
+
+    fn maxForWidth(self: Emitter, width: usize) Error!Json {
+        if (width > 64) return error.UnsupportedProofSource;
+        if (width == 64) return self.natural(std.math.maxInt(usize));
+        return self.natural((@as(usize, 1) << @intCast(width)) - 1);
     }
 
     fn parameter(self: Emitter, local: Local) Error!Json {
@@ -164,9 +180,15 @@ const Emitter = struct {
             const idx: usize = @intCast(items[1].integer);
             return if (idx < args.len) args[idx] else self.node("constant", &.{num(0)});
         }
-        if (std.mem.eql(u8, tag, "constant")) return e;
+        if (std.mem.eql(u8, tag, "constant") or std.mem.eql(u8, tag, "floatConst")) return e;
+        if (std.mem.eql(u8, tag, "wrap")) {
+            return self.node("wrap", &.{ items[1], try self.substituteCallExpr(args, items[2]) });
+        }
         if (std.mem.eql(u8, tag, "mulConst")) {
             return self.node("mulConst", &.{ items[1], try self.substituteCallExpr(args, items[2]) });
+        }
+        if (items.len == 2) {
+            return self.node(tag, &.{try self.substituteCallExpr(args, items[1])});
         }
         return self.node(tag, &.{
             try self.substituteCallExpr(args, items[1]),
@@ -174,22 +196,24 @@ const Emitter = struct {
         });
     }
 
-    fn wrapCalls(self: Emitter, calls: []const CallStep, next_flow: Json) Error!Json {
-        var flow = next_flow;
-        var i = calls.len;
-        while (i > 0) {
-            i -= 1;
-            const c = calls[i];
-            var call_node = try self.node("call", &.{ num(c.slot), str(c.callee), try self.array(c.args), flow });
-            if (c.dec_obl) |dob| {
-                call_node = try self.node("bounds", &.{ try self.array(&.{dob}), call_node });
-            }
-            flow = try self.withBoundsSlice(c.obls, call_node);
-        }
-        return flow;
+    fn wrapPrefix(self: Emitter, prefix: ?Json, flow: Json) Error!Json {
+        return if (prefix) |pre| self.appendCont(pre, flow) else flow;
     }
 
     fn operandLifted(self: Emitter, locals: []const Local, width: usize, next_slot: usize, e: *const ast.Expr) Error!LiftedOut {
+        if (e.* == .cast) {
+            const c = e.cast;
+            if (try bits(c.ty) != width) return error.UnsupportedProofSource;
+            const src = (try self.infer(locals, c.expr)) orelse 32;
+            const inner = try self.operandLifted(locals, src, next_slot, c.expr);
+            const slot = inner.next_slot;
+            const cast = try self.node("castWidth", &.{ num(slot), num(src), num(width), inner.op.value, try self.node("cont", &.{}) });
+            return .{
+                .op = .{ .value = try self.node("local", &.{num(slot)}) },
+                .next_slot = slot + 1,
+                .prefix = try self.wrapPrefix(inner.prefix, try self.withBounds(inner.op, cast)),
+            };
+        }
         if (e.* == .call and e.call.callee.* == .ident) {
             const cname = self.text(e.call.callee.ident);
             if (self.findSig(cname)) |sig| {
@@ -197,13 +221,13 @@ const Emitter = struct {
                 if (sig.result_bits != width) return error.UnsupportedProofSource;
                 var cur_slot = next_slot;
                 var arg_exprs: std.ArrayList(Json) = .empty;
-                var all_calls: std.ArrayList(CallStep) = .empty;
+                var prefix: ?Json = null;
                 var arg_obls: std.ArrayList(Json) = .empty;
                 for (e.call.args, sig.param_bits) |arg, pbits| {
                     if (arg.label != null) return error.UnsupportedProofSource;
                     const sub = try self.operandLifted(locals, pbits, cur_slot, arg.value);
                     cur_slot = sub.next_slot;
-                    try all_calls.appendSlice(self.allocator, sub.calls);
+                    if (sub.prefix) |pre| prefix = try self.wrapPrefix(prefix, pre);
                     try arg_exprs.append(self.allocator, sub.op.value);
                     try arg_obls.appendSlice(self.allocator, sub.op.bounds);
                 }
@@ -212,17 +236,12 @@ const Emitter = struct {
                     try self.node("lt", &.{ try self.substituteCallExpr(arg_exprs.items, m), try self.node("local", &.{num(self.self_arity + 1)}) })
                 else
                     null;
-                try all_calls.append(self.allocator, .{
-                    .slot = call_slot,
-                    .callee = cname,
-                    .args = try arg_exprs.toOwnedSlice(self.allocator),
-                    .obls = try arg_obls.toOwnedSlice(self.allocator),
-                    .dec_obl = dec_obl,
-                });
+                var call = try self.node("call", &.{ num(call_slot), str(cname), try self.array(arg_exprs.items), try self.node("cont", &.{}) });
+                if (dec_obl) |obl| call = try self.withBoundsSlice(&.{obl}, call);
                 return .{
                     .op = .{ .value = try self.node("local", &.{num(call_slot)}) },
                     .next_slot = call_slot + 1,
-                    .calls = try all_calls.toOwnedSlice(self.allocator),
+                    .prefix = try self.wrapPrefix(prefix, try self.withBoundsSlice(arg_obls.items, call)),
                 };
             }
         }
@@ -243,6 +262,17 @@ const Emitter = struct {
         return null;
     }
 
+    fn inferFloat(self: Emitter, locals: []const Local, e: *const ast.Expr) bool {
+        return switch (e.*) {
+            .ident => |name| if (self.find(locals, name)) |idx| locals[idx].is_float else false,
+            .float_lit => true,
+            .cast => |c| isFloatType(c.ty),
+            .unary => |u| self.inferFloat(locals, u.operand),
+            .binary => |bin| self.inferFloat(locals, bin.left) or self.inferFloat(locals, bin.right),
+            else => false,
+        };
+    }
+
     fn infer(self: Emitter, locals: []const Local, e: *const ast.Expr) Error!?usize {
         return switch (e.*) {
             .ident => |name| locals[self.find(locals, name) orelse return error.UnsupportedProofSource].bits,
@@ -252,7 +282,9 @@ const Emitter = struct {
                 const idx = findStr(locals, full) orelse return error.UnsupportedProofSource;
                 break :blk locals[idx].bits;
             },
-            .int_lit => null,
+            .int_lit, .float_lit => null,
+            .cast => |c| try bits(c.ty),
+            .unary => |u| try self.infer(locals, u.operand),
             .call => |call| blk: {
                 if (call.callee.* == .ident) {
                     const cname = self.text(call.callee.ident);
@@ -292,8 +324,21 @@ const Emitter = struct {
             },
             .int_lit => |span| {
                 const n = std.fmt.parseInt(usize, self.text(span), 10) catch return error.UnsupportedProofSource;
-                if (n >= @as(u64, 1) << @intCast(width)) return error.UnsupportedProofSource;
-                return .{ .value = try self.node("constant", &.{num(n)}) };
+                if (width < 64 and n >= (@as(u64, 1) << @intCast(width))) return error.UnsupportedProofSource;
+                return .{ .value = try self.node("constant", &.{try self.natural(n)}) };
+            },
+            .float_lit => |span| {
+                if (width != 32 and width != 64) return error.UnsupportedProofSource;
+                return .{ .value = try self.node("floatConst", &.{ num(width), str(self.text(span)) }) };
+            },
+            .cast => return error.UnsupportedProofSource,
+            .unary => |u| {
+                if (u.op != .neg or !self.inferFloat(locals, u.operand)) return error.UnsupportedProofSource;
+                const inner = try self.operand(locals, width, u.operand);
+                return .{
+                    .value = try self.node("fneg", &.{inner.value}),
+                    .bounds = inner.bounds,
+                };
             },
             .call => |call| {
                 if (call.callee.* == .ident) {
@@ -342,26 +387,73 @@ const Emitter = struct {
                 return inlined.operand(f.parameters, width, f.body);
             },
             .binary => |bin| {
+                const is_float = self.inferFloat(locals, bin.left) or self.inferFloat(locals, bin.right);
                 const lhs = try self.operand(locals, width, bin.left);
                 const rhs = try self.operand(locals, width, bin.right);
                 var bounds: std.ArrayList(Json) = .empty;
-                const value = switch (bin.op) {
+                const value = if (is_float) switch (bin.op) {
+                    .add => try self.node("fadd", &.{ lhs.value, rhs.value }),
+                    .sub => try self.node("fsub", &.{ lhs.value, rhs.value }),
+                    .mul => try self.node("fmul", &.{ lhs.value, rhs.value }),
+                    .div => try self.node("fdiv", &.{ lhs.value, rhs.value }),
+                    else => return error.UnsupportedProofSource,
+                } else switch (bin.op) {
                     .add => blk: {
                         const v = try self.node("add", &.{ lhs.value, rhs.value });
-                        const max_val = try self.node("constant", &.{num(@as(usize, 1) << @intCast(width))});
+                        const max_val = try self.node("constant", &.{try self.powerOfTwo(width)});
                         try bounds.append(self.allocator, try self.node("lt", &.{ v, max_val }));
                         break :blk v;
                     },
                     .add_sat => blk: {
                         const sum_val = try self.node("add", &.{ lhs.value, rhs.value });
-                        const max_val = try self.node("constant", &.{num((@as(usize, 1) << @intCast(width)) - 1)});
+                        const max_val = try self.node("constant", &.{try self.maxForWidth(width)});
                         break :blk try self.node("min", &.{ sum_val, max_val });
+                    },
+                    .add_wrap => blk: {
+                        const sum_val = try self.node("add", &.{ lhs.value, rhs.value });
+                        break :blk try self.node("wrap", &.{ num(width), sum_val });
+                    },
+                    .sub_wrap => blk: {
+                        const modulus = try self.node("constant", &.{try self.powerOfTwo(width)});
+                        const lifted = try self.node("add", &.{ lhs.value, modulus });
+                        const adjusted = try self.node("subSat", &.{ lifted, rhs.value });
+                        break :blk try self.node("wrap", &.{ num(width), adjusted });
                     },
                     .sub => blk: {
                         try bounds.append(self.allocator, try self.node("le", &.{ rhs.value, lhs.value }));
                         break :blk try self.node("subSat", &.{ lhs.value, rhs.value });
                     },
                     .sub_sat => try self.node("subSat", &.{ lhs.value, rhs.value }),
+                    .mul => blk: {
+                        const product = try self.node("mul", &.{ lhs.value, rhs.value });
+                        const max_val = try self.node("constant", &.{try self.powerOfTwo(width)});
+                        try bounds.append(self.allocator, try self.node("lt", &.{ product, max_val }));
+                        break :blk product;
+                    },
+                    .mul_wrap => blk: {
+                        const product = try self.node("mul", &.{ lhs.value, rhs.value });
+                        break :blk try self.node("wrap", &.{ num(width), product });
+                    },
+                    .mul_sat => blk: {
+                        const product = try self.node("mul", &.{ lhs.value, rhs.value });
+                        const max_val = try self.node("constant", &.{try self.maxForWidth(width)});
+                        break :blk try self.node("min", &.{ product, max_val });
+                    },
+                    .div => blk: {
+                        const zero = try self.node("constant", &.{num(0)});
+                        try bounds.append(self.allocator, try self.node("ne", &.{ rhs.value, zero }));
+                        break :blk try self.node("div", &.{ lhs.value, rhs.value });
+                    },
+                    .rem => blk: {
+                        const zero = try self.node("constant", &.{num(0)});
+                        try bounds.append(self.allocator, try self.node("ne", &.{ rhs.value, zero }));
+                        break :blk try self.node("mod", &.{ lhs.value, rhs.value });
+                    },
+                    .bit_and => try self.node("bitAnd", &.{ lhs.value, rhs.value }),
+                    .bit_or => try self.node("bitOr", &.{ lhs.value, rhs.value }),
+                    .bit_xor => try self.node("bitXor", &.{ lhs.value, rhs.value }),
+                    .shl => try self.node("wrap", &.{ num(width), try self.node("shiftLeft", &.{ lhs.value, rhs.value }) }),
+                    .shr => try self.node("shiftRight", &.{ lhs.value, rhs.value }),
                     else => return error.UnsupportedProofSource,
                 };
                 try bounds.appendSlice(self.allocator, lhs.bounds);
@@ -430,6 +522,7 @@ const Emitter = struct {
         const tag = arr[0].string;
         if (std.mem.eql(u8, tag, "cont")) return true;
         if (std.mem.eql(u8, tag, "return") or std.mem.eql(u8, tag, "unreachable")) return false;
+        if (std.mem.eql(u8, tag, "castWidth")) return hasCont(arr[5]);
         if (std.mem.eql(u8, tag, "bind")) return hasCont(arr[3]);
         if (std.mem.eql(u8, tag, "call")) return hasCont(arr[4]);
         if (std.mem.eql(u8, tag, "bounds")) return hasCont(arr[2]);
@@ -438,6 +531,7 @@ const Emitter = struct {
         if (std.mem.eql(u8, tag, "branch")) return hasCont(arr[2]) or hasCont(arr[3]);
         if (std.mem.eql(u8, tag, "ifJoin")) return (hasCont(arr[2]) or hasCont(arr[3])) and hasCont(arr[4]);
         if (std.mem.eql(u8, tag, "while")) return hasCont(arr[6]);
+        if (std.mem.eql(u8, tag, "whileUnmeasured")) return hasCont(arr[5]);
         if (std.mem.eql(u8, tag, "for")) return hasCont(arr[7]);
         return false;
     }
@@ -447,6 +541,8 @@ const Emitter = struct {
         const tag = arr[0].string;
         if (std.mem.eql(u8, tag, "cont")) return suffix;
         if (std.mem.eql(u8, tag, "return") or std.mem.eql(u8, tag, "unreachable")) return flow;
+        if (std.mem.eql(u8, tag, "castWidth"))
+            return self.node("castWidth", &.{ arr[1], arr[2], arr[3], arr[4], try self.appendCont(arr[5], suffix) });
         if (std.mem.eql(u8, tag, "bind"))
             return self.node("bind", &.{ arr[1], arr[2], try self.appendCont(arr[3], suffix) });
         if (std.mem.eql(u8, tag, "call"))
@@ -463,6 +559,8 @@ const Emitter = struct {
             return self.node("ifJoin", &.{ arr[1], arr[2], arr[3], try self.appendCont(arr[4], suffix) });
         if (std.mem.eql(u8, tag, "while"))
             return self.node("while", &.{ arr[1], arr[2], arr[3], arr[4], arr[5], try self.appendCont(arr[6], suffix) });
+        if (std.mem.eql(u8, tag, "whileUnmeasured"))
+            return self.node("whileUnmeasured", &.{ arr[1], arr[2], arr[3], arr[4], try self.appendCont(arr[5], suffix) });
         if (std.mem.eql(u8, tag, "for"))
             return self.node("for", &.{ arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], try self.appendCont(arr[7], suffix) });
         return flow;
@@ -498,7 +596,8 @@ const Emitter = struct {
                 const cont = try self.node("cont", &.{});
                 yf = try self.appendCont(yf, try self.node("bind", &.{ num(slot), try self.node("local", &.{num(y_slot)}), cont }));
                 nf = try self.appendCont(nf, try self.node("bind", &.{ num(slot), try self.node("local", &.{num(n_slot)}), cont }));
-                out.* = .{ .name = b.name, .bits = b.bits, .slot = slot, .mutable = true };
+                out.* = b;
+                out.slot = slot;
                 slot += 1;
             }
         }
@@ -529,13 +628,6 @@ const Emitter = struct {
         } else {
             if (!has_after) return error.UnsupportedProofSource;
             no_out = .{ .flow = try self.node("cont", &.{}), .locals = locals, .next_slot = yes_out.next_slot };
-        }
-        if (!has_after) {
-            return .{
-                .flow = try self.withBoundsSlice(cond.bounds, try self.node("branch", &.{ cond.prop, yes_out.flow, no_out.flow })),
-                .locals = locals,
-                .next_slot = no_out.next_slot,
-            };
         }
         const y_cont = hasCont(yes_out.flow);
         const n_cont = hasCont(no_out.flow);
@@ -578,7 +670,7 @@ const Emitter = struct {
                 }
                 const lifted = try self.operandLifted(locals, result, next_slot, t);
                 return .{
-                    .flow = try self.wrapCalls(lifted.calls, try self.withBounds(lifted.op, try self.node("return", &.{lifted.op.value}))),
+                    .flow = try self.wrapPrefix(lifted.prefix, try self.withBounds(lifted.op, try self.node("return", &.{lifted.op.value}))),
                     .locals = locals,
                     .next_slot = next_slot,
                 };
@@ -591,7 +683,7 @@ const Emitter = struct {
                 if (rest.len != 0 or tail != null) return error.UnsupportedProofSource;
                 const lifted = try self.operandLifted(locals, result, next_slot, ret.value orelse return error.UnsupportedProofSource);
                 return .{
-                    .flow = try self.wrapCalls(lifted.calls, try self.withBounds(lifted.op, try self.node("return", &.{lifted.op.value}))),
+                    .flow = try self.wrapPrefix(lifted.prefix, try self.withBounds(lifted.op, try self.node("return", &.{lifted.op.value}))),
                     .locals = locals,
                     .next_slot = next_slot,
                 };
@@ -604,9 +696,6 @@ const Emitter = struct {
                     const p = try self.predicate(locals, inv_expr);
                     try invs.append(self.allocator, p.prop);
                 }
-                const dec = ws.decreases orelse return error.UnsupportedProofSource;
-                const dec_width = (try self.infer(locals, dec)) orelse 32;
-                const meas = try self.operand(locals, dec_width, dec);
                 const body_out = try self.block(locals, next_slot, result, ws.body.stmts, ws.body.tail);
                 var upds: std.ArrayList(Json) = .empty;
                 for (locals) |b| {
@@ -619,10 +708,20 @@ const Emitter = struct {
                     }
                 }
                 const after = try self.block(locals, body_out.next_slot, result, rest, tail);
-                const loop_node = try self.node("while", &.{
+                const loop_node = if (ws.decreases) |dec| blk: {
+                    const dec_width = (try self.infer(locals, dec)) orelse 32;
+                    const meas = try self.operand(locals, dec_width, dec);
+                    break :blk try self.node("while", &.{
+                        cond.prop,
+                        try self.array(invs.items),
+                        meas.value,
+                        body_out.flow,
+                        try self.array(upds.items),
+                        after.flow,
+                    });
+                } else try self.node("whileUnmeasured", &.{
                     cond.prop,
                     try self.array(invs.items),
-                    meas.value,
                     body_out.flow,
                     try self.array(upds.items),
                     after.flow,
@@ -727,14 +826,17 @@ const Emitter = struct {
                     return .{ .flow = flow, .locals = after.locals, .next_slot = after.next_slot };
                 }
                 const width = if (let.ty) |ty| try bits(ty) else (try self.infer(locals, let.value)) orelse 32;
+                const is_float = if (let.ty) |ty| isFloatType(ty) else self.inferFloat(locals, let.value);
                 const lifted = try self.operandLifted(locals, width, next_slot, let.value);
-                const slot = lifted.next_slot;
+                const direct_cast = let.value.* == .cast;
+                const slot = if (direct_cast) lifted.next_slot - 1 else lifted.next_slot;
                 const next_locals = try self.allocator.alloc(Local, locals.len + 1);
                 @memcpy(next_locals[0..locals.len], locals);
-                next_locals[locals.len] = .{ .name = self.text(name), .bits = width, .slot = slot, .entry_slot = slot, .mutable = let.mutable };
-                const after = try self.block(next_locals, lifted.next_slot + 1, result, rest, tail);
+                next_locals[locals.len] = .{ .name = self.text(name), .bits = width, .slot = slot, .entry_slot = slot, .mutable = let.mutable, .is_float = is_float };
+                const after = try self.block(next_locals, slot + 1, result, rest, tail);
+                const continuation = if (direct_cast) after.flow else try self.withBounds(lifted.op, try self.node("bind", &.{ num(slot), lifted.op.value, after.flow }));
                 return .{
-                    .flow = try self.wrapCalls(lifted.calls, try self.withBounds(lifted.op, try self.node("bind", &.{ num(slot), lifted.op.value, after.flow }))),
+                    .flow = try self.wrapPrefix(lifted.prefix, continuation),
                     .locals = after.locals,
                     .next_slot = after.next_slot,
                 };
@@ -757,7 +859,7 @@ const Emitter = struct {
                 next_locals[idx].slot = slot;
                 const after = try self.block(next_locals, lifted.next_slot + 1, result, rest, tail);
                 return .{
-                    .flow = try self.wrapCalls(lifted.calls, try self.withBounds(lifted.op, try self.node("bind", &.{ num(slot), lifted.op.value, after.flow }))),
+                    .flow = try self.wrapPrefix(lifted.prefix, try self.withBounds(lifted.op, try self.node("bind", &.{ num(slot), lifted.op.value, after.flow }))),
                     .locals = after.locals,
                     .next_slot = after.next_slot,
                 };
@@ -896,6 +998,7 @@ pub fn encode(allocator: std.mem.Allocator, loaded: *const loader.LoadedProgram)
         if (decl.kind == .import_decl or decl.kind == .type_decl or decl.kind == .law_decl) continue;
         if (decl.kind != .fn_decl or result != null) return error.UnsupportedProofSource;
         const fn_decl = decl.kind.fn_decl;
+        if (std.mem.eql(u8, emitter.text(fn_decl.name), "__aethel_library_entry")) return error.UnsupportedProofSource;
         const width = try bits(fn_decl.ret orelse return error.UnsupportedProofSource);
         var locals_list: std.ArrayList(Local) = .empty;
         var params_list: std.ArrayList(Json) = .empty;
@@ -915,13 +1018,14 @@ pub fn encode(allocator: std.mem.Allocator, loaded: *const loader.LoadedProgram)
             } else {
                 const slot = locals_list.items.len;
                 const pb = try bits(pty);
-                const loc: Local = .{ .name = emitter.text(param.name), .bits = pb, .slot = slot, .entry_slot = slot, .mutable = false };
+                const loc: Local = .{ .name = emitter.text(param.name), .bits = pb, .slot = slot, .entry_slot = slot, .mutable = false, .is_float = isFloatType(pty) };
                 try locals_list.append(allocator, loc);
                 try params_list.append(allocator, try emitter.parameter(loc));
                 try param_bits.append(allocator, pb);
             }
         }
-        if (i + 1 < tree.module.decls.len) {
+        const library_entry = i + 1 == tree.module.decls.len and (fn_decl.contracts.len != 0 or fn_decl.decreases != null);
+        if (i + 1 < tree.module.decls.len or library_entry) {
             if (fn_decl.contracts.len == 0 and fn_decl.decreases == null) {
                 if (emitter.registerHelper(decl.kind)) |h| {
                     try helpers.append(allocator, h);
@@ -930,7 +1034,7 @@ pub fn encode(allocator: std.mem.Allocator, loaded: *const loader.LoadedProgram)
             }
             var pre_list: std.ArrayList(Json) = .empty;
             for (locals_list.items, 0..) |loc, pid| {
-                const max_val = try emitter.node("constant", &.{num(@as(usize, 1) << @intCast(loc.bits))});
+                const max_val = try emitter.node("constant", &.{try emitter.powerOfTwo(loc.bits)});
                 try pre_list.append(allocator, try emitter.node("lt", &.{ try emitter.node("local", &.{num(pid)}), max_val }));
             }
             var post_list: std.ArrayList(Json) = .empty;
@@ -994,6 +1098,19 @@ pub fn encode(allocator: std.mem.Allocator, loaded: *const loader.LoadedProgram)
                 measure_json,
                 fn_flow,
             }));
+            if (library_entry) {
+                result = try std.json.Stringify.valueAlloc(allocator, .{
+                    .flow = try emitter.node("return", &.{try emitter.node("constant", &.{num(0)})}),
+                    .format = "aethel-point-mir",
+                    .function = "__aethel_library_entry",
+                    .functions = try emitter.array(verified_fns.items),
+                    .parameters = try emitter.array(&.{}),
+                    .resultWidth = @as(usize, 8),
+                    .source = snapshot.value,
+                    .version = @as(usize, 2),
+                }, .{});
+                continue;
+            }
             try sigs.append(allocator, .{ .name = sig.name, .param_bits = sig.param_bits, .result_bits = sig.result_bits, .measure = null });
             continue;
         }
@@ -1026,4 +1143,95 @@ pub fn encode(allocator: std.mem.Allocator, loaded: *const loader.LoadedProgram)
         }
     }
     return result orelse error.UnsupportedProofSource;
+}
+
+test "point_mir emits as casts, unmeasured while loops, and f32/f64 ops" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const src_collatz =
+        \\fn compute_collatz(n: u32) -> u64
+        \\law {
+        \\  when n > 0
+        \\  always result == 1
+        \\} {
+        \\  let mut x = n as u64;
+        \\  while x != 1 {
+        \\    if x % 2 == 0 {
+        \\      x = x / 2;
+        \\    } else {
+        \\      x = 3 * x + 1;
+        \\    }
+        \\  }
+        \\  x
+        \\}
+        \\
+        \\fn main() -> u8 {
+        \\  let number_one = compute_collatz(564);
+        \\  assert { always number_one == 1 }
+        \\  0
+        \\}
+    ;
+    const slices = [_]loader.SourceSlice{.{
+        .module_id = 0,
+        .module_key = "main",
+        .path = "main.aethel",
+        .source = src_collatz,
+        .start = 0, .end = src_collatz.len,
+    }};
+    const loaded = loader.LoadedProgram{
+        .arena = std.heap.ArenaAllocator.init(allocator),
+        .entry_module_id = 0,
+        .slices = &slices,
+        .combined_source = src_collatz,
+        .imported_rust_sources = &.{},
+        .errors = &.{},
+    };
+    const mir_collatz = try encode(allocator, &loaded);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "\"castWidth\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "\"whileUnmeasured\"") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"castWidth\",1,32,64,[\"local\",0],[\"whileUnmeasured\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"ifJoin\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"bind\",4,[\"local\",2],[\"cont\"]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"bind\",4,[\"local\",3],[\"cont\"]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[[1,[\"local\",4]]],[\"return\",[\"local\",1]]") != null);
+
+    const library_source = "fn widen(n: u32) -> u64 law { always result >= 0 } { n as u64 }";
+    var library_slices = slices;
+    library_slices[0].source = library_source;
+    library_slices[0].end = library_source.len;
+    var library = loaded;
+    library.slices = &library_slices;
+    library.combined_source = library_source;
+    const library_mir = try encode(allocator, &library);
+    try std.testing.expect(std.mem.indexOf(u8, library_mir, "\"function\":\"__aethel_library_entry\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library_mir, "\"functions\":[[\"fn\",\"widen\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library_mir, "[\"castWidth\",1,32,64,[\"local\",0],[\"return\",[\"local\",1]]]") != null);
+
+    const src_float =
+        \\fn add_f64(a: f64, b: f64) -> f64 {
+        \\  let c: f32 = 1.5;
+        \\  let d = c as f64;
+        \\  a + b + d
+        \\}
+    ;
+    const fslices = [_]loader.SourceSlice{.{
+        .module_id = 0,
+        .module_key = "main",
+        .path = "main.aethel",
+        .source = src_float,
+        .start = 0, .end = src_float.len,
+    }};
+    const floaded = loader.LoadedProgram{
+        .arena = std.heap.ArenaAllocator.init(allocator),
+        .entry_module_id = 0,
+        .slices = &fslices,
+        .combined_source = src_float,
+        .imported_rust_sources = &.{},
+        .errors = &.{},
+    };
+    const mir_float = try encode(allocator, &floaded);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"fadd\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"floatConst\"") != null);
 }

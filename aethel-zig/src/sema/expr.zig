@@ -1944,6 +1944,15 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             if (fld.target.* == .ident and self.lookupVar(fld.target.ident.slice(self.source)) == null) {
                 const mod_alias = fld.target.ident.slice(self.source);
                 if (self.resolveImportedModule(self.current_module_id, mod_alias)) |target_mod| {
+                    const module_key = self.moduleKeyOf(target_mod) orelse "";
+                    if (std.mem.eql(u8, module_key, "std/pool") and
+                        (std.mem.eql(u8, fname, "with_capacity") or std.mem.eql(u8, fname, "spawn") or
+                            std.mem.eql(u8, fname, "despawn") or std.mem.eql(u8, fname, "lookup") or
+                            std.mem.eql(u8, fname, "get") or std.mem.eql(u8, fname, "contains") or
+                            std.mem.eql(u8, fname, "len")))
+                    {
+                        return .{ .ty = try self.allocTy(.err), .range = null };
+                    }
                     if (self.findConstInModule(target_mod, fname)) |ce| {
                         if (!ce.is_pub and target_mod != self.current_module_id) {
                             self.addError(.visibility_error, fld.name, "constant is private in imported module");
@@ -2020,6 +2029,50 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
                 resolved = self.resolveAccessRoot(fld.target);
                 idx_key = resolved.view_index_key;
             }
+            if (self.pool_projections.get(fld.target)) |parent_projection| {
+                const ridx = recordOfType(parent_projection.value_ty) orelse {
+                    self.addError(.type_mismatch, fld.name, "nested Pool projection requires a record field");
+                    return .{ .ty = try self.allocTy(.err), .range = null };
+                };
+                const fidx = self.findRecordField(ridx, fname) orelse {
+                    self.addError(.type_mismatch, fld.name, "unknown projected Pool field");
+                    return .{ .ty = try self.allocTy(.err), .range = null };
+                };
+                const next_ty = self.record_defs.items[ridx].fields[fidx].ty;
+                const next_path = try self.alloc.alloc([]const u8, parent_projection.field_path.len + 1);
+                @memcpy(next_path[0..parent_projection.field_path.len], parent_projection.field_path);
+                next_path[parent_projection.field_path.len] = fname;
+                try self.pool_projections.put(self.alloc, expr, .{
+                    .pool_expr = parent_projection.pool_expr,
+                    .pool_ty = parent_projection.pool_ty,
+                    .field_path = next_path,
+                    .value_ty = next_ty,
+                });
+                return .{ .ty = try self.allocTy(.{ .slice = .{ .mutable = false, .elem = next_ty } }), .range = null };
+            }
+            const pool_base_ty = switch (base.ty.*) {
+                .view => base.ty.view.target,
+                .path_borrow => base.ty.path_borrow.base,
+                else => base.ty,
+            };
+            if (pool_base_ty.* == .pool) {
+                const ridx = pool_base_ty.pool.elem_record orelse {
+                    self.addError(.type_mismatch, fld.name, "Pool field projection requires a record payload");
+                    return .{ .ty = try self.allocTy(.err), .range = null };
+                };
+                const fidx = self.findRecordField(ridx, fname) orelse {
+                    self.addError(.type_mismatch, fld.name, "unknown Pool payload field");
+                    return .{ .ty = try self.allocTy(.err), .range = null };
+                };
+                const projected_ty = self.record_defs.items[ridx].fields[fidx].ty;
+                try self.pool_projections.put(self.alloc, expr, .{
+                    .pool_expr = fld.target,
+                    .pool_ty = pool_base_ty,
+                    .field_path = try self.alloc.dupe([]const u8, &.{fname}),
+                    .value_ty = projected_ty,
+                });
+                return .{ .ty = try self.allocTy(.{ .slice = .{ .mutable = false, .elem = projected_ty } }), .range = null };
+            }
             if (std.mem.eql(u8, fname, "len")) {
                 const is_len_container = switch (base.ty.*) {
                     .slice, .collection, .vec, .map, .set, .deque, .string => true,
@@ -2092,6 +2145,17 @@ pub fn checkExprInner(self: *Analyzer, expr: *const ast.Expr, expected: ?*const 
             self.in_projection_base = true;
             const base = try self.checkExpr(ix.target, null);
             self.in_projection_base = false;
+            if (self.pool_projections.get(ix.target)) |projection| {
+                const index_res = try self.checkExpr(ix.idx, null);
+                const identity_ty = try self.allocTy(.{ .hkt_app = .{ .ctor = "AethelIdentity", .arg = projection.pool_ty.pool.elem_ty } });
+                const indexed_identity = if (index_res.ty.* == .option) index_res.ty.option else index_res.ty;
+                if (!indexed_identity.eql(identity_ty.*) and indexed_identity.* != .err) {
+                    self.addError(.type_mismatch, ix.idx.getSpan(), "Pool field indexing requires an identity of the pool payload type, optionally wrapped in Option");
+                }
+                try self.pool_projections.put(self.alloc, expr, projection);
+                self.in_projection_base = prev_proj;
+                return .{ .ty = try self.allocTy(.{ .option = projection.value_ty }), .range = null };
+            }
             if (ix.idx.* == .binary and (ix.idx.binary.op == .range or ix.idx.binary.op == .range_eq)) {
                 const interval = ix.idx.binary;
                 const start = try self.checkExpr(interval.left, null);
@@ -3589,16 +3653,19 @@ pub fn collectionElemTy(ty: *const Ty) ?*const Ty {
     return switch (ty.*) {
         .collection => |c| c.elem_ty,
         .vec => |v| v.elem_ty,
+        .pool => |p| p.elem_ty,
         .slice => |s| s.elem,
         .view => |v| switch (v.target.*) {
             .collection => |c| c.elem_ty,
             .vec => |vc| vc.elem_ty,
+            .pool => |pc| pc.elem_ty,
             .slice => |s| s.elem,
             else => null,
         },
         .path_borrow => |pb| switch (pb.base.*) {
             .collection => |c| c.elem_ty,
             .vec => |vc| vc.elem_ty,
+            .pool => |pc| pc.elem_ty,
             .slice => |s| s.elem,
             else => null,
         },
@@ -3614,7 +3681,7 @@ pub fn moduleKeyOf(self: *const Analyzer, mod_id: usize) ?[]const u8 {
     return null;
 }
 
-pub const StdModuleNs = enum { vec, map, set, deque, str };
+pub const StdModuleNs = enum { vec, map, set, deque, str, pool };
 
 
 pub fn stdModuleNsOfKey(mkey: []const u8) ?StdModuleNs {
@@ -3623,6 +3690,7 @@ pub fn stdModuleNsOfKey(mkey: []const u8) ?StdModuleNs {
     if (std.mem.eql(u8, mkey, "std/set")) return .set;
     if (std.mem.eql(u8, mkey, "std/deque")) return .deque;
     if (std.mem.eql(u8, mkey, "std/str")) return .str;
+    if (std.mem.eql(u8, mkey, "std/pool")) return .pool;
     return null;
 }
 
@@ -3630,6 +3698,15 @@ pub fn stdModuleNsOfKey(mkey: []const u8) ?StdModuleNs {
 pub fn resolveStdNsForCall(self: *Analyzer, callee: *const ast.Expr) ?struct { ns: StdModuleNs, method: []const u8 } {
     switch (callee.*) {
         .field => |fld| {
+            if (fld.target.* == .call) {
+                const ctor = fld.target.call.callee;
+                const is_pool = switch (ctor.*) {
+                    .ident => std.mem.eql(u8, ctor.ident.slice(self.source), "Pool"),
+                    .upper_ident => std.mem.eql(u8, ctor.upper_ident.slice(self.source), "Pool"),
+                    else => false,
+                };
+                if (is_pool) return .{ .ns = .pool, .method = fld.name.slice(self.source) };
+            }
             if (fld.target.* != .ident) return null;
             const qname = fld.target.ident.slice(self.source);
             const mname = fld.name.slice(self.source);
@@ -3696,6 +3773,7 @@ pub fn tryCheckStdIntrinsicCall(
     const str_ty = try self.allocTy(.string);
 
     switch (ns_info.ns) {
+        .pool => return try self.tryCheckPoolIntrinsicCall(call_expr, span, callee, args, piped_recv, piped_recv_expr, expected),
         .str => {
             const recv_offset: usize = if (piped_recv != null) 0 else 1;
             const s0_res = piped_recv orelse blk: {
@@ -4854,6 +4932,192 @@ pub fn checkCall(
         _ = try self.checkExpr(arg.value, null);
     }
     return .{ .ty = try self.allocTy(.err), .range = null };
+}
+
+/// Pool(T) is a compiler supplied affine container. Its surface operations
+/// are checked here and retained for the backend in the same way as the
+/// standard dynamic container intrinsics.
+pub fn tryCheckPoolIntrinsicCall(
+    self: *Analyzer,
+    call_expr: *const ast.Expr,
+    span: ast.Span,
+    callee: *const ast.Expr,
+    args: []const ast.CallArg,
+    piped_recv: ?ExprResult,
+    piped_recv_expr: ?*const ast.Expr,
+    expected: ?*const Ty,
+) std.mem.Allocator.Error!?ExprResult {
+    const method = switch (callee.*) {
+        .field => |field| field.name.slice(self.source),
+        .ident => |name| name.slice(self.source),
+        else => return null,
+    };
+    const u64_ty = try self.allocTy(.{ .int = .{ .signed = false, .bits = 64 } });
+    const bool_ty = try self.allocTy(.bool);
+
+    // The constructor gets its payload type from the destination annotation.
+    const field_target = if (callee.* == .field) callee.field.target else null;
+    const is_pool_constructor = if (field_target) |target| if (target.* == .call) blk: {
+        const ctor = target.call.callee;
+        break :blk switch (ctor.*) {
+            .ident => std.mem.eql(u8, ctor.ident.slice(self.source), "Pool"),
+            .upper_ident => std.mem.eql(u8, ctor.upper_ident.slice(self.source), "Pool"),
+            else => false,
+        };
+    } else false else false;
+    if (is_pool_constructor) {
+        if (!std.mem.eql(u8, method, "with_capacity")) return null;
+        const annotated_ty = expected orelse {
+            self.addError(.type_mismatch, span, "Pool(T).with_capacity needs an annotated Pool(T) destination");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        };
+        const pool_ty = poolPayloadType(annotated_ty) orelse {
+            self.addError(.type_mismatch, span, "Pool(T).with_capacity destination must be Pool(T) or Result(Pool(T), PoolError)");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        };
+        if (args.len != 1) {
+            self.addError(.type_mismatch, span, "Pool(T).with_capacity expects one capacity argument");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const cap = try self.checkExpr(args[0].value, null);
+        try self.checkAssignmentValue(args[0].span, u64_ty, cap);
+        const err_ty = try poolErrorType(self, callee);
+        const result_ty = try self.allocTy(.{ .result = .{ .ok = pool_ty, .err = err_ty } });
+        if (annotated_ty.* == .result and !annotated_ty.eql(result_ty.*)) {
+            self.addError(.type_mismatch, span, "Pool(T).with_capacity result error type must be pool.PoolError");
+        }
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{
+            .operation = .with_capacity,
+            .pool_ty = pool_ty,
+            .payload_ty = pool_ty.pool.elem_ty,
+        });
+        return .{ .ty = result_ty, .range = null };
+    }
+
+    if (std.mem.eql(u8, method, "with_capacity") and piped_recv == null) {
+        const annotated_ty = expected orelse {
+            self.addError(.type_mismatch, span, "pool.with_capacity needs an annotated Pool(T) destination");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        };
+        const pool_ty = poolPayloadType(annotated_ty) orelse {
+            self.addError(.type_mismatch, span, "pool.with_capacity expects one capacity argument and a Pool(T) or Result(Pool(T), PoolError) destination");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        };
+        if (args.len != 1) {
+            self.addError(.type_mismatch, span, "pool.with_capacity expects one capacity argument");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const cap = try self.checkExpr(args[0].value, null);
+        try self.checkAssignmentValue(args[0].span, u64_ty, cap);
+        const err_ty = try poolErrorType(self, callee);
+        const result_ty = try self.allocTy(.{ .result = .{ .ok = pool_ty, .err = err_ty } });
+        if (annotated_ty.* == .result and !annotated_ty.eql(result_ty.*)) {
+            self.addError(.type_mismatch, span, "pool.with_capacity result error type must be pool.PoolError");
+        }
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{ .operation = .with_capacity, .pool_ty = pool_ty, .payload_ty = pool_ty.pool.elem_ty });
+        return .{ .ty = result_ty, .range = null };
+    }
+
+    const recv_offset: usize = if (piped_recv != null) 0 else 1;
+    if (piped_recv == null and args.len == 0) return null;
+    const recv_expr = piped_recv_expr orelse args[0].value;
+    const receiver = piped_recv orelse try self.checkExpr(args[0].value, null);
+    const receiver_ty = switch (receiver.ty.*) {
+        .view => receiver.ty.view.target,
+        .path_borrow => receiver.ty.path_borrow.base,
+        else => receiver.ty,
+    };
+    if (receiver_ty.* != .pool) return null;
+    const pool_ty = receiver_ty;
+    const payload_ty = pool_ty.pool.elem_ty;
+    const identity_ty = try self.allocTy(.{ .hkt_app = .{ .ctor = "AethelIdentity", .arg = payload_ty } });
+
+    if (std.mem.eql(u8, method, "deinit")) {
+        self.addError(.type_mismatch, span, "Pool storage is cleaned up automatically; explicit deinit is not supported");
+        return .{ .ty = try self.allocTy(.err), .range = null };
+    }
+
+    if (std.mem.eql(u8, method, "spawn")) {
+        _ = try self.checkDynamicContainerMut(span, recv_expr, false);
+        if (args.len != recv_offset + 1) {
+            self.addError(.type_mismatch, span, "Pool.spawn expects one payload argument");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const payload = try self.checkExpr(args[recv_offset].value, payload_ty);
+        try self.checkAssignmentValue(args[recv_offset].span, payload_ty, payload);
+        const err_ty = if (callee.* == .field and callee.field.target.* == .ident) blk: {
+            const module_alias = callee.field.target.ident.slice(self.source);
+            if (self.resolveImportedModule(self.current_module_id, module_alias)) |pool_module| {
+                if (self.findADTInModule(pool_module, "PoolError")) |pool_error| {
+                    break :blk try self.allocTy(.{ .adt = pool_error });
+                }
+            }
+            break :blk try self.allocTy(.unit);
+        } else try self.allocTy(.unit);
+        const result_ty = try self.allocTy(.{ .result = .{ .ok = identity_ty, .err = err_ty } });
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{ .operation = .spawn, .pool_ty = pool_ty, .payload_ty = payload_ty, .receiver_is_mutable = true });
+        return .{ .ty = result_ty, .range = null };
+    }
+
+    if (std.mem.eql(u8, method, "despawn")) {
+        _ = try self.checkDynamicContainerMut(span, recv_expr, false);
+        if (args.len != recv_offset + 1) {
+            self.addError(.type_mismatch, span, "Pool.despawn expects one identity argument");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const id = try self.checkExpr(args[recv_offset].value, identity_ty);
+        try self.checkAssignmentValue(args[recv_offset].span, identity_ty, id);
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{ .operation = .despawn, .pool_ty = pool_ty, .payload_ty = payload_ty, .receiver_is_mutable = true });
+        return .{ .ty = try self.allocTy(.{ .option = payload_ty }), .range = null };
+    }
+
+    if (std.mem.eql(u8, method, "get") or std.mem.eql(u8, method, "lookup")) {
+        if (args.len != recv_offset + 1) {
+            self.addError(.type_mismatch, span, "Pool.get expects one identity argument");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const id = try self.checkExpr(args[recv_offset].value, identity_ty);
+        try self.checkAssignmentValue(args[recv_offset].span, identity_ty, id);
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{ .operation = .get, .pool_ty = pool_ty, .payload_ty = payload_ty });
+        return .{ .ty = try self.allocTy(.{ .option = payload_ty }), .range = null };
+    }
+    if (std.mem.eql(u8, method, "contains")) {
+        if (args.len != recv_offset + 1) {
+            self.addError(.type_mismatch, span, "Pool.contains expects one identity argument");
+            return .{ .ty = try self.allocTy(.err), .range = null };
+        }
+        const id = try self.checkExpr(args[recv_offset].value, identity_ty);
+        try self.checkAssignmentValue(args[recv_offset].span, identity_ty, id);
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{ .operation = .contains, .pool_ty = pool_ty, .payload_ty = payload_ty });
+        return .{ .ty = bool_ty, .range = null };
+    }
+    if (std.mem.eql(u8, method, "len") and args.len == recv_offset) {
+        try self.pool_intrinsic_calls.put(self.alloc, call_expr, .{ .operation = .len, .pool_ty = pool_ty, .payload_ty = payload_ty });
+        return .{ .ty = u64_ty, .range = null };
+    }
+    return null;
+}
+
+fn poolPayloadType(ty: *const Ty) ?*const Ty {
+    return switch (ty.*) {
+        .pool => ty,
+        .result => if (ty.result.ok.* == .pool) ty.result.ok else null,
+        else => null,
+    };
+}
+
+fn poolErrorType(self: *Analyzer, callee: *const ast.Expr) std.mem.Allocator.Error!*const Ty {
+    var module_id: ?usize = null;
+    if (callee.* == .field and callee.field.target.* == .ident) {
+        module_id = self.resolveImportedModule(self.current_module_id, callee.field.target.ident.slice(self.source));
+    }
+    const adt_id = if (module_id) |mid|
+        self.findADTInModule(mid, "PoolError") orelse self.findADTIndex("PoolError")
+    else
+        self.findADTIndex("PoolError");
+    if (adt_id) |id| return try self.allocTy(.{ .adt = id });
+    self.addError(.type_mismatch, callee.getSpan(), "pool.PoolError is unavailable; import std/pool as pool");
+    return try self.allocTy(.err);
 }
 
 

@@ -1,4 +1,4 @@
-import Aethel.Laws.PointPackage
+import Aethel.Laws.LawEvidence
 import Aethel.Laws.PointScalars
 
 namespace Aethel.PointPackage
@@ -14,7 +14,10 @@ def parseWidth : String → Except String Width
   | "u8" => .ok .u8
   | "u16" => .ok .u16
   | "u32" => .ok .u32
-  | ty => .error s!"unsupported law parameter type '{ty}'"
+  | "u64" => .ok .u64
+  | ty => match IntegerType.parse? ty with
+      | some kind => .ok (.integer kind)
+      | none => .error s!"unsupported law parameter type '{ty}'"
 
 private def isParameterName (name : String) : Bool :=
   name.toList.head?.any (fun c => c.isAlpha || c == '_') &&
@@ -83,6 +86,11 @@ def comparisonWidth (params : List Parameter) (tokens : List String) : Except St
   unless widths.all (· == width) do throw "mixed scalar widths in law comparison"
   return width
 
+def signedComparisonExpr (width : Width) (e : LawExpr) : LawExpr :=
+  if width.isSigned then
+    .wrap width.bits (.add e (.const (2 ^ (width.bits - 1))))
+  else e
+
 private def findMatchingParen (fuel : Nat) (depth : Nat) : List String → Option (List String × List String)
   | [] => none
   | "(" :: rest =>
@@ -144,6 +152,13 @@ private def parseScalarFuel (params : List Parameter) (width : Width) :
         let rhs ← parseScalarFuel params width fuel rhsTokens
         let val := if name == "min" then Scalar.minVal lhs rhs else Scalar.maxVal lhs rhs
         return (val, after)
+      | "-" :: digits :: rest => do
+        unless width.isSigned do throw "negative law literal requires a signed integer type"
+        let some value := digits.toNat? | throw s!"invalid signed literal '-{digits}'"
+        let number : Int := -(Int.ofNat value)
+        let .integer kind := width | throw "internal signed width error"
+        let some encoded := kind.checkedLiteral number | throw "signed law literal exceeds its scalar width"
+        return (.literal (BitVec.ofNat width.bits (kind.toBits encoded).toNat), rest)
       | tok :: rest => do
         if let some (id, actual) := lookupParameter params tok then
           unless actual == width do throw "law operand width mismatch"
@@ -152,20 +167,52 @@ private def parseScalarFuel (params : List Parameter) (width : Width) :
           unless value < 2 ^ width.bits do throw "law literal exceeds its scalar width"
           return (.literal (BitVec.ofNat width.bits value), rest)
         throw s!"unknown law operand '{tok}'"
-    let rec loop : Nat → Scalar width → List String → Except String (Scalar width)
-      | _, lhs, [] => .ok lhs
-      | 0, _, _ => .error "scalar expression exceeds parser budget"
-      | f + 1, lhs, op :: rest => do
-        let (rhs, tail) ← parseAtomAndRest rest
-        let next ← match op with
-          | "-|" => pure (.subSat lhs rhs)
-          | "-" => pure (.sub lhs rhs)
-          | "+" => pure (.add lhs rhs)
-          | "+|" => pure (.addSat lhs rhs)
-          | _ => throw s!"unsupported law operator '{op}'"
-        loop f next tail
-    let (first, tail) ← parseAtomAndRest tokens
-    loop (tail.length + 1) first tail
+    let operatorPrecedence : String → Option Nat
+      | "|" => some 6
+      | "^" => some 7
+      | "&" => some 8
+      | "<<" | ">>" => some 9
+      | "+" | "-" | "+%" | "-%" | "+|" | "-|" => some 10
+      | "*" | "*%" | "*|" | "/" | "%" => some 11
+      | _ => none
+    let combine (op : String) (lhs rhs : Scalar width) : Except String (Scalar width) := do
+      if width.isSigned then throw "signed arithmetic in point laws is not yet supported; use signed comparisons"
+      match op with
+      | "-|" => pure (.subSat lhs rhs)
+      | "-" => pure (.sub lhs rhs)
+      | "+" => pure (.add lhs rhs)
+      | "+|" => pure (.addSat lhs rhs)
+      | "+%" => pure (.addWrap lhs rhs)
+      | "-%" => pure (.subWrap lhs rhs)
+      | "*" => pure (.mul lhs rhs)
+      | "*%" => pure (.mulWrap lhs rhs)
+      | "*|" => pure (.mulSat lhs rhs)
+      | "/" => pure (.div lhs rhs)
+      | "%" => pure (.rem lhs rhs)
+      | "&" => pure (.bitAnd lhs rhs)
+      | "|" => pure (.bitOr lhs rhs)
+      | "^" => pure (.bitXor lhs rhs)
+      | "<<" => pure (.shiftLeft lhs rhs)
+      | ">>" => pure (.shiftRight lhs rhs)
+      | _ => throw s!"unsupported law operator '{op}'"
+    let rec parsePrec : Nat → Nat → List String → Except String (Scalar width × List String)
+      | 0, _, _ => throw "scalar expression exceeds parser budget"
+      | fuel + 1, minPrec, input => do
+        let (first, rest) ← parseAtomAndRest input
+        let rec parseTail : Nat → Scalar width → List String → Except String (Scalar width × List String)
+          | 0, _, _ => throw "scalar expression exceeds parser budget"
+          | f + 1, lhs, op :: tail =>
+            match operatorPrecedence op with
+            | some prec =>
+              if prec < minPrec then pure (lhs, op :: tail)
+              else do
+                let (rhs, rest) ← parsePrec f (prec + 1) tail
+                parseTail f (← combine op lhs rhs) rest
+            | none => pure (lhs, op :: tail)
+          | _, lhs, [] => pure (lhs, [])
+        parseTail fuel first rest
+    let (result, tail) ← parsePrec (tokens.length + 1) 0 tokens
+    if tail.isEmpty then pure result else throw s!"unexpected scalar token '{tail.head!}'"
 
 def parseScalar (params : List Parameter) (width : Width) (tokens : List String) :
     Except String (Scalar width) :=
@@ -243,12 +290,12 @@ private def parsePredicateFuel (params : List Parameter) :
         let lhs ← parseScalar params width left
         let rhs ← parseScalar params width right
         let proposition := match op with
-          | "==" => LawProp.eq lhs.symbolic rhs.symbolic
-          | "!=" => .ne lhs.symbolic rhs.symbolic
-          | "<" => .lt lhs.symbolic rhs.symbolic
-          | "<=" => .le lhs.symbolic rhs.symbolic
-          | ">" => .lt rhs.symbolic lhs.symbolic
-          | _ => .le rhs.symbolic lhs.symbolic
+          | "==" => LawProp.eq (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+          | "!=" => .ne (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+          | "<" => .lt (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+          | "<=" => .le (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+          | ">" => .lt (signedComparisonExpr width rhs.symbolic) (signedComparisonExpr width lhs.symbolic)
+          | _ => .le (signedComparisonExpr width rhs.symbolic) (signedComparisonExpr width lhs.symbolic)
         return (proposition, lhs.obligations ++ rhs.obligations)
     | _ =>
       let some (left, op, right) := splitTopComparison (tokens.length + 1) 0 tokens |
@@ -257,12 +304,12 @@ private def parsePredicateFuel (params : List Parameter) :
       let lhs ← parseScalar params width left
       let rhs ← parseScalar params width right
       let proposition := match op with
-        | "==" => LawProp.eq lhs.symbolic rhs.symbolic
-        | "!=" => .ne lhs.symbolic rhs.symbolic
-        | "<" => .lt lhs.symbolic rhs.symbolic
-        | "<=" => .le lhs.symbolic rhs.symbolic
-        | ">" => .lt rhs.symbolic lhs.symbolic
-        | _ => .le rhs.symbolic lhs.symbolic
+        | "==" => LawProp.eq (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+        | "!=" => .ne (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+        | "<" => .lt (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+        | "<=" => .le (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
+        | ">" => .lt (signedComparisonExpr width rhs.symbolic) (signedComparisonExpr width lhs.symbolic)
+        | _ => .le (signedComparisonExpr width rhs.symbolic) (signedComparisonExpr width lhs.symbolic)
       return (proposition, lhs.obligations ++ rhs.obligations)
 
 def parsePredicate (params : List Parameter) (tokens : List String) :
@@ -375,8 +422,8 @@ def CheckedSnapshot.checkLaw (checked : CheckedSnapshot) (caller : String)
   match elaborates : source.elaborateWithRecords records with
   | .error message => throw s!"law '{name}': {message}"
   | .ok law =>
-    if accepted : law.check = true then
-      return ⟨source, law, records, elaborates, law.check_sound accepted⟩
+    if let some proof := checkClauses checked.evidence (law.parameters.map (·.width.bits)) law.clauses then
+      return ⟨source, law, records, elaborates, proof.down⟩
     else throw s!"unproved declaration '{source.moduleKey}.{name}'"
 
 structure Argument where
@@ -405,6 +452,32 @@ theorem ElaboratedLaw.checkArguments_sound (law : ElaboratedLaw) (arguments : Li
 
 /-- The caller supplies its elaborated context, with local index matching position.
     Every exported fact is valid whenever the incoming context holds. -/
+structure LawGoal where
+  name : String
+  context : List LawProp
+  conclusion : LawProp
+  deriving DecidableEq, Repr
+
+def LawGoal.Valid (goal : LawGoal) : Prop :=
+  ∀ env, (∀ fact ∈ goal.context, fact.Holds env) → goal.conclusion.Holds env
+
+/-- Match a local obligation by exact context and conclusion. The diagnostic
+    name is intentionally excluded from proposition identity. -/
+def LawGoal.discharge (goal : LawGoal) :
+    List { g : LawGoal // g.Valid } → Option (PLift goal.Valid)
+  | [] => none
+  | ⟨candidate, valid⟩ :: rest =>
+    if hContext : candidate.context = goal.context then
+      if hConclusion : candidate.conclusion = goal.conclusion then
+        some ⟨fun env hFacts => by
+          have hCandidateFacts : ∀ fact ∈ candidate.context, fact.Holds env := by
+            intro fact hMem
+            exact hFacts fact (by simpa [hContext] using hMem)
+          have hHolds := valid env hCandidateFacts
+          simpa [hConclusion] using hHolds⟩
+      else LawGoal.discharge goal rest
+    else LawGoal.discharge goal rest
+
 structure CheckedSite (incoming : List LawProp) where
   conclusions : List LawProp
   sound : ∀ env, (∀ fact ∈ incoming, fact.Holds env) →
@@ -419,7 +492,7 @@ def checkGoals (incoming goals : List LawProp) : Except String (CheckedSite inco
 private def implication (premises : List LawProp) (goal : LawProp) : LawProp :=
   premises.foldr LawProp.imp goal
 
-private def inlineGoals (locals : List Parameter) :
+def inlineGoals (locals : List Parameter) :
     Nat → List LawProp → List String → Except String (List LawProp × Bool)
   | _, _, [] => .ok ([], false)
   | 0, _, _ => .error "inline proof clause budget exhausted"
@@ -448,18 +521,29 @@ def checkInline (locals : List Parameter) (incoming : List LawProp)
       provePoint_sound incoming goal env (List.all_eq_true.mp accepted goal member) valid⟩
   else throw "unproved inline law"
 
+/-- Use the checked declaration, including companion proofs, while still
+    discharging all substituted premises in the caller's context. -/
+def CheckedLaw.applyAt (decl : CheckedLaw) (arguments : List Argument) (facts : List LawProp) :
+    Option (CheckedSite facts) := do
+  guard (decl.law.parameters.map Parameter.width == arguments.map Argument.width)
+  guard (arguments.all (fun arg => arg.expression.check facts))
+  let subst := substituteProp (argumentMap arguments)
+  if ok : decl.law.clauses.all (fun d => d.premises.all (fun p => provePoint facts (subst p))) then
+    return ⟨decl.law.clauses.map (fun d => subst d.conclusion), by
+      intro env valid conclusion member
+      obtain ⟨clause, hClause, rfl⟩ := List.mem_map.mp member
+      apply (substituteProp_holds _ _ _).mpr
+      apply decl.valid clause hClause
+      intro p hp
+      exact (substituteProp_holds _ _ _).mp (provePoint_sound _ _ env
+        (List.all_eq_true.mp (List.all_eq_true.mp ok clause hClause) p hp) valid)⟩
+  none
+
 def checkNamed (checked : CheckedSnapshot) (caller : String) (qualifier : Option String)
     (name : String) (arguments : List Argument) (incoming : List LawProp) :
     Except String (CheckedSite incoming) := do
   let declaration ← checked.checkLaw caller qualifier name
-  let law := declaration.law
-  if accepted : law.checkArguments arguments incoming = true then
-    let instantiate := fun clause : Declaration =>
-      substituteProp (argumentMap arguments) clause.conclusion
-    return ⟨law.clauses.map instantiate, by
-      intro env valid conclusion member
-      obtain ⟨clause, hClause, rfl⟩ := List.mem_map.mp member
-      exact law.checkArguments_sound arguments incoming env accepted valid clause hClause⟩
+  if let some site := declaration.applyAt arguments incoming then return site
   else throw s!"unproved premises or invalid arguments for law '{name}'"
 
 private def checksInline (facts : List LawProp) (text : String) : Bool :=

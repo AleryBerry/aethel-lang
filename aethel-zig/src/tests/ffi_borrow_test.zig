@@ -176,7 +176,7 @@ test "3. Option & Result case codegen and complete Int(0..=100) switch" {
     );
     defer std.testing.allocator.free(zig_src);
 
-    try std.testing.expect(std.mem.indexOf(u8, zig_src, "if (__opt_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_src, "if (o) |v| {") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "switch (r) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, ".Ok => |val| val,") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "0...49 =>") != null);

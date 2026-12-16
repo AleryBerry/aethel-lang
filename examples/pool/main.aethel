@@ -1,0 +1,42 @@
+import std/pool as pool
+
+type Position {
+  x: i32,
+  y: i32,
+}
+
+type Agent {
+  id: u32,
+  position: Position,
+  follows: Option(@Agent),
+}
+
+fn projected_x(position: Option(Position)) -> i32 {
+  case position {
+    Some(point) -> point.x
+    None -> 0
+  }
+}
+
+fn main() -> Result(u8, pool.PoolError) {
+  let agents_result: Result(Pool(Agent), pool.PoolError) = pool.with_capacity(2)
+  let mut agents: Pool(Agent) = agents_result?
+  let id = (agents |> pool.spawn(Agent { id: 1, position: Position { x: 3, y: 4 }, follows: None }))?
+  let other = (agents |> pool.spawn(Agent { id: 2, position: Position { x: 7, y: 8 }, follows: Some(id) }))?
+  let position = agents.position[other]
+  let x = agents.position.x[other]
+  let maybe_id: Option(@Agent) = Some(other)
+  let optional_x = agents.position.x[maybe_id]
+  let removed = agents |> pool.despawn(id)
+  let status = case x {
+    Some(value) -> case optional_x {
+      Some(optional_value) -> case removed {
+        Some(old_agent) -> if value == 7 && optional_value == 7 && old_agent.id == 1 && projected_x(position) == 7 && (agents |> pool.len()) == 1 && !(agents |> pool.contains(id)) { 0 } else { 3 }
+        None -> 5
+      }
+      None -> 6
+    }
+    None -> 4
+  }
+  Ok(status)
+}

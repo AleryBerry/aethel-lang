@@ -14,6 +14,7 @@ pub const modules = [_]StdModule{
     .{ .key = "std/str", .source = @embedFile("str.aethel") },
     .{ .key = "std/io", .source = @embedFile("io.aethel") },
     .{ .key = "std/vec", .source = @embedFile("vec.aethel") },
+    .{ .key = "std/pool", .source = @embedFile("pool.aethel") },
     .{ .key = "std/map", .source = @embedFile("map.aethel") },
     .{ .key = "std/set", .source = @embedFile("set.aethel") },
     .{ .key = "std/deque", .source = @embedFile("deque.aethel") },

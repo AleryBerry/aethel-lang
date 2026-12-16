@@ -581,3 +581,26 @@ test "19. div/rem/shift intervals and checked /? %? operators" {
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "std.math.minInt(i8)") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_src, "__lhs % __rhs") != null);
 }
+
+test "pool options pack only the immediate identity and preserve the outer lookup tag" {
+    const source = try compileToZig(
+        \\type Agent { follows: Option(@Agent) }
+        \\fn wrap(id: @Agent) -> Option(@Agent) { Some(id) }
+        \\fn empty() -> Option(@Agent) { None }
+        \\fn nested(link: Option(@Agent)) -> Option(Option(@Agent)) { Some(link) }
+        \\fn present(link: Option(@Agent)) -> bool {
+        \\  case link {
+        \\    Some(_) -> true
+        \\    None -> false
+        \\  }
+        \\}
+    );
+    defer std.testing.allocator.free(source);
+    for ([_][]const u8{
+        "follows: AethelPool.OptionalIdentity(Agent)",
+        "AethelPool.OptionalIdentity(Agent).some(id)",
+        "AethelPool.OptionalIdentity(Agent).none()",
+        "?AethelPool.OptionalIdentity(Agent)",
+        "(link).get() != null",
+    }) |fragment| try std.testing.expect(std.mem.indexOf(u8, source, fragment) != null);
+}

@@ -287,6 +287,15 @@ const Parser = struct {
                 break :blk Token{ .tag = .ident, .loc = at_tok.loc };
             };
             const name_span = Span.fromLoc(name_tok.loc);
+            // These names belonged to an abandoned entity-layout syntax.
+            // Keep `@` available for identity types, but reject the stale
+            // attributes instead of silently accepting annotations with no
+            // compiler meaning.
+            const attr_name = name_span.slice(self.source);
+            if (std.mem.eql(u8, attr_name, "entity") or std.mem.eql(u8, attr_name, "cold")) {
+                self.reportError(.invalid_attribute, Span.merge(Span.fromLoc(at_tok.loc), name_span),
+                    "obsolete attribute. Entity identity uses @Type in a type position, and cold-field layout is not a supported annotation");
+            }
             var end_span = name_span;
             var payload: ast.Attribute.Payload = .none;
 
@@ -1293,6 +1302,14 @@ const Parser = struct {
     fn parseBaseType(self: *Parser) std.mem.Allocator.Error!*const ast.TypeExpr {
         const tok = self.peek();
         switch (tok.tag) {
+            .at => {
+                _ = self.advance();
+                const target = try self.parseBaseType();
+                return try self.allocType(.{ .identity = .{
+                    .span = Span.merge(Span.fromLoc(tok.loc), target.getSpan()),
+                    .target = target,
+                } });
+            },
             .underscore => {
                 _ = self.advance();
                 return try self.allocType(.{ .inferred = Span.fromLoc(tok.loc) });

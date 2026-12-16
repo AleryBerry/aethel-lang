@@ -70,15 +70,16 @@ theorem step_satisfies_piecewise {p : Program} {x : Nat}
   have hrange : residue < p.modulus := Nat.mod_lt _ hmod
   have hlookup : p.branches[residue]? ≠ none := by
     intro hnone
-    have hidx : p.branches.length ≤ residue := by omega
-    rw [List.getElem?_eq_none hidx] at hnone
-    contradiction
+    rw [List.getElem?_eq_none_iff] at hnone
+    rw [hlen] at hnone
+    exact (Nat.not_le_of_gt (by simpa [residue] using hrange)) hnone
   obtain ⟨entry, hentry⟩ := Option.ne_none_iff_exists.mp hlookup
   have hentry : p.branches[residue]? = some entry := hentry.symm
   rcases entry with ⟨a, b⟩
   have hdecomp : x = p.modulus * quotient + residue := by
     dsimp [residue, quotient]
-    exact (Nat.mod_add_div x p.modulus).symm
+    have h := Nat.mod_add_div x p.modulus
+    omega
   refine ⟨residue, quotient, a, b, hdecomp, hrange, hentry, ?_⟩
   simp [step, residue, quotient, hentry]
 
@@ -115,6 +116,19 @@ theorem checkDomain_sound {p : Program} {limit fuel bound : Nat}
     by_cases hn' : n = bound + 1
     · subst n
       exact checkOne_sound h.1
+    · exact ih h.2 n hn (by omega)
+
+theorem checkDomain_piecewise_sound {p : Program} {limit fuel bound : Nat}
+    (hwf : p.WellFormed) (h : checkDomain p limit fuel bound = true) :
+    ∀ n, 0 < n → n ≤ bound → PiecewiseRuns p limit n := by
+  induction bound with
+  | zero => intro n hn hbound; omega
+  | succ bound ih =>
+    intro n hn hbound
+    simp only [checkDomain, Bool.and_eq_true] at h
+    by_cases hn' : n = bound + 1
+    · subst n
+      exact checkOne_piecewise_sound hwf h.1
     · exact ih h.2 n hn (by omega)
 
 /-- A successful finite-domain check is a proof that every input in the

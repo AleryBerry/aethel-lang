@@ -15,6 +15,13 @@ theorem ternary_table_is_well_formed : ternaryDescent.WellFormed := by
 #guard checkOne ternaryDescent 20 8 20
 #guard checkDomain ternaryDescent 20 8 20
 #guard (certifyModular ternaryDescent 20 8 20).isSome
+example : PiecewiseTransition ternaryDescent 20 (step ternaryDescent 20) := by
+  exact step_satisfies_piecewise ternary_table_is_well_formed
+
+theorem ternary_checker_refines_piecewise_run :
+    ∀ n, 0 < n → n ≤ 20 → PiecewiseRuns ternaryDescent 20 n := by
+  apply checkDomain_piecewise_sound (fuel := 8) ternary_table_is_well_formed
+  decide
 
 theorem ternary_certificate_proves_all_inputs_through_twenty :
     ∀ n, 0 < n → n ≤ 20 → Runs ternaryDescent 20 n := by

@@ -33,6 +33,8 @@ import Aethel.Entities.PoolByteRefinement
 import Aethel.Native.CollectionTrace
 import Aethel.Native.FixedKernel
 import Aethel.Native.FixedRuntimeArm
+import Aethel.Laws.TypedValuesABI
+import Aethel.Tests.TypedValuesABITests
 
 #print axioms Aethel.Native.FixedRuntimeArm.check_sound
 #print axioms Aethel.CollectionTrace.admitted_collectionTrace
@@ -1587,6 +1589,9 @@ import Aethel.Native.FixedRuntimeArm
 #print axioms Aethel.DomainVerify.certifyModular_sound
 #print axioms Aethel.ModularDescent.checkOne_sound
 #print axioms Aethel.ModularDescent.checkDomain_sound
+#print axioms Aethel.ModularDescent.step_satisfies_piecewise
+#print axioms Aethel.ModularDescent.checkOne_piecewise_sound
+#print axioms Aethel.ModularDescent.checkDomain_piecewise_sound
 #print axioms Aethel.DomainVerify.checkIntervalDomain_sound
 #print axioms Aethel.DomainVerify.falsifyFlow_sound
 #print axioms Aethel.LawAutoProver.evalInterval_sound
@@ -1622,3 +1627,8 @@ import Aethel.Native.FixedRuntimeArm
 #print axioms Aethel.Laws.TypedValues.projectArray?_out_of_bounds
 #print axioms Aethel.Laws.TypedValues.projectSlice?_out_of_bounds
 #print axioms Aethel.Laws.TypedValues.sampleValue_valid
+#print axioms Aethel.Laws.TypedValuesABI.decodeLE_encodeLE
+#print axioms Aethel.Laws.TypedValuesABI.decodeInteger_rejects_padding
+#print axioms Aethel.Laws.TypedValuesABITests.u128_encoding_round_trip
+#print axioms Aethel.Laws.TypedValuesABITests.i256_encoding_round_trip
+#print axioms Aethel.Laws.TypedValuesABITests.nested_round_trip

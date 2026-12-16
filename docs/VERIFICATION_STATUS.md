@@ -29,6 +29,7 @@ The Lean library contains executable checkers and independent mathematical speci
 - **Machine safety.** The byte resource kernel checks ownership and views against an independent step relation. Accepted traces preserve live references, valid owners, and compatible views. Writes frame unrelated locations.
 - **Language and laws.** Pure expressions, structured operations, selected loops, scoped views, returned origins, and ownership transfers have soundness or execution results for their respective fragments. Law checking includes symbolic and finite checks with explicit coverage limits. The standalone natural-number model in `Aethel.PointLaws` proves that accepted inline assertions and named law applications hold on the executed path and erase without changing the result. It checks application premises in the caller’s context. The scalar model proves that the symbolic interpretation of unsigned saturation, checked addition, and comparisons agrees with fixed-width evaluation for 8, 16, and 32 bits. Production source, imports, and MIR are outside this model.
 - **Recursive logical values.** `Aethel.Laws.TypedValues` defines an independent `HasType` judgment for raw booleans, bounded integers, strict-float encodings, heterogeneous records, options, results, arrays, and slices. The fuel-bounded `validateFuel` checker is sound with respect to that judgment. Successful record, array, and slice projections are in bounds and preserve the declared field or element type. This model is not connected to production source elaboration or memory representation.
+- **Typed-value byte codec.** `Aethel.Laws.TypedValuesABI` encodes booleans, bounded integers, heterogeneous records, options, and results as recursively concatenated bytes, with integer payloads in little-endian order and zero padding above non-byte-aligned widths. The named regressions cover 128-bit unsigned and 256-bit signed integer round trips, seven-bit padding rejection, and nested records/options. These are codec component checks: strict floats, arrays, slices, physical layout, a platform ABI, and machine-code correspondence are not covered.
 - **Strict floating-point operations.** `Aethel.StrictFloat` specifies arithmetic over Lean's binary32/binary64 models using raw IEEE encodings, with one rounding per operation. Point-flow `floatBin` evaluates through this model, and its environment width invariant is preserved. The proof MIR Zig emitter rejects these operations; native lowering and correspondence are not established by this change.
 - **Foreign calls.** The Rust bridge models slice permissions, call-scoped borrowing, and restoration under declared contracts. The Rust function body must satisfy its contract.
 
@@ -66,11 +67,15 @@ working arithmetic uses the separate finite descent certificate.
 
 `ModularDescent` adds a separate executable checker for arbitrary positive
 moduli. A complete table maps each residue to an affine function of the
-quotient. The checker verifies every positive input through a finite bound,
-and `checkOne_sound` / `checkDomain_sound` connect successful checks to the
-table-driven run semantics; malformed tables are rejected by certification.
-This is finite exhaustive verification rather than a symbolic affine
-partition, and it is not yet recognized from source Flow. The existing
+quotient. `PiecewiseTransition` specifies a transition declaratively by its
+quotient, residue, and selected table row, without referring to the executable
+`step` or checker. `step_satisfies_piecewise` proves table lookup refines that
+specification for well-formed programs, and `checkOne_piecewise_sound` proves
+the checker establishes a run in the declarative semantics. The checker
+verifies every positive input through a finite bound; malformed tables are
+rejected by certification. This is finite exhaustive verification rather
+than a symbolic affine partition, and it is not yet recognized from source
+Flow. The existing
 parity/affine Flow recognizer no longer has a hard-coded 32-bit input-width
 cap; its finite fuel and arithmetic-bound checks still determine whether a
 certificate is found.

@@ -611,6 +611,10 @@ structure TypedSignature where
   name : String
   parameters : List TypedParameter
   result : Ty
+  /-- The executable body is retained verbatim after source tokenization. -/
+  body : List String := []
+  /-- Source law clauses attached to the function, when present. -/
+  laws : List String := []
   deriving BEq, Repr
 
 inductive TypedDeclaration where
@@ -710,8 +714,11 @@ private def parseTypedDeclarationsAux : Nat → List TypedRecordDecl → List Ty
     List String → Except String (List TypedDeclaration)
   | 0, _, _, _ => .error "source declaration scan exceeds parser budget"
   | _, _, declarations, [] => .ok declarations.reverse
-  | fuel + 1, records, declarations, "pub" :: rest =>
-    parseTypedDeclarationsAux fuel records declarations rest
+  | fuel + 1, records, declarations, "pub" :: ("fn" :: rest) =>
+    parseTypedDeclarationsAux fuel records declarations ("fn" :: rest)
+  | fuel + 1, records, declarations, "pub" :: ("type" :: rest) =>
+    parseTypedDeclarationsAux fuel records declarations ("type" :: rest)
+  | _, _, _, "pub" :: _ => .error "'pub' must directly precede a supported type or function declaration"
   | fuel + 1, records, declarations, "type" :: name :: "{" :: rest => do
     unless isParameterName name do throw "invalid record type name"
     if records.any (·.name == name) then throw s!"duplicate record type '{name}'"
@@ -735,15 +742,20 @@ private def parseTypedDeclarationsAux : Nat → List TypedRecordDecl → List Ty
       throw s!"duplicate parameter in function '{name}'"
     let "->" :: resultTokens := afterParams | throw s!"expected result type for function '{name}'"
     let (resultType, afterResult) ← parseTypedType records (resultTokens.length + 1) resultTokens
-    let "{" :: body := afterResult | throw s!"expected body for function '{name}'"
-    let some (_, tail) := takeTypedBraceBlock (body.length + 1) 0 body |
+    let (laws, beforeBody) ← match afterResult with
+      | "law" :: "{" :: lawBody => do
+        let some (inside, tail) := takeTypedBraceBlock (lawBody.length + 1) 0 lawBody |
+          throw s!"unterminated law block for function '{name}'"
+        pure (inside, tail)
+      | _ => pure ([], afterResult)
+    let "{" :: bodyTokens := beforeBody | throw s!"expected body for function '{name}'"
+    let some (body, tail) := takeTypedBraceBlock (bodyTokens.length + 1) 0 bodyTokens |
       throw s!"unterminated body for function '{name}'"
-    let signature : TypedSignature := ⟨name, parameters, resultType⟩
+    let signature : TypedSignature := ⟨name, parameters, resultType, body, laws⟩
     parseTypedDeclarationsAux fuel records (.function signature :: declarations) tail
   | _, _, _, "type" :: _ => .error "unsupported or malformed source type declaration"
   | _, _, _, "fn" :: _ => .error "unsupported or malformed source function declaration"
-  | fuel + 1, records, declarations, _ :: rest =>
-    parseTypedDeclarationsAux fuel records declarations rest
+  | _, _, _, token :: _ => .error s!"unsupported top-level typed declaration near '{token}'"
 
 /-- Read record and function type declarations from an actual source module.
     Named record types must be declared before use; recursive/forward record
@@ -761,7 +773,7 @@ private def parsesTypedFixture (source : String) : Bool :=
         ("maybe", .option (.result (.strictFloat .f32) (.integer (.signed ⟨129, by decide, by decide⟩))))]⟩,
       .function ⟨"decode", [⟨"input", .result (.option (.record [.integer (.unsigned ⟨257, by decide, by decide⟩)]))
         (.strictFloat .f64)⟩], .option (.result (.record [.integer (.unsigned ⟨257, by decide, by decide⟩)])
-        (.strictFloat .f32))⟩]
+        (.strictFloat .f32)), ["input"], []⟩]
   | .error _ => false
 
 #guard parsesTypedFixture "type Inner { code: u257, } type Envelope { inner: Inner, maybe: Option(Result(f32, i129)), } fn decode(input: Result(Option(Inner), f64)) -> Option(Result(Inner, f32)) { input }"
@@ -786,5 +798,7 @@ private def rejectsTypedFixture (source : String) : Bool :=
 #guard rejectsTypedFixture "fn bad(value: Vec(u8)) -> u8 { 0 }"
 #guard rejectsTypedFixture "type Missing { field: Later, } type Later { value: u8, }"
 #guard rejectsTypedFixture "type Bad { , field: u8, }"
+#guard rejectsTypedFixture "struct Bad { field: u8 } fn id(x: u8) -> u8 { x }"
+#guard rejectsTypedFixture "pub unsupported_item"
 
 end Aethel.PointPackage

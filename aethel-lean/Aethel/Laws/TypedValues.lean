@@ -16,6 +16,25 @@ inductive Ty where
   | slice (element : Ty)
   deriving BEq, Repr
 
+def Ty.depth : Ty → Nat
+  | .bool | .integer _ | .strictFloat _ => 1
+  | .record fields => fields.foldl (fun depth field => max depth (field.depth + 1)) 0
+  | .option element | .array element | .slice element => element.depth + 1
+  | .result success failure => max success.depth failure.depth + 1
+
+mutual
+  def Ty.containsStrictFloat : Ty → Bool
+    | .strictFloat _ => true
+    | .record fields => containsStrictFloatList fields
+    | .option element | .array element | .slice element => element.containsStrictFloat
+    | .result success failure => success.containsStrictFloat || failure.containsStrictFloat
+    | .bool | .integer _ => false
+
+  def containsStrictFloatList : List Ty → Bool
+    | [] => false
+    | element :: rest => element.containsStrictFloat || containsStrictFloatList rest
+end
+
 /-- An untyped input shape. Validation assigns its recursive language type. -/
 inductive RawValue where
   | bool (value : Bool)

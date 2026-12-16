@@ -20,6 +20,7 @@ import Aethel.Laws.PointLaws
 import Aethel.Laws.PointScalars
 import Aethel.Laws.PointPackage
 import Aethel.Laws.PointDeclarations
+import Aethel.Laws.TypedExpression
 import Aethel.Laws.PointFlow
 import Aethel.Laws.PointCollections
 import Aethel.Laws.PointPermutation
@@ -96,3 +97,4 @@ import Aethel.RustInterop.RustInteropPerf
 import Aethel.Core.SequentialGate
 import Aethel.Laws.TypedValues
 import Aethel.Tests.TypedValuesTests
+import Aethel.Tests.TypedExpressionTests

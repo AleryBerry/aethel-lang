@@ -30,6 +30,7 @@ import Aethel.Layout.RecordInvariant
 import Aethel.Laws.LawPackage
 import Aethel.Laws.PointPackage
 import Aethel.Laws.PointSource
+import Aethel.Laws.TypedExpression
 import Aethel.Laws.PointMIR
 import Aethel.Laws.PointRecordSource
 import Aethel.Source.SourceLaws
@@ -61,6 +62,7 @@ private def usage :=
   "  | --law-package <entry.aethel> | --source-law <file.aethel> <laws.aethel> | --packed-mir <file.json>\n" ++
   "  | --packed-source <file.aethel> | --emit-packed-mir <file.aethel>\n" ++
   "  | --check-native <file.aethel> <file.mir> <executable> [--model <file.json>]\n" ++
+  "  | --verify-typed-proof-source <proof-package.json>\n" ++
   "  | --packed-source-mir <file.aethel> <file.json>\n" ++
   "  | --source-chain <producer.aethel> <template.aethel> | --mixed-source <file.aethel> | --mixed-source-mir <file.aethel> <file.json>]"
 
@@ -546,6 +548,24 @@ def main (args : List String) : IO UInt32 := do
       match result with
       | .ok name =>
         IO.println s!"[PROVED] Proof source verified: {name}"
+        return 0
+      | .error message =>
+        IO.eprintln message
+        return 1
+    catch err =>
+      IO.eprintln s!"Failed to read '{path}': {err}"
+      return 1
+  | ["--verify-typed-proof-source", path] =>
+    try
+      let text ← IO.FS.readFile path
+      let result : Except String Nat := do
+        let snapshot ← Aethel.PointPackage.decode text
+        let functions ← Aethel.PointPackage.CheckedSnapshot.admitTypedEntry snapshot
+        if functions.isEmpty then throw "typed proof package contains no function bodies"
+        return functions.length
+      match result with
+      | .ok count =>
+        IO.println s!"[PROVED] Typed proof source verified ({count} function(s))"
         return 0
       | .error message =>
         IO.eprintln message

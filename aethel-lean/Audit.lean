@@ -1630,6 +1630,8 @@ import Aethel.Tests.TypedValuesABITests
 #print axioms Aethel.Laws.TypedValues.projectArray?_out_of_bounds
 #print axioms Aethel.Laws.TypedValues.projectSlice?_out_of_bounds
 #print axioms Aethel.Laws.TypedValues.sampleValue_valid
+#print axioms Aethel.Laws.TypedExpression.Expr.eval_total
+#print axioms Aethel.Laws.TypedExpression.AdmittedFunction.law_holds
 #print axioms Aethel.Laws.TypedValuesABI.decodeLE_encodeLE
 #print axioms Aethel.Laws.TypedValuesABI.decodeInteger_rejects_padding
 #print axioms Aethel.Laws.TypedValuesABITests.u128_encoding_round_trip

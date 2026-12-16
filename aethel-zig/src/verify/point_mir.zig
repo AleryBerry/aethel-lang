@@ -17,6 +17,12 @@ const Helper = struct {
 };
 const Operand = struct { value: Json, bounds: []const Json = &.{} };
 const Pred = struct { prop: Json, bounds: []const Json = &.{} };
+const FloatParts = struct { tag: []const u8, lhs: Json, rhs: Json };
+
+fn isFloatRawOperand(value: *const ast.Expr) bool {
+    return value.* == .ident or value.* == .field or value.* == .int_lit;
+}
+
 const VerifiedSig = struct {
     name: []const u8,
     param_bits: []const usize,
@@ -146,11 +152,15 @@ const Emitter = struct {
 
     fn registerHelper(self: Emitter, decl: ast.Decl.Kind) Error!Helper {
         const f = decl.fn_decl;
-        const width = try bits(f.ret orelse return error.UnsupportedProofSource);
+        const result_ty = f.ret orelse return error.UnsupportedProofSource;
+        if (isFloatType(result_ty)) return error.UnsupportedProofSource;
+        const width = try bits(result_ty);
         if (f.decreases != null) return error.UnsupportedProofSource;
         const params = try self.allocator.alloc(Local, f.params.len);
         for (f.params, params, 0..) |param, *local, i| {
-            const param_width = try bits(param.ty orelse return error.UnsupportedProofSource);
+            const param_ty = param.ty orelse return error.UnsupportedProofSource;
+            if (isFloatType(param_ty)) return error.UnsupportedProofSource;
+            const param_width = try bits(param_ty);
             if (param_width != width or self.find(params[0..i], param.name) != null)
                 return error.UnsupportedProofSource;
             local.* = .{ .name = self.text(param.name), .bits = param_width, .slot = i, .mutable = false };
@@ -303,6 +313,92 @@ const Emitter = struct {
             .binary => |bin| self.inferFloat(locals, bin.left) or self.inferFloat(locals, bin.right),
             else => false,
         };
+    }
+
+    fn floatMask(self: Emitter, width: usize, mask: usize, value: Json) Error!Json {
+        return self.node("bitAnd", &.{ try self.node("wrap", &.{ num(width), value }), try self.node("constant", &.{try self.natural(mask)}) });
+    }
+
+    fn floatHasBits(self: Emitter, width: usize, mask: usize, value: Json) Error!Json {
+        return self.node("ne", &.{ try self.floatMask(width, mask, value), try self.node("constant", &.{num(0)}) });
+    }
+
+    fn floatIsNan(self: Emitter, width: usize, value: Json) Error!Json {
+        const exponent_mask: usize = if (width == 32) 0x7f800000 else 0x7ff0000000000000;
+        const fraction_mask: usize = if (width == 32) 0x007fffff else 0x000fffffffffffff;
+        const exponent = try self.node("eq", &.{
+            try self.floatMask(width, exponent_mask, value),
+            try self.node("constant", &.{try self.natural(exponent_mask)}),
+        });
+        return self.node("and", &.{ exponent, try self.floatHasBits(width, fraction_mask, value) });
+    }
+
+    fn floatIsZero(self: Emitter, width: usize, value: Json) Error!Json {
+        const magnitude_mask: usize = if (width == 32) 0x7fffffff else 0x7fffffffffffffff;
+        return self.node("eq", &.{ try self.floatMask(width, magnitude_mask, value), try self.node("constant", &.{num(0)}) });
+    }
+
+    fn floatLess(self: Emitter, width: usize, lhs: Json, rhs: Json) Error!Json {
+        const sign_mask: usize = if (width == 32) 0x80000000 else 0x8000000000000000;
+        const lhs_neg = try self.floatHasBits(width, sign_mask, lhs);
+        const rhs_neg = try self.floatHasBits(width, sign_mask, rhs);
+        const both_zero = try self.node("and", &.{ try self.floatIsZero(width, lhs), try self.floatIsZero(width, rhs) });
+        const ordered = try self.node("and", &.{ try self.node("not", &.{try self.floatIsNan(width, lhs)}), try self.node("not", &.{try self.floatIsNan(width, rhs)}) });
+        const opposite = try self.node("and", &.{ lhs_neg, try self.node("not", &.{rhs_neg}) });
+        const negatives = try self.node("and", &.{
+            try self.node("and", &.{ lhs_neg, rhs_neg }),
+            try self.node("lt", &.{ try self.node("wrap", &.{ num(width), rhs }), try self.node("wrap", &.{ num(width), lhs }) }),
+        });
+        const positives = try self.node("and", &.{
+            try self.node("and", &.{ try self.node("not", &.{lhs_neg}), try self.node("not", &.{rhs_neg}) }),
+            try self.node("lt", &.{ try self.node("wrap", &.{ num(width), lhs }), try self.node("wrap", &.{ num(width), rhs }) }),
+        });
+        const signs_ordered = try self.node("or", &.{ opposite, try self.node("or", &.{ negatives, positives }) });
+        return self.node("and", &.{ ordered, try self.node("and", &.{ try self.node("not", &.{both_zero}), signs_ordered }) });
+    }
+
+    fn floatCompare(self: Emitter, width: usize, op: ast.BinaryOp, lhs: Json, rhs: Json) Error!Json {
+        const not_nan = try self.node("and", &.{ try self.node("not", &.{try self.floatIsNan(width, lhs)}), try self.node("not", &.{try self.floatIsNan(width, rhs)}) });
+        const raw_equal = try self.node("eq", &.{ try self.node("wrap", &.{ num(width), lhs }), try self.node("wrap", &.{ num(width), rhs }) });
+        const both_zero = try self.node("and", &.{ try self.floatIsZero(width, lhs), try self.floatIsZero(width, rhs) });
+        const equal = try self.node("or", &.{ raw_equal, both_zero });
+        const is_equal = try self.node("and", &.{ not_nan, equal });
+        return switch (op) {
+            .eq => is_equal,
+            .ne => self.node("not", &.{is_equal}),
+            .lt => self.floatLess(width, lhs, rhs),
+            .le => self.node("or", &.{ is_equal, try self.floatLess(width, lhs, rhs) }),
+            .gt => self.floatLess(width, rhs, lhs),
+            .ge => self.node("or", &.{ is_equal, try self.floatLess(width, rhs, lhs) }),
+            else => error.UnsupportedProofSource,
+        };
+    }
+
+    fn floatBinParts(self: Emitter, locals: []const Local, width: usize, e: *const ast.Expr) Error!?FloatParts {
+        if (width != 32 and width != 64 or e.* != .binary) return null;
+        const bin = e.binary;
+        if (!self.inferFloat(locals, e) or
+            !isFloatRawOperand(bin.left) or !isFloatRawOperand(bin.right)) return null;
+        const tag: []const u8 = switch (bin.op) {
+            .add => "fadd",
+            .sub => "fsub",
+            .mul => "fmul",
+            .div => "fdiv",
+            else => return null,
+        };
+        const lhs = try self.operand(locals, width, bin.left);
+        const rhs = try self.operand(locals, width, bin.right);
+        return .{ .tag = tag, .lhs = lhs.value, .rhs = rhs.value };
+    }
+
+    fn floatBinFlow(self: Emitter, locals: []const Local, width: usize, slot: usize, e: *const ast.Expr, next: Json) Error!?Json {
+        const parts = try self.floatBinParts(locals, width, e) orelse return null;
+        return try self.node(parts.tag, &.{
+            num(slot), num(width),
+            try self.node("floatBits", &.{ num(width), parts.lhs }),
+            try self.node("floatBits", &.{ num(width), parts.rhs }),
+            next,
+        });
     }
 
     fn infer(self: Emitter, locals: []const Local, e: *const ast.Expr) Error!?usize {
@@ -519,12 +615,14 @@ const Emitter = struct {
                 },
                 .eq, .ne, .lt, .le, .gt, .ge => {
                     const width = (try self.infer(locals, bin.left)) orelse (try self.infer(locals, bin.right)) orelse 32;
+                    const is_float = self.inferFloat(locals, bin.left) or self.inferFloat(locals, bin.right);
+                    if (is_float and (!isFloatRawOperand(bin.left) or !isFloatRawOperand(bin.right))) return error.UnsupportedProofSource;
                     const l = try self.operand(locals, width, bin.left);
                     const r = try self.operand(locals, width, bin.right);
                     var bounds: std.ArrayList(Json) = .empty;
                     try bounds.appendSlice(self.allocator, l.bounds);
                     try bounds.appendSlice(self.allocator, r.bounds);
-                    const p = switch (bin.op) {
+                    const p = if (is_float) try self.floatCompare(width, bin.op, l.value, r.value) else switch (bin.op) {
                         .eq => try self.node("eq", &.{ l.value, r.value }),
                         .ne => try self.node("ne", &.{ l.value, r.value }),
                         .lt => try self.node("lt", &.{ l.value, r.value }),
@@ -700,6 +798,9 @@ const Emitter = struct {
                 if (t.* == .if_expr) {
                     return self.ifExpr(locals, next_slot, result, t.if_expr, &.{}, null);
                 }
+                if (try self.floatBinFlow(locals, result, next_slot, t, try self.node("return", &.{try self.node("local", &.{num(next_slot)})}))) |flow| {
+                    return .{ .flow = flow, .locals = locals, .next_slot = next_slot + 1 };
+                }
                 const lifted = try self.operandLifted(locals, result, next_slot, t);
                 return .{
                     .flow = try self.wrapPrefix(lifted.prefix, try self.withBounds(lifted.op, try self.node("return", &.{lifted.op.value}))),
@@ -713,7 +814,11 @@ const Emitter = struct {
         switch (statements[0]) {
             .return_stmt => |ret| {
                 if (rest.len != 0 or tail != null) return error.UnsupportedProofSource;
-                const lifted = try self.operandLifted(locals, result, next_slot, ret.value orelse return error.UnsupportedProofSource);
+                const value = ret.value orelse return error.UnsupportedProofSource;
+                if (try self.floatBinFlow(locals, result, next_slot, value, try self.node("return", &.{try self.node("local", &.{num(next_slot)})}))) |flow| {
+                    return .{ .flow = flow, .locals = locals, .next_slot = next_slot + 1 };
+                }
+                const lifted = try self.operandLifted(locals, result, next_slot, value);
                 return .{
                     .flow = try self.wrapPrefix(lifted.prefix, try self.withBounds(lifted.op, try self.node("return", &.{lifted.op.value}))),
                     .locals = locals,
@@ -859,6 +964,21 @@ const Emitter = struct {
                 }
                 const width = if (let.ty) |ty| try bits(ty) else (try self.infer(locals, let.value)) orelse 32;
                 const is_float = if (let.ty) |ty| isFloatType(ty) else self.inferFloat(locals, let.value);
+                if (is_float) {
+                    if (try self.floatBinParts(locals, width, let.value)) |parts| {
+                        const next_locals = try self.allocator.alloc(Local, locals.len + 1);
+                        @memcpy(next_locals[0..locals.len], locals);
+                        next_locals[locals.len] = .{ .name = self.text(name), .bits = width, .slot = next_slot, .entry_slot = next_slot, .mutable = let.mutable, .is_float = true };
+                        const after = try self.block(next_locals, next_slot + 1, result, rest, tail);
+                        const flow = try self.node(parts.tag, &.{
+                            num(next_slot), num(width),
+                            try self.node("floatBits", &.{ num(width), parts.lhs }),
+                            try self.node("floatBits", &.{ num(width), parts.rhs }),
+                            after.flow,
+                        });
+                        return .{ .flow = flow, .locals = after.locals, .next_slot = after.next_slot };
+                    }
+                }
                 const lifted = try self.operandLifted(locals, width, next_slot, let.value);
                 const direct_cast = let.value.* == .cast;
                 const slot = if (direct_cast) lifted.next_slot - 1 else lifted.next_slot;
@@ -1242,11 +1362,12 @@ test "point_mir emits as casts, unmeasured while loops, and f32/f64 ops" {
     try std.testing.expect(std.mem.indexOf(u8, library_mir, "[\"castWidth\",1,32,false,64,false,[\"local\",0],[\"return\",[\"local\",1]]]") != null);
 
     const src_float =
-        \\fn add_f64(a: f64, b: f64) -> f64 {
-        \\  let c: f32 = 1.5;
-        \\  let d = c as f64;
-        \\  a + b + d
-        \\}
+        \\fn add_f32(a: f32, b: f32) -> f32 { let c: f32 = a + b; c }
+        \\fn div_f64(a: f64, b: f64) -> f64 { a / b }
+        \\fn equal_f32(a: f32, b: f32) -> u8 { if a == b { 1 } else { 0 } }
+        \\fn equal_zero_f32(a: f32) -> u8 { if a == 0 { 1 } else { 0 } }
+        \\fn less_f64(a: f64, b: f64) -> u8 { if a < b { 1 } else { 0 } }
+        \\fn main() -> u8 { 0 }
     ;
     const fslices = [_]loader.SourceSlice{.{
         .module_id = 0,
@@ -1265,6 +1386,13 @@ test "point_mir emits as casts, unmeasured while loops, and f32/f64 ops" {
     };
     const mir_float = try encode(allocator, &floaded);
     try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"fadd\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"floatConst\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"fdiv\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"floatBits\",32") != null);
     try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"floatBits\",64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"bitAnd\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "2147483647") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "9218868437227405312") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "4503599627370495") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "9223372036854775807") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "9223372036854775808") != null);
 }

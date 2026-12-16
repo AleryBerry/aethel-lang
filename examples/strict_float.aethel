@@ -1,0 +1,22 @@
+fn add_f32(a: f32, b: f32) -> f32 {
+  let c: f32 = a + b;
+  c
+}
+
+fn div_f64(a: f64, b: f64) -> f64 {
+  a / b
+}
+
+fn equal_f32(a: f32, b: f32) -> u8 {
+  if a == b { 1 } else { 0 }
+}
+
+fn equal_zero_f32(a: f32) -> u8 {
+  if a == 0 { 1 } else { 0 }
+}
+
+fn less_f64(a: f64, b: f64) -> u8 {
+  if a < b { 1 } else { 0 }
+}
+
+fn main() -> u8 { 0 }

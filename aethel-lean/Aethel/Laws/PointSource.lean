@@ -248,6 +248,22 @@ private partial def operandLifted (helpers : List Helper) (sigs : List VerifiedS
   let val ← operand helpers locals width tokens
   return (val, nextSlot, id)
 
+private def floatBinParts? (params : List Parameter) (width : Width) (tokens : List String) :
+    Except String (Option (Aethel.StrictFloat.Kind × Aethel.StrictFloat.BinOp × LawExpr × LawExpr)) := do
+  let .float kind := width | return none
+  let (lhsTokens, op, rhsTokens) ← match tokens with
+    | [lhs, op, rhs] => pure ([lhs], op, [rhs])
+    | _ => return none
+  let op ← match op with
+    | "+" => pure Aethel.StrictFloat.BinOp.add
+    | "-" => pure Aethel.StrictFloat.BinOp.sub
+    | "*" => pure Aethel.StrictFloat.BinOp.mul
+    | "/" => pure Aethel.StrictFloat.BinOp.div
+    | _ => return none
+  let lhs ← parseScalar params width lhsTokens
+  let rhs ← parseScalar params width rhsTokens
+  return some (kind, op, lhs.symbolic, rhs.symbolic)
+
 private def inferredWidth (helpers : List Helper) (sigs : List VerifiedSig) (locals : List Parameter)
     (expression : List String) : Except String Width :=
   if let some (_, dstTy) := splitAsCast? expression then
@@ -568,12 +584,20 @@ mutual
           let width ← match annotation with
             | some width => pure width
             | none => inferredWidth helpers sigs params expression
-          let (value, slotAfterCall, prefixFn) ← operandLifted helpers sigs selfArity params width nextSlot expression
-          let slot := slotAfterCall
-          let nextLocals := locals ++ [⟨name, width, slot, slot, mutable, none⟩]
-          let (restFlow, finalLocals, finalSlot) ←
-            parseBlock package caller result records helpers sigs selfArity fuel nextLocals (slotAfterCall + 1) tail
-          return (prefixFn (withObligations value.obligations (.bind slot value.symbolic restFlow)), finalLocals, finalSlot)
+          match ← floatBinParts? params width expression with
+          | some (kind, op, lhs, rhs) =>
+            let slot := nextSlot
+            let nextLocals := locals ++ [⟨name, width, slot, slot, mutable, none⟩]
+            let (restFlow, finalLocals, finalSlot) ←
+              parseBlock package caller result records helpers sigs selfArity fuel nextLocals (slot + 1) tail
+            return (.floatBin slot kind op lhs rhs restFlow, finalLocals, finalSlot)
+          | none =>
+            let (value, slotAfterCall, prefixFn) ← operandLifted helpers sigs selfArity params width nextSlot expression
+            let slot := slotAfterCall
+            let nextLocals := locals ++ [⟨name, width, slot, slot, mutable, none⟩]
+            let (restFlow, finalLocals, finalSlot) ←
+              parseBlock package caller result records helpers sigs selfArity fuel nextLocals (slotAfterCall + 1) tail
+            return (prefixFn (withObligations value.obligations (.bind slot value.symbolic restFlow)), finalLocals, finalSlot)
     | fuel + 1, locals, nextSlot, "assert" :: "{" :: rest => do
       let some (clauses, tail) := findBraceBlock (rest.length + 1) 0 rest |
         throw "unterminated assertion"
@@ -637,8 +661,13 @@ mutual
     | _ + 1, locals, nextSlot, body => do
       let expression := if body.head? == some "return" then body.drop 1 else body
       let expression := if expression.getLast? == some ";" then expression.dropLast else expression
-      let (value, _, prefixFn) ← operandLifted helpers sigs selfArity (toParseParameters locals nextSlot) result nextSlot expression
-      return (prefixFn (withObligations value.obligations (.ret value.symbolic)), locals, nextSlot)
+      let params := toParseParameters locals nextSlot
+      match ← floatBinParts? params result expression with
+      | some (kind, op, lhs, rhs) =>
+        return (.floatBin nextSlot kind op lhs rhs (.ret (.var nextSlot)), locals, nextSlot + 1)
+      | none =>
+        let (value, _, prefixFn) ← operandLifted helpers sigs selfArity params result nextSlot expression
+        return (prefixFn (withObligations value.obligations (.ret value.symbolic)), locals, nextSlot)
 end
 
 private def parseFnContracts (params : List Parameter) (result : Width) :
@@ -716,6 +745,7 @@ private def elaborateModuleAux (package : CheckedSnapshot) (entry : String) (rec
       return (⟨name, parameters, result, flow⟩, vfns)
     else
       let isSimpleHelper := decTokens?.isNone && lawTokens?.isNone &&
+        parameters.all (fun p => !p.width.isFloat) &&
         parameters.all (fun p => p.width == result) &&
         !(helpers.any (·.name == name)) && !(vfns.any (·.name == name))
       let simpleExpr := if content.head? == some "return" then content.drop 1 else content
@@ -1171,6 +1201,8 @@ private def affineResidueQuotientLoopSource (workType row : String) : String :=
    fn main() -> u8 { let y = descend(255); assert { always y == 0 } 0 }"
 
 #guard !admitsSingleModule "fn narrow(n: u16) -> u8 { n as u8 }"
+#guard admitsSingleModule "fn sum32(a: f32, b: f32) -> f32 { let c: f32 = a + b; c } fn sum64(a: f64, b: f64) -> f64 { a / b } fn main() -> u8 { 0 }"
+#guard admitsSingleModule "fn equal32(a: f32, b: f32) -> u8 { if a == b { 1 } else { 0 } } fn main() -> u8 { 0 }"
 #guard admitsSingleModule "fn narrow(n: u16) -> u8 law { when n < 256 always result == 0 } { let x = n as u8; 0 }"
 #guard admitsSingleModule "fn id(n: u8) -> u8 law { always result == n } { n }"
 #guard !admitsSingleModule "fn id(n: u8) -> u8 law { always result == 0 } { n }"

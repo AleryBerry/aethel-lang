@@ -16,6 +16,8 @@ def parseWidth : String → Except String Width
   | "u16" => .ok .u16
   | "u32" => .ok .u32
   | "u64" => .ok .u64
+  | "f32" => .ok .f32
+  | "f64" => .ok .f64
   | ty => match IntegerType.parse? ty with
       | some kind => .ok (.integer kind)
       | none => .error s!"unsupported law parameter type '{ty}'"
@@ -257,6 +259,51 @@ private def splitTopComparison (fuel depth : Nat) :
       | 0 => none
       | f + 1 => (splitTopComparison f depth rest).map fun (l, op, r) => (tok :: l, op, r)
 
+private def floatBits (width : Width) (value : LawExpr) : LawExpr :=
+  .wrap width.bits value
+
+private def floatMask (width : Width) (mask : Nat) (value : LawExpr) : LawExpr :=
+  .bitAnd (floatBits width value) (.const mask)
+
+private def floatHasBits (width : Width) (mask : Nat) (value : LawExpr) : LawProp :=
+  .ne (floatMask width mask value) (.const 0)
+
+private def floatIsNaN (width : Width) (value : LawExpr) : LawProp :=
+  let (exponentMask, fractionMask) := if width.bits == 32 then
+    (0x7f800000, 0x007fffff) else (0x7ff0000000000000, 0x000fffffffffffff)
+  .and (.eq (floatMask width exponentMask value) (.const exponentMask))
+    (floatHasBits width fractionMask value)
+
+private def floatIsZero (width : Width) (value : LawExpr) : LawProp :=
+  let magnitudeMask := if width.bits == 32 then 0x7fffffff else 0x7fffffffffffffff
+  .eq (floatMask width magnitudeMask value) (.const 0)
+
+/-- Build IEEE comparisons using only raw-bit integer predicates. This keeps
+    NaN unordered and makes the two signed zero encodings compare equal. -/
+private def floatComparison (width : Width) (op : String) (lhs rhs : LawExpr) : LawProp := Id.run do
+  let signMask := if width.bits == 32 then 0x80000000 else 0x8000000000000000
+  let bothZero := .and (floatIsZero width lhs) (floatIsZero width rhs)
+  let notNaN := .and (.not (floatIsNaN width lhs)) (.not (floatIsNaN width rhs))
+  let rawEq := .eq (floatBits width lhs) (floatBits width rhs)
+  let equal := .or rawEq bothZero
+  let lessThan := fun (a b : LawExpr) => Id.run do
+    let aNeg := floatHasBits width signMask a
+    let bNeg := floatHasBits width signMask b
+    let zeros := .and (floatIsZero width a) (floatIsZero width b)
+    let ordered := .and (.not (floatIsNaN width a)) (.not (floatIsNaN width b))
+    return .and ordered <| .and (.not zeros) <|
+      .or (.and aNeg (.not bNeg)) <|
+        .or (.and (.and aNeg bNeg) (.lt (floatBits width b) (floatBits width a)))
+          (.and (.and (.not aNeg) (.not bNeg)) (.lt (floatBits width a) (floatBits width b)))
+  let less := lessThan lhs rhs
+  match op with
+  | "==" => return .and notNaN equal
+  | "!=" => return .not (.and notNaN equal)
+  | "<" => return less
+  | "<=" => return .or (.and notNaN equal) less
+  | ">" => return lessThan rhs lhs
+  | _ => return .or (.and notNaN equal) (lessThan rhs lhs)
+
 private def parsePredicateFuel (params : List Parameter) :
     Nat → List String → Except String (LawProp × List LawProp)
   | 0, _ => .error "predicate exceeds parser budget"
@@ -288,9 +335,13 @@ private def parsePredicateFuel (params : List Parameter) :
         let some (left, op, right) := splitTopComparison (tokens.length + 1) 0 tokens |
           throw "expected law comparison"
         let width ← comparisonWidth params tokens
+        if width.isFloat && (left.length != 1 || right.length != 1) then
+          throw "strict float comparisons currently require local or raw scalar operands"
         let lhs ← parseScalar params width left
         let rhs ← parseScalar params width right
-        let proposition := match op with
+        let proposition := if width.isFloat then
+          floatComparison width op lhs.symbolic rhs.symbolic
+        else match op with
           | "==" => LawProp.eq (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
           | "!=" => .ne (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
           | "<" => .lt (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
@@ -302,9 +353,13 @@ private def parsePredicateFuel (params : List Parameter) :
       let some (left, op, right) := splitTopComparison (tokens.length + 1) 0 tokens |
         throw "expected law comparison"
       let width ← comparisonWidth params tokens
+      if width.isFloat && (left.length != 1 || right.length != 1) then
+        throw "strict float comparisons currently require local or raw scalar operands"
       let lhs ← parseScalar params width left
       let rhs ← parseScalar params width right
-      let proposition := match op with
+      let proposition := if width.isFloat then
+        floatComparison width op lhs.symbolic rhs.symbolic
+      else match op with
         | "==" => LawProp.eq (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
         | "!=" => .ne (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
         | "<" => .lt (signedComparisonExpr width lhs.symbolic) (signedComparisonExpr width rhs.symbolic)
@@ -605,7 +660,7 @@ structure TypedRecordDecl where
 structure TypedParameter where
   name : String
   type : Ty
-  deriving BEq, Repr
+  deriving BEq, DecidableEq, Repr
 
 structure TypedSignature where
   name : String
@@ -615,7 +670,7 @@ structure TypedSignature where
   body : List String := []
   /-- Source law clauses attached to the function, when present. -/
   laws : List String := []
-  deriving BEq, Repr
+  deriving BEq, DecidableEq, Repr
 
 inductive TypedDeclaration where
   | record (declaration : TypedRecordDecl)

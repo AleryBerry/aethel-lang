@@ -45,6 +45,51 @@ def check_point_entry(run, checker, snapshot, mir, binary, status=7, diagnostic=
         1, diagnostic)
 
 
+def check_strict_float_cli(run, compiler, checker, fixture, root):
+    """Exercise the strict float source through Lean and Zig proof-MIR paths."""
+    source = root / "strict_float.aethel"
+    snapshot = root / "strict_float.source.json"
+    shutil.copyfile(fixture, source)
+
+    run([compiler, "verify", source])
+    snapshot.write_bytes(run([compiler, "emit-mir", "--package-source", source]))
+    reference = run([checker, "--emit-proof-mir", snapshot])
+    candidate = run([compiler, "emit-mir", "--proof", source])
+    assert json.loads(candidate) == json.loads(reference)
+    # Compile through the real Zig backend and append a Zig test to the
+    # generated module. The validated machine-code source gate has no f32/f64
+    # typing yet, so the runtime differential stays on the explicit unchecked
+    # development path.
+    binary = root / "strict_float-app"
+    run([compiler, "build", "--unchecked", "--keep-zig", "-o", binary, source])
+    project = Path(__file__).resolve().parents[1]
+    generated = project / ".aethel-build" / "strict_float.zig"
+    harness = root / "strict_float_runtime_test.zig"
+    harness.write_text(generated.read_text() + r'''
+test "strict float generated source matches IEEE reference vectors" {
+    // Raw expected values are the independent Aethel.StrictFloat model vectors.
+    const neg_zero: f32 = @bitCast(@as(u32, 0x80000000));
+    const qnan32: f32 = @bitCast(@as(u32, 0x7fc00000));
+    const neg_inf: f64 = @bitCast(@as(u64, 0xfff0000000000000));
+    const neg_max: f64 = @bitCast(@as(u64, 0xffefffffffffffff));
+    const qnan64: f64 = @bitCast(@as(u64, 0x7ff8000000000000));
+
+    try std.testing.expectEqual(@as(u32, 0x40000000), @as(u32, @bitCast(add_f32(1.0, 1.0))));
+    try std.testing.expectEqual(@as(u64, 0x3fd5555555555555), @as(u64, @bitCast(div_f64(1.0, 3.0))));
+    try std.testing.expectEqual(@as(u8, 1), equal_f32(neg_zero, 0.0));
+    try std.testing.expectEqual(@as(u8, 0), equal_f32(qnan32, qnan32));
+    try std.testing.expectEqual(@as(u8, 1), equal_zero_f32(neg_zero));
+    try std.testing.expectEqual(@as(u8, 1), less_f64(neg_inf, neg_max));
+    try std.testing.expectEqual(@as(u8, 0), less_f64(qnan64, 1.0));
+}
+''')
+    pool_module = project / "aethel-zig" / "src" / "runtime" / "pool.zig"
+    run(["zig", "test", "--dep", "aethel_pool", f"-Mroot={harness}", f"-Maethel_pool={pool_module}"])
+
+    # Also run the generated executable entry through Zig.
+    run([compiler, "run", "--unchecked", source], 0)
+
+
 def check_library_exports(run, compiler, root):
     source = root / "library.aethel"
     module = root / "library.zig"
@@ -202,6 +247,11 @@ def main():
         root = Path(temp)
         check_library_exports(run, compiler, root)
         check_function_companions(run, compiler, root)
+        check_strict_float_cli(
+            run, compiler, checker,
+            Path(__file__).resolve().parents[1] / "examples" / "strict_float.aethel",
+            root,
+        )
         for file in fixture.glob("*.aethel"):
             shutil.copyfile(file, root / file.name)
         source = root / "main.aethel"

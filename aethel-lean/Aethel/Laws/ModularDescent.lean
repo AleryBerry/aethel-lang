@@ -37,6 +37,7 @@ inductive Runs (p : Program) (limit : Nat) : Nat → Prop where
   | stop : 1 ≤ limit → Runs p limit 1
   | next {x} : x ≤ limit → x ≠ 1 → Runs p limit (step p x) → Runs p limit x
 
+
 /-- `checkOne p limit fuel x` succeeds if `x` reaches one in the given
 number of transitions, without leaving the inclusive working bound. -/
 def checkOne (p : Program) (limit : Nat) : Nat → Nat → Bool

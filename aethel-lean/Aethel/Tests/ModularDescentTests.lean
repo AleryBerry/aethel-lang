@@ -32,4 +32,19 @@ private def malformedTable : Program := ⟨3, [(1, 0), (1, 1)]⟩
 
 #guard (certifyModular malformedTable 20 8 20).isNone
 
+private def nonDescending : Program := ⟨3, [(3, 0), (3, 0), (3, 0)]⟩
+
+/-- The checker rejects a well-formed table whose selected transition traps a
+positive input at zero instead of reaching the distinguished terminal state. -/
+theorem nonDescending_is_well_formed : nonDescending.WellFormed := by
+  change 0 < 3 ∧ [(3, 0), (3, 0), (3, 0)].length = 3
+  exact ⟨by omega, rfl⟩
+
+#guard !checkOne nonDescending 20 16 2
+#guard (certifyModular nonDescending 20 16 20).isNone
+
+theorem nonDescending_transition_is_stated_independently :
+    PiecewiseTransition nonDescending 2 (step nonDescending 2) := by
+  exact step_satisfies_piecewise nonDescending_is_well_formed
+
 end Aethel.Tests.ModularDescentTests

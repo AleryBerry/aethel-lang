@@ -60,9 +60,13 @@ private def flow : Flow → Json
   | .unreachable locals => node "unreachable" [.arr (locals.map parameter).toArray]
   | .bind id value next => node "bind" [toJson id, expr value, flow next]
   | .castWidth id src dst value next =>
-    node "castWidth" [toJson id, toJson src.bits, toJson dst.bits, expr value, flow next]
+    node "castWidth" [toJson id, toJson src.bits, toJson src.isFloat,
+      toJson dst.bits, toJson dst.isFloat, expr value, flow next]
   | .floatBin id kind op lhs rhs next =>
-    node (floatOpTag op) [toJson id, toJson kind.format.numBits, expr lhs, expr rhs, flow next]
+    let bits := kind.format.numBits
+    node (floatOpTag op) [toJson id, toJson bits,
+      node "floatBits" [toJson bits, expr lhs],
+      node "floatBits" [toJson bits, expr rhs], flow next]
   | .callBind id callee args next => node "call" [toJson id, toJson callee, .arr (args.map expr).toArray, flow next]
   | .branch guard yes no => node "branch" [prop guard, flow yes, flow no]
   | .ifJoin guard yes no next => node "ifJoin" [prop guard, flow yes, flow no, flow next]
@@ -209,7 +213,16 @@ private def zigCode (castU8 : Bool) (indent : String) : Code → Except String S
   | .unreachable => .ok s!"{indent}unreachable;\n"
   | .bind id value next =>
     return s!"{indent}local_{id} = {← zigExpr value};\n{← zigCode castU8 indent next}"
-  | .floatBin _ _ _ _ _ _ => .error "strict float operations are unsupported in proof MIR Zig lowering"
+  | .floatBin id kind op lhs rhs next => do
+    let helper := match kind, op with
+      | .f32, .add => "strictF32Add" | .f32, .sub => "strictF32Sub"
+      | .f32, .mul => "strictF32Mul" | .f32, .div => "strictF32Div"
+      | .f64, .add => "strictF64Add" | .f64, .sub => "strictF64Sub"
+      | .f64, .mul => "strictF64Mul" | .f64, .div => "strictF64Div"
+    let uTy := if kind == .f32 then "u32" else "u64"
+    let l ← zigExpr lhs
+    let r ← zigExpr rhs
+    return s!"{indent}local_{id} = @as(u64, {helper}(@as({uTy}, @truncate({l})), @as({uTy}, @truncate({r}))));\n{← zigCode castU8 indent next}"
   | .callBind id callee args next => do
     let argStrs ← args.mapM zigExpr
     return s!"{indent}local_{id} = fn_{callee}({String.intercalate ", " argStrs});\n{← zigCode castU8 indent next}"
@@ -248,6 +261,10 @@ private def zigCode (castU8 : Bool) (indent : String) : Code → Except String S
     let rest ← zigCode castU8 indent next
     return s!"{indent}\{\n{indent}    local_{idx} = {loS};\n{indent}    const __hi_{idx}: u64 = {hiS};\n{indent}    while (local_{idx} < __hi_{idx}) \{\n{b}{updBlock}{indent}        local_{idx} += 1;\n{indent}    }\n{indent}}\n{rest}"
   | _ => .error "unsupported control flow in proof MIR lowering"
+
+#guard match zigCode false "" (.floatBin 3 .f32 .add (.const 0x3f800000) (.const 0x3f800000) (.ret (.var 3))) with
+  | .ok code => code.contains "strictF32Add"
+  | .error _ => false
 
 private def collectExprVars : LawExpr → List Nat
   | .var id => [id]
@@ -304,11 +321,33 @@ private def collectFlowBindIds : Flow → List Nat
     idx :: collectFlowBindIds body ++ updates.map Prod.fst ++ collectFlowBindIds next
   | .obligations _ next | .assertion _ _ next | .application _ _ _ _ next => collectFlowBindIds next
 
+private partial def hasFloatWidthCast : Flow → Bool
+  | .ret _ | .cont | .unreachable _ => false
+  | .bind _ _ next | .floatBin _ _ _ _ _ next | .callBind _ _ _ next => hasFloatWidthCast next
+  | .castWidth _ src dst _ next => src.isFloat || dst.isFloat || hasFloatWidthCast next
+  | .branch _ yes no => hasFloatWidthCast yes || hasFloatWidthCast no
+  | .ifJoin _ yes no next => hasFloatWidthCast yes || hasFloatWidthCast no || hasFloatWidthCast next
+  | .whileLoop _ _ _ _ body _ next | .whileUnmeasured _ _ _ body _ next =>
+    hasFloatWidthCast body || hasFloatWidthCast next
+  | .forRange _ _ _ _ _ body _ next => hasFloatWidthCast body || hasFloatWidthCast next
+  | .obligations _ next | .assertion _ _ next | .application _ _ _ _ next => hasFloatWidthCast next
+
 private def zigTypeOfWidth (w : Width) : String :=
   if w.isFloat then s!"f{w.bits}" else if w.isSigned then s!"i{w.bits}" else s!"u{w.bits}"
 
+private def strictFloatZigHelpers : String :=
+  "fn strictF32Add(x: u32, y: u32) u32 { @setFloatMode(.strict); const a: f32 = @bitCast(x); const b: f32 = @bitCast(y); const r = a + b; return if (std.math.isNan(r)) 0x7fc00000 else @bitCast(r); }\n" ++
+  "fn strictF32Sub(x: u32, y: u32) u32 { @setFloatMode(.strict); const a: f32 = @bitCast(x); const b: f32 = @bitCast(y); const r = a - b; return if (std.math.isNan(r)) 0x7fc00000 else @bitCast(r); }\n" ++
+  "fn strictF32Mul(x: u32, y: u32) u32 { @setFloatMode(.strict); const a: f32 = @bitCast(x); const b: f32 = @bitCast(y); const r = a * b; return if (std.math.isNan(r)) 0x7fc00000 else @bitCast(r); }\n" ++
+  "fn strictF32Div(x: u32, y: u32) u32 { @setFloatMode(.strict); const a: f32 = @bitCast(x); const b: f32 = @bitCast(y); const r = a / b; return if (std.math.isNan(r)) 0x7fc00000 else @bitCast(r); }\n" ++
+  "fn strictF64Add(x: u64, y: u64) u64 { @setFloatMode(.strict); const a: f64 = @bitCast(x); const b: f64 = @bitCast(y); const r = a + b; return if (std.math.isNan(r)) 0x7ff8000000000000 else @bitCast(r); }\n" ++
+  "fn strictF64Sub(x: u64, y: u64) u64 { @setFloatMode(.strict); const a: f64 = @bitCast(x); const b: f64 = @bitCast(y); const r = a - b; return if (std.math.isNan(r)) 0x7ff8000000000000 else @bitCast(r); }\n" ++
+  "fn strictF64Mul(x: u64, y: u64) u64 { @setFloatMode(.strict); const a: f64 = @bitCast(x); const b: f64 = @bitCast(y); const r = a * b; return if (std.math.isNan(r)) 0x7ff8000000000000 else @bitCast(r); }\n" ++
+  "fn strictF64Div(x: u64, y: u64) u64 { @setFloatMode(.strict); const a: f64 = @bitCast(x); const b: f64 = @bitCast(y); const r = a / b; return if (std.math.isNan(r)) 0x7ff8000000000000 else @bitCast(r); }\n"
+
 private def libraryHeader :=
   "const std = @import(\"std\");\npub const LawError = error{PreconditionViolation};\n" ++
+  strictFloatZigHelpers ++
   "fn guardAdd(a: u64, b: u64) LawError!u64 { const r = @addWithOverflow(a, b); if (r[1] != 0) return error.PreconditionViolation; return r[0]; }\n" ++
   "fn guardMul(a: u64, b: u64) LawError!u64 { const r = @mulWithOverflow(a, b); if (r[1] != 0) return error.PreconditionViolation; return r[0]; }\n" ++
   "fn guardDiv(a: u64, b: u64) LawError!u64 { if (b == 0) return error.PreconditionViolation; return a / b; }\n" ++
@@ -382,6 +421,8 @@ def MatchedMIR.lowerZig {package : CheckedSnapshot} {candidate : String}
     (matched : MatchedMIR package candidate) (foldLaws : Bool := true) (libMode : Bool := false) :
     Except String String := do
   let fn := matched.admitted.function
+  if hasFloatWidthCast fn.flow || matched.admitted.functions.any (hasFloatWidthCast ·.flow) then
+    throw "strict float width conversions are unsupported by ZigLite lowering"
   let fnDefs ← matched.admitted.functions.mapM (lowerVerifiedFn libMode foldLaws)
   if libMode then
     if (fn.name == "main" || fn.name == "__aethel_library_entry") && !fnDefs.isEmpty then return libraryHeader ++ String.join fnDefs
@@ -398,7 +439,7 @@ def MatchedMIR.lowerZig {package : CheckedSnapshot} {candidate : String}
     let body := renderZigBlock "    " bodyBlock
     -- Specialize the closed entry at Zig compile time. The linked instruction
     -- bytes are checked separately against the original admitted flow.
-    return "const std = @import(\"std\");\n" ++ String.join fnDefs ++ "fn run() u8 {\n    @setEvalBranchQuota(1000000);\n" ++
+    return "const std = @import(\"std\");\n" ++ strictFloatZigHelpers ++ String.join fnDefs ++ "fn run() u8 {\n    @setEvalBranchQuota(1000000);\n" ++
       String.join decls ++ body ++ "}\npub export fn _start() callconv(.naked) noreturn {\n" ++
       "    asm volatile (\"movl $60, %%eax; movl %[code], %%edi; syscall\" : : [code] \"i\" (@as(u32, comptime run())) : .{.memory=true});\n}\n"
 

@@ -201,13 +201,45 @@ const Emitter = struct {
     }
 
     fn operandLifted(self: Emitter, locals: []const Local, width: usize, next_slot: usize, e: *const ast.Expr) Error!LiftedOut {
+        if (e.* == .binary and self.inferFloat(locals, e)) {
+            if (width != 32 and width != 64) return error.UnsupportedProofSource;
+            const bin = e.binary;
+            const op_tag: []const u8 = switch (bin.op) {
+                .add => "fadd",
+                .sub => "fsub",
+                .mul => "fmul",
+                .div => "fdiv",
+                else => return error.UnsupportedProofSource,
+            };
+            const left = try self.operandLifted(locals, width, next_slot, bin.left);
+            const right = try self.operandLifted(locals, width, left.next_slot, bin.right);
+            const lhs = left.op.value;
+            const rhs = right.op.value;
+            const lhs_typed = try self.node("floatBits", &.{ num(width), lhs });
+            const rhs_typed = try self.node("floatBits", &.{ num(width), rhs });
+            const slot = right.next_slot;
+            const operation = try self.node(op_tag, &.{ num(slot), num(width), lhs_typed, rhs_typed, try self.node("cont", &.{}) });
+            var prefix = left.prefix;
+            if (right.prefix) |right_prefix| prefix = try self.wrapPrefix(prefix, right_prefix);
+            var bounds: std.ArrayList(Json) = .empty;
+            try bounds.appendSlice(self.allocator, left.op.bounds);
+            try bounds.appendSlice(self.allocator, right.op.bounds);
+            prefix = try self.wrapPrefix(prefix, try self.withBoundsSlice(bounds.items, operation));
+            return .{
+                .op = .{ .value = try self.node("local", &.{num(slot)}) },
+                .next_slot = slot + 1,
+                .prefix = prefix,
+            };
+        }
         if (e.* == .cast) {
             const c = e.cast;
             if (try bits(c.ty) != width) return error.UnsupportedProofSource;
             const src = (try self.infer(locals, c.expr)) orelse 32;
+            const src_float = self.inferFloat(locals, c.expr);
+            const dst_float = isFloatType(c.ty);
             const inner = try self.operandLifted(locals, src, next_slot, c.expr);
             const slot = inner.next_slot;
-            const cast = try self.node("castWidth", &.{ num(slot), num(src), num(width), inner.op.value, try self.node("cont", &.{}) });
+            const cast = try self.node("castWidth", &.{ num(slot), num(src), .{ .bool = src_float }, num(width), .{ .bool = dst_float }, inner.op.value, try self.node("cont", &.{}) });
             return .{
                 .op = .{ .value = try self.node("local", &.{num(slot)}) },
                 .next_slot = slot + 1,
@@ -522,7 +554,7 @@ const Emitter = struct {
         const tag = arr[0].string;
         if (std.mem.eql(u8, tag, "cont")) return true;
         if (std.mem.eql(u8, tag, "return") or std.mem.eql(u8, tag, "unreachable")) return false;
-        if (std.mem.eql(u8, tag, "castWidth")) return hasCont(arr[5]);
+        if (std.mem.eql(u8, tag, "castWidth")) return hasCont(arr[7]);
         if (std.mem.eql(u8, tag, "bind")) return hasCont(arr[3]);
         if (std.mem.eql(u8, tag, "call")) return hasCont(arr[4]);
         if (std.mem.eql(u8, tag, "bounds")) return hasCont(arr[2]);
@@ -542,7 +574,7 @@ const Emitter = struct {
         if (std.mem.eql(u8, tag, "cont")) return suffix;
         if (std.mem.eql(u8, tag, "return") or std.mem.eql(u8, tag, "unreachable")) return flow;
         if (std.mem.eql(u8, tag, "castWidth"))
-            return self.node("castWidth", &.{ arr[1], arr[2], arr[3], arr[4], try self.appendCont(arr[5], suffix) });
+            return self.node("castWidth", &.{ arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], try self.appendCont(arr[7], suffix) });
         if (std.mem.eql(u8, tag, "bind"))
             return self.node("bind", &.{ arr[1], arr[2], try self.appendCont(arr[3], suffix) });
         if (std.mem.eql(u8, tag, "call"))
@@ -1191,7 +1223,7 @@ test "point_mir emits as casts, unmeasured while loops, and f32/f64 ops" {
     try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "\"castWidth\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "\"whileUnmeasured\"") != null);
 
-    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"castWidth\",1,32,64,[\"local\",0],[\"whileUnmeasured\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"castWidth\",1,32,false,64,false,[\"local\",0],[\"whileUnmeasured\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"ifJoin\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"bind\",4,[\"local\",2],[\"cont\"]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, mir_collatz, "[\"bind\",4,[\"local\",3],[\"cont\"]]") != null);
@@ -1207,7 +1239,7 @@ test "point_mir emits as casts, unmeasured while loops, and f32/f64 ops" {
     const library_mir = try encode(allocator, &library);
     try std.testing.expect(std.mem.indexOf(u8, library_mir, "\"function\":\"__aethel_library_entry\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, library_mir, "\"functions\":[[\"fn\",\"widen\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, library_mir, "[\"castWidth\",1,32,64,[\"local\",0],[\"return\",[\"local\",1]]]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library_mir, "[\"castWidth\",1,32,false,64,false,[\"local\",0],[\"return\",[\"local\",1]]]") != null);
 
     const src_float =
         \\fn add_f64(a: f64, b: f64) -> f64 {
@@ -1234,4 +1266,5 @@ test "point_mir emits as casts, unmeasured while loops, and f32/f64 ops" {
     const mir_float = try encode(allocator, &floaded);
     try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"fadd\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"floatConst\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mir_float, "\"floatBits\",64") != null);
 }

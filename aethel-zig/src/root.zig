@@ -57,6 +57,7 @@ test {
     _ = @import("tests/codegen_test.zig");
     _ = @import("tests/bitwise_native_test.zig");
     _ = @import("tests/div_shift_native_test.zig");
+    _ = @import("tests/strict_float_test.zig");
 }
 
 pub const encodeSourceRecord = @import("verify/source_record.zig").encode;

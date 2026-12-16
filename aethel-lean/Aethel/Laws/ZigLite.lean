@@ -149,16 +149,22 @@ private partial def renderExpr : ZigExpr → String
     else
       s!"@as(u64, @as(u{dst.bits}, @truncate({renderExpr a})))"
   | .floatBin kind op a b =>
-    let fTy := match kind with | .f32 => "f32" | .f64 => "f64"
     let uTy := match kind with | .f32 => "u32" | .f64 => "u64"
-    let opStr := match op with | .add => " + " | .sub => " - " | .mul => " * " | .div => " / "
-    s!"@as(u64, @as({uTy}, @bitCast((@as({fTy}, @bitCast(@as({uTy}, @truncate({renderExpr a}))))){opStr}(@as({fTy}, @bitCast(@as({uTy}, @truncate({renderExpr b}))))))))"
+    let helper := match kind, op with
+      | .f32, .add => "strictF32Add" | .f32, .sub => "strictF32Sub"
+      | .f32, .mul => "strictF32Mul" | .f32, .div => "strictF32Div"
+      | .f64, .add => "strictF64Add" | .f64, .sub => "strictF64Sub"
+      | .f64, .mul => "strictF64Mul" | .f64, .div => "strictF64Div"
+    s!"@as(u64, {helper}(@as({uTy}, @truncate({renderExpr a})), @as({uTy}, @truncate({renderExpr b}))))"
   | .call callee args =>
     s!"{callee}({String.intercalate ", " (args.map renderExpr)})"
   | .typedU64 n => s!"@as(u64, {n})"
   | .arrLenU64 n => s!"@as(u64, {n})"
   | .logicAnd a b => s!"(({renderExpr a}) and ({renderExpr b}))"
   | .logicOr a b => s!"(({renderExpr a}) or ({renderExpr b}))"
+
+#guard (renderExpr (.floatBin .f32 .add (.typedU64 0x3f800000) (.typedU64 0x3f800000))) ==
+  "@as(u64, strictF32Add(@as(u32, @truncate(@as(u64, 1065353216))), @as(u32, @truncate(@as(u64, 1065353216)))))"
 
 private partial def renderStmts (indent : String) : List ZigStmt → String
   | [] => ""

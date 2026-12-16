@@ -4,6 +4,11 @@ const Value = std.json.Value;
 const Writer = std.Io.Writer;
 pub const Error = std.mem.Allocator.Error || Writer.Error || error{UnsupportedMIR};
 
+fn isFloatBinTag(tag: []const u8) bool {
+    return std.mem.eql(u8, tag, "fadd") or std.mem.eql(u8, tag, "fsub") or
+        std.mem.eql(u8, tag, "fmul") or std.mem.eql(u8, tag, "fdiv");
+}
+
 /// Emits the supported byte-record subsets of previously admitted source MIR.
 pub fn emit(allocator: std.mem.Allocator, artifact: []const u8, writer: *Writer) Error!void {
     return emitTarget(allocator, artifact, writer, false, false);
@@ -687,13 +692,17 @@ const PointScalarEmitter = struct {
         if (std.mem.eql(u8, tag, "return") or std.mem.eql(u8, tag, "cont") or std.mem.eql(u8, tag, "unreachable")) {
             return;
         } else if (std.mem.eql(u8, tag, "castWidth")) {
-            if (items.len != 6) return error.UnsupportedMIR;
+            if (items.len != 8) return error.UnsupportedMIR;
             try self.slots.put(self.allocator, try natural(items[1]), {});
-            try self.collectSlots(items[5]);
+            try self.collectSlots(items[7]);
         } else if (std.mem.eql(u8, tag, "bind")) {
             if (items.len != 4) return error.UnsupportedMIR;
             try self.slots.put(self.allocator, try natural(items[1]), {});
             try self.collectSlots(items[3]);
+        } else if (isFloatBinTag(tag)) {
+            if (items.len != 6) return error.UnsupportedMIR;
+            try self.slots.put(self.allocator, try natural(items[1]), {});
+            try self.collectSlots(items[5]);
         } else if (std.mem.eql(u8, tag, "call")) {
             if (items.len != 5) return error.UnsupportedMIR;
             try self.slots.put(self.allocator, try natural(items[1]), {});
@@ -796,6 +805,20 @@ const PointScalarEmitter = struct {
             const val = try u64Value(items[1]);
             return std.fmt.allocPrint(self.allocator, "{d}", .{val});
         }
+        if (std.mem.eql(u8, tag, "floatBits")) {
+            if (items.len != 3) return error.UnsupportedMIR;
+            const width = try natural(items[1]);
+            if (width != 32 and width != 64) return error.UnsupportedMIR;
+            const raw = try self.emitExpr(items[2]);
+            if (width == 64) return raw;
+            const masked = try self.tmp();
+            try self.writer.print("  {s} = and i64 {s}, 4294967295\n", .{ masked, raw });
+            return masked;
+        }
+        // Arithmetic is admitted only as a typed flow operation handled by
+        // emitFloatBin. Never route a legacy expression-form float opcode
+        // through the integer expression fallback below.
+        if (isFloatBinTag(tag) or std.mem.eql(u8, tag, "floatConst")) return error.UnsupportedMIR;
         if (std.mem.eql(u8, tag, "mulConst")) {
             if (items.len != 3) return error.UnsupportedMIR;
             const c = try u64Value(items[1]);
@@ -858,6 +881,68 @@ const PointScalarEmitter = struct {
         const t = try self.tmp();
         try self.writer.print("  {s} = {s} i64 {s}, {s}\n", .{ t, llvm_op, lhs, rhs });
         return t;
+    }
+
+    fn emitFloatBin(self: *PointScalarEmitter, items: []const Value) Error!void {
+        if (items.len != 6 or items[2] != .integer) return error.UnsupportedMIR;
+        const width = try natural(items[2]);
+        if (width != 32 and width != 64) return error.UnsupportedMIR;
+        for (items[3..5]) |operand| {
+            const typed = try array(operand);
+            if (typed.len != 3 or typed[0] != .string or
+                !std.mem.eql(u8, typed[0].string, "floatBits") or
+                try natural(typed[1]) != width) return error.UnsupportedMIR;
+        }
+        const tag = items[0].string;
+        const opcode: []const u8 = if (std.mem.eql(u8, tag, "fadd")) "fadd"
+            else if (std.mem.eql(u8, tag, "fsub")) "fsub"
+            else if (std.mem.eql(u8, tag, "fmul")) "fmul"
+            else if (std.mem.eql(u8, tag, "fdiv")) "fdiv"
+            else return error.UnsupportedMIR;
+        const id = try natural(items[1]);
+        const int_ty: []const u8 = if (width == 32) "i32" else "i64";
+        const float_ty: []const u8 = if (width == 32) "float" else "double";
+        const lhs64 = try self.emitExpr(items[3]);
+        const rhs64 = try self.emitExpr(items[4]);
+        var lhs = lhs64;
+        var rhs = rhs64;
+        if (width == 32) {
+            lhs = try self.tmp();
+            rhs = try self.tmp();
+            try self.writer.print("  {s} = trunc i64 {s} to i32\n", .{ lhs, lhs64 });
+            try self.writer.print("  {s} = trunc i64 {s} to i32\n", .{ rhs, rhs64 });
+        }
+        const lhs_f = try self.tmp();
+        const rhs_f = try self.tmp();
+        const result_f = try self.tmp();
+        const result_i = try self.tmp();
+        try self.writer.print("  {s} = bitcast {s} {s} to {s}\n", .{ lhs_f, int_ty, lhs, float_ty });
+        try self.writer.print("  {s} = bitcast {s} {s} to {s}\n", .{ rhs_f, int_ty, rhs, float_ty });
+        // No fast-math or contract flags: each MIR operation rounds on its own.
+        try self.writer.print("  {s} = {s} {s} {s}, {s}\n", .{ result_f, opcode, float_ty, lhs_f, rhs_f });
+        try self.writer.print("  {s} = bitcast {s} {s} to {s}\n", .{ result_i, float_ty, result_f, int_ty });
+
+        const exp_mask: u64 = if (width == 32) 0x7f800000 else 0x7ff0000000000000;
+        const frac_mask: u64 = if (width == 32) 0x007fffff else 0x000fffffffffffff;
+        const canonical_nan: u64 = if (width == 32) 0x7fc00000 else 0x7ff8000000000000;
+        const exp_bits = try self.tmp();
+        const frac_bits = try self.tmp();
+        const exp_all_ones = try self.tmp();
+        const frac_nonzero = try self.tmp();
+        const is_nan = try self.tmp();
+        const canonical = try self.tmp();
+        try self.writer.print("  {s} = and {s} {s}, {d}\n", .{ exp_bits, int_ty, result_i, exp_mask });
+        try self.writer.print("  {s} = and {s} {s}, {d}\n", .{ frac_bits, int_ty, result_i, frac_mask });
+        try self.writer.print("  {s} = icmp eq {s} {s}, {d}\n", .{ exp_all_ones, int_ty, exp_bits, exp_mask });
+        try self.writer.print("  {s} = icmp ne {s} {s}, 0\n", .{ frac_nonzero, int_ty, frac_bits });
+        try self.writer.print("  {s} = and i1 {s}, {s}\n", .{ is_nan, exp_all_ones, frac_nonzero });
+        try self.writer.print("  {s} = select i1 {s}, {s} {d}, {s} {s}\n", .{ canonical, is_nan, int_ty, canonical_nan, int_ty, result_i });
+        var raw64 = canonical;
+        if (width == 32) {
+            raw64 = try self.tmp();
+            try self.writer.print("  {s} = zext i32 {s} to i64\n", .{ raw64, canonical });
+        }
+        try self.writer.print("  store i64 {s}, ptr %slot_{d}, align 8\n", .{ raw64, id });
     }
 
     fn emitProp(self: *PointScalarEmitter, node: Value) Error![]const u8 {
@@ -952,16 +1037,18 @@ const PointScalarEmitter = struct {
             return true;
         }
         if (std.mem.eql(u8, tag, "castWidth")) {
-            if (items.len != 6) return error.UnsupportedMIR;
+            if (items.len != 8 or items[3] != .bool or items[5] != .bool) return error.UnsupportedMIR;
             const id = try natural(items[1]);
             const src = try natural(items[2]);
-            const dst = try natural(items[3]);
+            const dst = try natural(items[4]);
             if (src == 0 or src > 64 or dst == 0 or dst > 64) return error.UnsupportedMIR;
-            const value = try self.emitExpr(items[4]);
+            // This scalar backend has no numerical float conversion path.
+            if (items[3].bool or items[5].bool) return error.UnsupportedMIR;
+            const value = try self.emitExpr(items[6]);
             const masked = try self.tmp();
             try self.writer.print("  {s} = and i64 {s}, {d}\n", .{ masked, value, maskForWidth(dst) });
             try self.writer.print("  store i64 {s}, ptr %slot_{d}, align 8\n", .{ masked, id });
-            return self.emitFlow(items[5]);
+            return self.emitFlow(items[7]);
         }
         if (std.mem.eql(u8, tag, "bind")) {
             if (items.len != 4) return error.UnsupportedMIR;
@@ -969,6 +1056,10 @@ const PointScalarEmitter = struct {
             const val = try self.emitExpr(items[2]);
             try self.writer.print("  store i64 {s}, ptr %slot_{d}, align 8\n", .{ val, id });
             return self.emitFlow(items[3]);
+        }
+        if (isFloatBinTag(tag)) {
+            try self.emitFloatBin(items);
+            return self.emitFlow(items[5]);
         }
         if (std.mem.eql(u8, tag, "call")) {
             if (items.len != 5 or items[2] != .string) return error.UnsupportedMIR;
@@ -1088,4 +1179,71 @@ test "emitPointScalar emits valid LLVM IR for folded and scalar point MIR v2" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "target triple = \"x86_64-unknown-linux-gnu\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "define void @_start() noreturn nounwind") != null);
     try std.testing.expect(std.mem.indexOf(u8, ir, "i64 60, i64") != null);
+}
+
+test "emitPointScalar lowers typed strict f32 and f64 operations and canonicalizes NaNs" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const mir =
+        \\{"format":"aethel-point-mir","version":2,"source":{"entry":"main.aethel"},"function":"main","parameters":[],"resultWidth":8,"flow":["fadd",0,32,["floatBits",32,["constant",1065353216]],["floatBits",32,["constant",1065353216]],["fdiv",1,64,["floatBits",64,["local",0]],["floatBits",64,["constant",0]], ["return",["local",1]]]]}
+    ;
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    try emitPointScalar(allocator, mir, &buf.writer);
+    const ir = buf.written();
+    try std.testing.expect(std.mem.indexOf(u8, ir, " = fadd float ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, " = fdiv double ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "select i1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "2143289344") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "9221120237041090560") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "contract") == null);
+}
+
+test "emitPointScalar rejects mistyped float raw-bit operands" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const mir =
+        \\{"format":"aethel-point-mir","version":2,"source":{"entry":"main.aethel"},"function":"main","parameters":[],"resultWidth":8,"flow":["fadd",0,32,["floatBits",64,["constant",0]],["floatBits",32,["constant",0]],["return",["constant",0]]]}
+    ;
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    try std.testing.expectError(error.UnsupportedMIR, emitPointScalar(allocator, mir, &buf.writer));
+}
+
+test "emitPointScalar rejects legacy expression-form float opcodes" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const mir =
+        \\{"format":"aethel-point-mir","version":2,"source":{"entry":"main.aethel"},"function":"main","parameters":[],"resultWidth":8,"flow":["bind",0,["fadd",["constant",1065353216],["constant",1065353216]],["return",["local",0]]]}
+    ;
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    try std.testing.expectError(error.UnsupportedMIR, emitPointScalar(allocator, mir, &buf.writer));
+}
+
+test "emitPointScalar rejects float casts instead of treating them as integer truncations" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const mir =
+        \\{"format":"aethel-point-mir","version":2,"source":{"entry":"main.aethel"},"function":"main","parameters":[],"resultWidth":8,"flow":["castWidth",0,32,true,64,true,["constant",1065353216],["return",["local",0]]]}
+    ;
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    try std.testing.expectError(error.UnsupportedMIR, emitPointScalar(allocator, mir, &buf.writer));
+}
+
+test "emitPointScalar keeps float multiplication and subtraction as separate operations" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const mir =
+        \\{"format":"aethel-point-mir","version":2,"source":{"entry":"main.aethel"},"function":"main","parameters":[],"resultWidth":8,"flow":["fmul",0,32,["floatBits",32,["constant",1065353217]],["floatBits",32,["constant",1065353214]],["fsub",1,32,["floatBits",32,["local",0]],["floatBits",32,["constant",1065353216]],["return",["local",1]]]]}
+    ;
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    try emitPointScalar(allocator, mir, &buf.writer);
+    const ir = buf.written();
+    const multiply_at = std.mem.indexOf(u8, ir, " = fmul float ") orelse return error.UnsupportedMIR;
+    const subtract_at = std.mem.indexOf(u8, ir, " = fsub float ") orelse return error.UnsupportedMIR;
+    try std.testing.expect(multiply_at < subtract_at);
+    try std.testing.expect(std.mem.indexOf(u8, ir, "llvm.fma") == null);
 }

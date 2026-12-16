@@ -1,9 +1,10 @@
 [package]
-name = "bevy_hello"
+name = "wgpu_hello"
 version = "0.1.0"
 entry = "src/main.aethel"
 
 [dependencies]
 
 [rust-dependencies]
-bevy = { version = "0.17.3", default-features = false }
+wgpu = "29.0.4"
+pollster = "0.4"

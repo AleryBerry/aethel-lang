@@ -1,0 +1,13 @@
+// Aethel owns application logic; Rust interop supplies the low-level GPU call.
+// This renders a triangle into an offscreen wgpu texture, so it needs no window
+// system and can run on any platform with a supported wgpu backend.
+@external(rust, "self", "render_triangle_offscreen")
+pub fn render_triangle_offscreen() -> bool
+
+pub fn main() {
+  if render_triangle_offscreen() {
+    println("wgpu submitted an offscreen triangle")
+  } else {
+    println("wgpu could not acquire an adapter or create a device")
+  }
+}

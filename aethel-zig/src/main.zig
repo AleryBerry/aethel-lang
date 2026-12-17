@@ -119,10 +119,13 @@ fn runCli(
         var package_source = false;
         var proof_mir = false;
         var all_goals = false;
+        var typed_goals = false;
         var path_opt: ?[]const u8 = null;
         for (args[2..]) |arg| {
             if (goals and std.mem.eql(u8, arg, "--all")) {
                 all_goals = true;
+            } else if (goals and std.mem.eql(u8, arg, "--typed")) {
+                typed_goals = true;
             } else if (emit_mir and std.mem.eql(u8, arg, "--proof")) {
                 proof_mir = true;
             } else if (emit_mir and std.mem.eql(u8, arg, "--package-source")) {
@@ -147,6 +150,45 @@ fn runCli(
                 try stderr.flush();
                 return 2;
             }
+        }
+        if (typed_goals and all_goals) {
+            try stderr.writeAll("error: --typed cannot be combined with --all\n");
+            try stderr.flush();
+            return 2;
+        }
+        if (typed_goals) {
+            if (path_opt == null) {
+                try stderr.writeAll("usage: aethel emit-law-goals --typed <file.aethel>\n");
+                try stderr.flush();
+                return 2;
+            }
+            var loaded = try aethel.module_loader.loadProgram(arena, io, path_opt.?, null);
+            defer loaded.deinit();
+            if (loaded.hasErrors()) {
+                for (loaded.errors) |lerr| try printLoadedError(stderr, lerr);
+                try stderr.flush();
+                return 1;
+            }
+            if (hasTypedImports(&loaded)) {
+                try stderr.writeAll("error: typed verification does not support imported modules yet\n");
+                try stderr.flush();
+                return 2;
+            }
+            const entry_source = typedEntrySource(&loaded) orelse return error.MissingEntrySource;
+            try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+            var random: [16]u8 = undefined;
+            try io.randomSecure(&random);
+            const token = std.fmt.bytesToHex(random, .lower);
+            const dir = try std.fmt.allocPrint(arena, ".aethel-build/typed-goals-{s}", .{&token});
+            try Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+            defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+            const source_path = try std.fmt.allocPrint(arena, "{s}/source.aethel", .{dir});
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = entry_source });
+            const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+            const output = (try invokePointChecker((budget.Options{}).deadline(io), io, arena, &.{ checker, "--emit-typed-law-goals", source_path }, stderr)) orelse return 1;
+            try stdout.writeAll(output);
+            try stdout.flush();
+            return 0;
         }
         if (source_mir and (source_record or path_opt == null)) {
             try stderr.writeAll("usage: aethel emit-mir --source <file.aethel>\n");
@@ -1512,6 +1554,126 @@ fn verifyPointPackage(
     return 0;
 }
 
+fn hasTypedImports(loaded: *const aethel.module_loader.LoadedProgram) bool {
+    for (loaded.slices) |slice| {
+        if (slice.module_id != loaded.entry_module_id) return true;
+    }
+    return false;
+}
+
+fn typedEntrySource(loaded: *const aethel.module_loader.LoadedProgram) ?[:0]const u8 {
+    for (loaded.slices) |slice| {
+        if (slice.module_id == loaded.entry_module_id) return slice.source;
+    }
+    return null;
+}
+
+fn verifyTypedSource(
+    deadline: Io.Timeout,
+    io: Io,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    proofs: ?[]const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    var loaded = try aethel.module_loader.loadProgram(arena, io, path, null);
+    defer loaded.deinit();
+    if (loaded.hasErrors()) {
+        for (loaded.errors) |lerr| try printLoadedError(stderr, lerr);
+        try stderr.flush();
+        return 1;
+    }
+    if (hasTypedImports(&loaded)) {
+        try stderr.writeAll("error: typed verification does not support imported modules yet\n");
+        try stderr.flush();
+        return 2;
+    }
+
+    var tree = try aethel.parse(arena, loaded.combined_source);
+    defer tree.deinit();
+    if (tree.hasErrors()) {
+        for (tree.diagnostics) |diag| {
+            try printLocatedCaretDiagnostic(stderr, loaded.slices, path, loaded.combined_source, diag.span, diag.message);
+        }
+        try stderr.flush();
+        return 1;
+    }
+    const mod_infos = try slicesToModuleInfos(arena, loaded.slices);
+    const merged_rust_src = try mergeRustSources(io, arena, null, loaded.imported_rust_sources);
+    var checked = try aethel.sema.analyzeWithModulesManifestAndRust(
+        arena,
+        &tree,
+        mod_infos,
+        loaded.entry_module_id,
+        null,
+        &.{},
+        merged_rust_src,
+    );
+    defer checked.deinit();
+    var has_source_error = false;
+    for (checked.diagnostics) |diag| {
+        if (diag.kind != .proof_admission_required and diag.kind != .law_violation and diag.kind != .termination_error) {
+            has_source_error = true;
+            break;
+        }
+    }
+    if (has_source_error) {
+        for (checked.diagnostics) |diag| {
+            try printLocatedCaretDiagnostic(stderr, loaded.slices, path, loaded.combined_source, diag.span, diag.message);
+        }
+        try stderr.flush();
+        return 1;
+    }
+
+    const checker = try std.fmt.allocPrint(arena, "{s}/.lake/build/bin/aethel-check", .{build_options.lean_dir});
+    if (proofs) |proof_path| {
+        var random: [16]u8 = undefined;
+        try io.randomSecure(&random);
+        const token = std.fmt.bytesToHex(random, .lower);
+        try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+        const dir = try std.fmt.allocPrint(arena, ".aethel-build/typed-proof-{s}", .{&token});
+        try Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+        const entry_source = typedEntrySource(&loaded) orelse return error.MissingEntrySource;
+        const source_path = try std.fmt.allocPrint(arena, "{s}/source.aethel", .{dir});
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = source_path, .data = entry_source });
+        const driver = (try invokePointChecker(deadline, io, arena, &.{ checker, "--typed-proof-driver", source_path, proof_path }, stderr)) orelse return 1;
+        const driver_path = try std.fmt.allocPrint(arena, "{s}/driver.lean", .{dir});
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = driver_path, .data = driver });
+        const lean_path = try std.fmt.allocPrint(arena, "{s}/.lake/build/lib/lean", .{build_options.lean_dir});
+        const env_lean_path = try std.fmt.allocPrint(arena, "LEAN_PATH={s}", .{lean_path});
+        const env_toolchain = "ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0";
+        const run = (try budget.run(io, arena, &.{ "env", env_lean_path, env_toolchain, "lean", "-M2048", "--run", driver_path }, deadline, stderr)) orelse return 1;
+        if (!run.term.success() or run.stderr.len != 0) {
+            try stderr.print("error: typed companion proof verification failed\n{s}{s}", .{ run.stderr, run.stdout });
+            try stderr.flush();
+            return 1;
+        }
+        try stdout.writeAll(run.stdout);
+        try stdout.flush();
+        return 0;
+    }
+
+    const snapshot = try aethel.point_package.encodeSnapshot(arena, loaded.slices, loaded.entry_module_id);
+    try Io.Dir.cwd().createDirPath(io, ".aethel-build");
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const token = std.fmt.bytesToHex(random, .lower);
+    const snapshot_path = try std.fmt.allocPrint(arena, ".aethel-build/typed-verify-{s}.json", .{&token});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = snapshot_path, .data = snapshot });
+    defer Io.Dir.cwd().deleteFile(io, snapshot_path) catch {};
+    const result = (try budget.run(io, arena, &.{ checker, "--verify-typed-proof-source", snapshot_path }, deadline, stderr)) orelse return 1;
+    if (!result.term.success() or result.stderr.len != 0) {
+        try stderr.print("error: typed proof source verification failed\n{s}{s}", .{ result.stderr, result.stdout });
+        try stderr.flush();
+        return 1;
+    }
+    try stdout.writeAll(result.stdout);
+    try stdout.flush();
+    return 0;
+}
+
 fn hasCollectionSourceLaws(arena: std.mem.Allocator, source: [:0]const u8, laws: [:0]const u8) !bool {
     var program = try aethel.parse(arena, source);
     defer program.deinit();
@@ -1737,6 +1899,7 @@ fn handleVerify(
     var input_path: ?[]const u8 = null;
     var explicit_laws: ?[]const u8 = null;
     var run_lean = true;
+    var typed = false;
 
     var proof_options: budget.Options = .{};
     var i: usize = 0;
@@ -1755,6 +1918,8 @@ fn handleVerify(
                 return 2;
             }
             explicit_laws = rest[i];
+        } else if (std.mem.eql(u8, arg, "--typed")) {
+            typed = true;
         } else if (std.mem.eql(u8, arg, "--lean")) {
             run_lean = true;
         } else if (std.mem.eql(u8, arg, "--no-lean")) {
@@ -1773,8 +1938,22 @@ fn handleVerify(
     }
 
     const deadline = proof_options.deadline(io);
+    if (typed and input_path == null) {
+        try stderr.writeAll("usage: aethel verify --typed <file.aethel> [--proofs <file.lean>]\n");
+        try stderr.flush();
+        return 2;
+    }
     const resolved = (try resolveCliTarget(io, arena, input_path, stderr)) orelse return 1;
     const path = resolved.entry_path;
+
+    if (typed) {
+        if (explicit_laws != null or !run_lean) {
+            try stderr.writeAll("error: --typed requires Lean and does not support companion laws or --no-lean\n");
+            try stderr.flush();
+            return 2;
+        }
+        return verifyTypedSource(deadline, io, arena, path, proof_options.proofs, stdout, stderr);
+    }
 
     var companion_path: ?[]const u8 = null;
     if (explicit_laws) |lp| {
@@ -2066,6 +2245,7 @@ fn printUsage(writer: *Io.Writer) Io.Writer.Error!void {
         \\  aethel parse <file.aethel>
         \\  aethel check [--explain-layout] [<file.aethel|dir>]
         \\  aethel verify [<file.aethel|dir>] [--laws <LAWS.aethel>] [--lean|--no-lean]
+        \\  aethel verify --typed <file.aethel> [--proofs <file.lean>]
         \\  Proof options for verify/build/run: [--proof-timeout-ms N] [--extended] [--proofs FILE]
         \\  aethel verify --trait-comparison <file.aethel>
         \\  aethel verify --container-storage <file.aethel>
@@ -2073,6 +2253,7 @@ fn printUsage(writer: *Io.Writer) Io.Writer.Error!void {
         \\  aethel emit-mir --source <file.aethel>
         \\  aethel emit-mir --proof <file.aethel>
         \\  aethel emit-law-goals [--all] <file.aethel>
+        \\  aethel emit-law-goals --typed <file.aethel>
         \\  aethel build [--lib] [--no-fold-laws] <file.aethel>
         \\  aethel emit-mir --package-source <file.aethel>
         \\  aethel emit-zig [--container-trace] [<file.aethel|dir>]

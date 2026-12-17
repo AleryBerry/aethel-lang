@@ -29,6 +29,7 @@ The Lean library contains executable checkers and independent mathematical speci
 - **Machine safety.** The byte resource kernel checks ownership and views against an independent step relation. Accepted traces preserve live references, valid owners, and compatible views. Writes frame unrelated locations.
 - **Language and laws.** Pure expressions, structured operations, selected loops, scoped views, returned origins, and ownership transfers have soundness or execution results for their respective fragments. Law checking includes symbolic and finite checks with explicit coverage limits. The standalone natural-number model in `Aethel.PointLaws` proves that accepted inline assertions and named law applications hold on the executed path and erase without changing the result. It checks application premises in the caller’s context. The scalar model proves that the symbolic interpretation of unsigned saturation, checked addition, and comparisons agrees with fixed-width evaluation for 8, 16, and 32 bits. Production source, imports, and MIR are outside this model.
 - **Recursive logical values and typed declarations.** `Aethel.Laws.TypedValues` defines an independent `HasType` judgment for raw booleans, bounded integers, strict-float encodings, heterogeneous records, options, results, arrays, and slices. The fuel-bounded `validateFuel` checker is sound with respect to that judgment. Successful record, array, and slice projections are in bounds and preserve the declared field or element type. `Source.typedDeclarations` independently reads named record and function declarations into these logical types, including nested `Option`/`Result`, `Array(T)`, and `[T]`/`[mut T]` slice signatures; unknown or unsupported type forms are rejected. This declaration reader is a supported-syntax component, not production source elaboration, and does not establish memory representation or signature/body type checking.
+- **Typed expression laws.** `Aethel.Laws.TypedExpression` retains executable body and law as independently parsed typed expressions. A reflected reference check proves that every expression variable names a declared parameter with the same type; `Expr.EnvironmentValid_of_usesOnlyParameters` lifts validated signature inputs to expression-valid environments. Every admitted function carries a kernel proof that its evaluators agree for signature-valid environments, and `AdmittedFunction.law_holds` combines that equality with the evaluator's totality theorem. Identical canonical expressions are admitted directly. Other well-typed pairs are exposed as `TypedLawGoal` obligations and can be consumed only with a proof term. The evaluator has a proved boolean double-negation law available to companion proofs. This small fragment does not yet verify arbitrary arithmetic or recursive source laws, and it establishes no memory representation or compiler assurance.
 - **Typed-value byte codec.** `Aethel.Laws.TypedValuesABI` encodes booleans, bounded integers, heterogeneous records, options, and results as recursively concatenated bytes, with integer payloads in little-endian order and zero padding above non-byte-aligned widths. The named regressions cover 128-bit unsigned and 256-bit signed integer round trips, seven-bit padding rejection, and nested records/options. These are codec component checks: strict floats, arrays, slices, physical layout, a platform ABI, and machine-code correspondence are not covered.
 - **Strict floating-point operations.** `Aethel.StrictFloat` specifies arithmetic over Lean's binary32/binary64 models using raw IEEE encodings, with one rounding per operation, canonical arithmetic NaNs, and no contraction between operations. Point-flow `floatBin` evaluates through this model, and its environment width invariant is preserved. Point-source admission recognizes same-width f32/f64 `+`, `-`, `*`, and `/` expressions in local bindings and returns, plus scalar comparisons used in branches; the comparison model distinguishes NaNs and treats signed zeros as numerically equal. Point MIR carries f32/f64 raw-bit operands with an explicit width; cast nodes also retain float-vs-integer width tags. ZigLite lowers all four arithmetic operations through strict-mode helpers that canonicalize NaNs and rejects float width conversions it does not implement. LLVM lowering emits unflagged `fadd`, `fsub`, `fmul`, or `fdiv` instructions and canonicalizes NaN result bits; it rejects float casts instead of treating them as integer truncations. `scripts/test_strict_float_llvm_runtime.py` builds `strict_float.aethel` through the validated direct LLVM path, admits its helper MIR with Lean, then emits LLVM from those admitted helper bodies with a test-only raw-bit entry flow. It compiles that IR with clang 17 and LLD 17 and checks f32/f64 arithmetic result bits, canonical NaN bits, unordered NaN equality and ordering, signed-zero arithmetic and equality, and negative-value ordering. The test-only entry flow is constructed after admission, so this is runtime differential evidence for the lowered helper bodies, not an admitted full-source executable or a proved source-to-machine correspondence. No theorem currently establishes floating-point byte representation, platform ABI behavior, or machine-code refinement.
 - **Foreign calls.** The Rust bridge models slice permissions, call-scoped borrowing, and restoration under declared contracts. The Rust function body must satisfy its contract.
@@ -46,6 +47,23 @@ The collection proof model checks symbolic index, slice, and capacity inequaliti
 `aethel verify` discovers fixed collection laws in `LAWS.aethel` or accepts an explicit `--laws` file. It passes those source snapshots to Lean through `aethel-check --source-law`, which accepts `law order() { always sorted(field) }` and `law content() { always perm(field, old(field)) }` for closed fixed collection programs. These laws compare the initial and final live column bytes from the checked execution. Regression coverage includes an odd-length AoSoA tail as well as AoS and SoA.
 
 ### Domain checks and native point laws
+
+`LawAutoProver` now has a sound compositional polynomial normalizer for natural
+number addition, multiplication, and scalar multiplication. It expands into
+canonical sorted monomials, proving associativity, commutativity,
+distributivity, and constant identities through the existing `provePoint`
+admission path. Operations outside this fragment remain opaque atoms and gain
+no additional semantic laws. Scalar range preflight propagates product bounds
+from established bounds on both factors, allowing guarded plain arithmetic to
+be checked before the law proof. Preflight limits of 256 monomials, degree 64,
+and recursion depth 512 reject expansion with an inconclusive result before
+allocating the normal form. The degree cap bounds quadratic factor sorting;
+the depth cap also applies when unsupported operations remain opaque. The
+source regression in `examples/point_laws/distributive.aethel` applies a
+guarded distributive law; `scripts/test_point_laws.py` also checks rejection
+of a false source law. `polyNormalize_sound` and `polynomialEq_sound` are listed in
+`Audit.lean`. These are scalar logical proofs and establish no byte-level or
+machine-code refinement.
 
 `DomainVerify.checkIntervalDomain_sound` covers every environment inside a
 supplied box. Bisection covers both halves, and conjunction requires proof
@@ -140,29 +158,56 @@ recursive input validator sound. `TypedExpression.Expr.eval` preserves typing
 evidence for executed expressions, including named record-field projection
 and option/result case expression nodes. The source parser currently admits
 typed scalar literals and parameter reads, checked constant arbitrary-width
-integer addition, boolean negation, `None`, `Some`, `Ok` and `Err`, and named
-field projection from a record parameter. Record and array literals are
-limited to closed field/element expressions; arrays and slices otherwise pass
-through as typed parameters/results. Although option/result case nodes have
-an evaluator and typing proof, source parsing does not yet admit their branch
-syntax. Slice literals, array indexing, record projection from constructed
-expressions, float arithmetic, and general calls are also unsupported.
+integer addition, boolean negation, `None`, `Some`, `Ok` and `Err`, named field
+projection from a record parameter, and exhaustive `Option`/`Result` cases
+with `_` payload patterns (payload bindings are unsupported). Case branches
+can return `bool` or the same `Option`/`Result` type as the scrutinee. Record
+and array literals are limited to closed field/element expressions; arrays
+and slices otherwise pass through as typed parameters/results. Slice
+literals, array indexing, record projection from constructed expressions,
+float arithmetic, and general calls are also unsupported.
 
 Source admission reads function signatures and one expression body with an
 attached `always result == expression` clause. It canonicalizes declared
-record fields by name, then requires body and law to parse at the declared
-result type and to be the same indexed expression. Thus the admitted law is
-universal equality of the exact resulting typed expressions, not a general
-prover for semantic equivalence. Strict floats support raw IEEE bit literals
-and moves in the typed value model, but admission rejects `==` laws whose
-result type contains a float at any recursive depth. Source `==` is numeric
-equality, which differs from raw IEEE bit equality for NaNs and signed zero.
+record fields by name, then parses the body and law independently at the
+declared result type. Identical parsed expressions are admitted directly;
+other well-typed pairs become `TypedLawGoal` obligations. Every expression
+variable must name a declared parameter at the same type, and
+`Expr.EnvironmentValid_of_usesOnlyParameters` connects that reflected check to
+environments whose parameter bindings pass the recursive value validator.
+`Aethel.Laws.TypedExpression.defaultEnvironment_valid` in
+`TypedEnvironment.lean` constructs such an environment for each parameter
+list with distinct names, using a recursively typed raw value for every `Ty`;
+source declaration parsing enforces distinct names.
+Thus these semantic goals are not vacuous because of contradictory parameter
+declarations.
+`AdmittedFunction.law_holds` then proves that the body returns and that the
+law expression returns the same value for every such environment. This is a
+typed logical evaluator result, not a proof about native execution.
 
-This fragment is reachable through `aethel-check --verify-typed-proof-source`
-for proof-package JSON and is exercised by named positive and negative source
-guards. Its results are recursive logical typing and exact-expression law
-admission. They do not establish byte-level refinement, machine safety or
-general compiler assurance.
+For example, `fn same(x: bool) -> bool law { always result == x } { !!x }`
+is rejected by automatic admission because its expressions differ. Running
+`aethel emit-law-goals --typed same.aethel` emits a Lean theorem obligation;
+the generated `typed_law_0` can be completed using
+`Expr.eval_boolNot_involutive`. Pass that proof module to
+`aethel verify --typed same.aethel --proofs SameProof.lean`. The driver
+reconstructs goals from the current source, indexes evidence by the complete
+source snapshot, checks the proof with Lean, and audits transitive theorem
+dependencies for project axioms. The `.lean` proof file is user-supplied
+trusted input; acceptance requires kernel checking against the reconstructed
+goal and rejects project-axiom dependencies. Typed verification and goal
+emission currently reject source packages with imported modules because this
+driver checks only the entry module. Named CLI regressions cover successful
+proof admission, a false law, stale evidence, and axiom rejection.
+
+This remains a small expression fragment: it does not verify arbitrary
+arithmetic, recursive source laws, or a general source semantics. Strict
+floats support raw IEEE bit literals and moves in the typed value model, but
+admission rejects `==` laws whose result type contains a float at any
+recursive depth. Source `==` is numeric equality, which differs from raw IEEE
+bit equality for NaNs and signed zero. These results establish recursive
+logical typing and typed evaluator law admission only; they do not establish
+byte-level refinement, machine safety, or general compiler assurance.
 
 ### Exact dynamic identity source bridge
 

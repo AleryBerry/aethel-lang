@@ -37,6 +37,7 @@ import Aethel.Native.CollectionTrace
 import Aethel.Native.FixedKernel
 import Aethel.Native.FixedRuntimeArm
 import Aethel.Laws.TypedValuesABI
+import Aethel.Laws.TypedEnvironment
 import Aethel.Tests.TypedValuesABITests
 
 #print axioms Aethel.Native.FixedRuntimeArm.check_sound
@@ -809,6 +810,8 @@ import Aethel.Tests.TypedValuesABITests
 #print axioms Aethel.LawAutoProver.LawExpr.toLinear_sound
 #print axioms Aethel.LawAutoProver.termsSubLe_sound
 #print axioms Aethel.LawAutoProver.normalizeExpr_sound
+#print axioms Aethel.LawAutoProver.polyNormalize_sound
+#print axioms Aethel.LawAutoProver.polynomialEq_sound
 #print axioms Aethel.LawAutoProver.hypImpliesLe_sound
 #print axioms Aethel.LawAutoProver.linearLe_sound
 #print axioms Aethel.LawAutoProver.hypImpliesEq_sound
@@ -1646,6 +1649,9 @@ import Aethel.Tests.TypedValuesABITests
 #print axioms Aethel.Laws.TypedValues.projectArray?_out_of_bounds
 #print axioms Aethel.Laws.TypedValues.projectSlice?_out_of_bounds
 #print axioms Aethel.Laws.TypedValues.sampleValue_valid
+#print axioms Aethel.Laws.TypedExpression.defaultEnvironment_valid
+#print axioms Aethel.Laws.TypedExpression.Expr.EnvironmentValid_of_usesOnlyParameters
+#print axioms Aethel.Laws.TypedExpression.Expr.eval_boolNot_involutive
 #print axioms Aethel.Laws.TypedExpression.Expr.eval_total
 #print axioms Aethel.Laws.TypedExpression.AdmittedFunction.law_holds
 #print axioms Aethel.Laws.TypedValuesABI.decodeLE_encodeLE

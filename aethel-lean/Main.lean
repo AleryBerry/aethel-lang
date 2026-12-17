@@ -31,6 +31,7 @@ import Aethel.Laws.LawPackage
 import Aethel.Laws.PointPackage
 import Aethel.Laws.PointSource
 import Aethel.Laws.TypedExpression
+import Aethel.Laws.TypedCompanion
 import Aethel.Laws.PointMIR
 import Aethel.Laws.PointRecordSource
 import Aethel.Source.SourceLaws
@@ -63,6 +64,8 @@ private def usage :=
   "  | --packed-source <file.aethel> | --emit-packed-mir <file.aethel>\n" ++
   "  | --check-native <file.aethel> <file.mir> <executable> [--model <file.json>]\n" ++
   "  | --verify-typed-proof-source <proof-package.json>\n" ++
+  "  | --emit-typed-law-goals <file.aethel>\n" ++
+  "  | --typed-proof-driver <file.aethel> <proofs.lean>\n" ++
   "  | --packed-source-mir <file.aethel> <file.json>\n" ++
   "  | --source-chain <producer.aethel> <template.aethel> | --mixed-source <file.aethel> | --mixed-source-mir <file.aethel> <file.json>]"
 
@@ -572,6 +575,27 @@ def main (args : List String) : IO UInt32 := do
         return 1
     catch err =>
       IO.eprintln s!"Failed to read '{path}': {err}"
+      return 1
+  | ["--emit-typed-law-goals", path] =>
+    try
+      let text ← IO.FS.readFile path
+      let source : Aethel.PointPackage.Source := ⟨"typed", text⟩
+      match Aethel.Laws.TypedExpression.emitTypedLawGoals source with
+      | .ok code => IO.print code; return 0
+      | .error message => IO.eprintln message; return 1
+    catch err =>
+      IO.eprintln s!"Failed to read '{path}': {err}"
+      return 1
+  | ["--typed-proof-driver", path, proofsPath] =>
+    try
+      let text ← IO.FS.readFile path
+      let proofs ← IO.FS.readFile proofsPath
+      let source : Aethel.PointPackage.Source := ⟨"typed", text⟩
+      match Aethel.Laws.TypedExpression.typedProofDriver source proofs with
+      | .ok code => IO.print code; return 0
+      | .error message => IO.eprintln message; return 1
+    catch err =>
+      IO.eprintln s!"Failed to read typed companion inputs: {err}"
       return 1
   | ["--read-proof-package-snapshot", path] =>
     try

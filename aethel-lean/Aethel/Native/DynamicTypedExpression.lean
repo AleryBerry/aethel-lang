@@ -26,7 +26,10 @@ def identitySignature : TypedSignature :=
     laws := ["always", "result", "==", "value"] }
 
 def identityFunction : AdmittedFunction :=
-  ⟨identitySignature, identityExpression, identityExpression, rfl⟩
+  ⟨identitySignature, identityExpression, identityExpression,
+    fun env valid => Expr.EnvironmentValid_of_usesOnlyParameters identityExpression
+      identitySignature.parameters env (by decide) valid,
+    fun _ _ => rfl⟩
 
 /-- The source signature is admitted to this exact typed function.  This
 equation makes parser output part of the proof term; native callers cannot
@@ -38,7 +41,8 @@ private def variableName? {ty : Ty} : Expr ty → Option String
 
 private def identityAdmissionMatches (parsed : AdmittedFunction) : Bool :=
   decide (parsed.signature = identitySignature) &&
-    decide (variableName? parsed.body = some "value")
+    decide (variableName? parsed.body = some "value") &&
+    decide (variableName? parsed.law = some "value")
 
 private theorem variableName_eq_some {ty : Ty} (expression : Expr ty)
     (name : String) (named : variableName? expression = some name) :
@@ -49,18 +53,19 @@ private theorem identityAdmissionMatches_exact (parsed : AdmittedFunction)
     (guardProof : identityAdmissionMatches parsed = true) :
     parsed = identityFunction := by
   cases parsed with
-  | mk signature body law lawMatchesBody =>
+  | mk signature body law _lawEquivalent =>
     unfold identityAdmissionMatches at guardProof
     have fields :
-        (decide (signature = identitySignature) = true) ∧
-          (decide (variableName? body = some "value") = true) := by
+        ((decide (signature = identitySignature) = true) ∧
+          (decide (variableName? body = some "value") = true)) ∧
+          (decide (variableName? law = some "value") = true) := by
       simpa using guardProof
-    have signatureEq : signature = identitySignature := of_decide_eq_true fields.1
+    have signatureEq : signature = identitySignature := of_decide_eq_true fields.1.1
     subst signature
-    have named : variableName? body = some "value" := of_decide_eq_true fields.2
+    have named : variableName? body = some "value" := of_decide_eq_true fields.1.2
     have bodyEq : body = identityExpression := variableName_eq_some body "value" named
-    have lawEq : law = identityExpression := by
-      exact lawMatchesBody.symm.trans bodyEq
+    have lawNamed : variableName? law = some "value" := of_decide_eq_true fields.2
+    have lawEq : law = identityExpression := variableName_eq_some law "value" lawNamed
     cases bodyEq
     cases lawEq
     rfl

@@ -14,7 +14,7 @@ inductive Ty where
   | result (ok error : Ty)
   | array (element : Ty)
   | slice (element : Ty)
-  deriving BEq, Repr
+  deriving Repr
 
 mutual
   def decEqTy : (left right : Ty) → Decidable (left = right)
@@ -181,6 +181,15 @@ mutual
 end
 
 instance : DecidableEq Ty := decEqTy
+
+instance : BEq Ty where
+  beq left right := decide (left = right)
+
+instance : LawfulBEq Ty where
+  rfl := by intro value; simp
+  eq_of_beq := by
+    intro left right checked
+    exact of_decide_eq_true checked
 
 def Ty.depth : Ty → Nat
   | .bool | .integer _ | .strictFloat _ => 1

@@ -1,0 +1,8 @@
+law distributive_mul_add(a: u8, b: u8, c: u8) {
+  when a <= 1
+  when b <= 1
+  when c <= 1
+  always a * (b + c) == a * b + a * c
+}
+
+fn main() -> u8 { 0 }

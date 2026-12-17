@@ -458,6 +458,335 @@ theorem normalizeExpr_sound (env : Nat → Nat) (e : LawExpr) :
   | min a b iha ihb => simp [normalizeExpr, normMin_eval, LawExpr.eval, iha, ihb]
   | max a b iha ihb => simp [normalizeExpr, normMax_eval, LawExpr.eval, iha, ihb]
 
+/-! ### Compositional polynomial normalization
+
+`polyNormalize` expands the `+`/`*` fragment to a sorted list of sorted
+monomials. Repeated monomials encode coefficients, so the representation does
+not need a separate coefficient-combining operation. Every other operation is
+kept as an opaque atom (after the existing semantics-preserving local
+normalization). This lets the checker normalize algebra around unsupported
+operations without assigning those operations any extra algebraic laws.
+-/
+
+abbrev Monomial := List LawExpr
+abbrev Polynomial := List Monomial
+
+private def exprCompare : LawExpr → LawExpr → Ordering
+  | .var x, b => match b with | .var y => compare x y | _ => .lt
+  | .const x, b => match b with
+      | .var _ => .gt | .const y => compare x y | _ => .lt
+  | .add a₁ a₂, b => match b with
+      | .var _ | .const _ => .gt
+      | .add b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .sub a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ => .gt
+      | .sub b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .mulConst c₁ e₁, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ => .gt
+      | .mulConst c₂ e₂ => match compare c₁ c₂ with | .eq => exprCompare e₁ e₂ | o => o
+      | _ => .lt
+  | .mul a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ => .gt
+      | .mul b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .div a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ => .gt
+      | .div b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .mod a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ => .gt
+      | .mod b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .bitAnd a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ => .gt
+      | .bitAnd b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .bitOr a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ => .gt
+      | .bitOr b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .bitXor a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ => .gt
+      | .bitXor b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .shiftLeft a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _ => .gt
+      | .shiftLeft b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .shiftRight a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _ | .shiftLeft _ _ => .gt
+      | .shiftRight b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .wrap k₁ e₁, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _ | .shiftLeft _ _ | .shiftRight _ _ => .gt
+      | .wrap k₂ e₂ => match compare k₁ k₂ with | .eq => exprCompare e₁ e₂ | o => o
+      | _ => .lt
+  | .min a₁ a₂, b => match b with
+      | .var _ | .const _ | .add _ _ | .sub _ _ | .mulConst _ _ | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _ | .shiftLeft _ _ | .shiftRight _ _ | .wrap _ _ => .gt
+      | .min b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .lt
+  | .max a₁ a₂, b => match b with
+      | .max b₁ b₂ => match exprCompare a₁ b₁ with | .eq => exprCompare a₂ b₂ | o => o
+      | _ => .gt
+
+private def exprLE (a b : LawExpr) : Bool := exprCompare a b != .gt
+private def monomialCompare : Monomial → Monomial → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | a :: as, b :: bs =>
+      match exprCompare a b with
+      | .eq => monomialCompare as bs
+      | o => o
+
+private def monomialLE (a b : Monomial) : Bool := monomialCompare a b != .gt
+
+private def insertSorted {α : Type} (le : α → α → Bool) (x : α) : List α → List α
+  | [] => [x]
+  | y :: ys => if le x y then x :: y :: ys else y :: insertSorted le x ys
+
+private def sortBy {α : Type} (le : α → α → Bool) : List α → List α
+  | [] => []
+  | x :: xs => insertSorted le x (sortBy le xs)
+
+private def sortMonomial (m : Monomial) : Monomial := sortBy exprLE m
+private def sortPolynomial (p : Polynomial) : Polynomial := sortBy monomialLE p
+
+private def polynomialProduct (p q : Polynomial) : Polynomial :=
+  (p.flatMap fun a => q.map fun b => sortMonomial (a ++ b))
+
+def polyNormalize : LawExpr → Polynomial
+  | .var id => [[.var id]]
+  | .const n => List.replicate n []
+  | .add a b => sortPolynomial (polyNormalize a ++ polyNormalize b)
+  | .mul a b => sortPolynomial (polynomialProduct (polyNormalize a) (polyNormalize b))
+  | .mulConst c e => sortPolynomial ((List.range c).flatMap fun _ => polyNormalize e)
+  | e => [[normalizeExpr e]]
+
+
+def evalMonomial (env : Nat → Nat) (m : Monomial) : Nat :=
+  (m.map (LawExpr.eval env)).prod
+
+def evalPolynomial (env : Nat → Nat) (p : Polynomial) : Nat :=
+  (p.map (evalMonomial env)).sum
+
+private theorem evalMonomial_cons (env : Nat → Nat) (x : LawExpr) (xs : Monomial) :
+    evalMonomial env (x :: xs) = LawExpr.eval env x * evalMonomial env xs := by
+  rfl
+
+private theorem evalPolynomial_cons (env : Nat → Nat) (x : Monomial) (xs : Polynomial) :
+    evalPolynomial env (x :: xs) = evalMonomial env x + evalPolynomial env xs := by
+  rfl
+
+private theorem evalMonomial_insertSorted (env : Nat → Nat) (x : LawExpr) (xs : Monomial) :
+    evalMonomial env (insertSorted exprLE x xs) = evalMonomial env (x :: xs) := by
+  induction xs with
+  | nil => simp [insertSorted, evalMonomial]
+  | cons y ys ih =>
+    by_cases h : exprLE x y
+    · simp [insertSorted, h, evalMonomial]
+    · simp only [insertSorted, h, Bool.false_eq_true, ↓reduceIte]
+      rw [evalMonomial_cons, evalMonomial_cons, evalMonomial_cons]
+      rw [ih]
+      rw [evalMonomial_cons]
+      simp [Nat.mul_comm, Nat.mul_left_comm, Nat.mul_assoc]
+
+private theorem evalPolynomial_insertSorted (env : Nat → Nat) (x : Monomial) (xs : Polynomial) :
+    evalPolynomial env (insertSorted monomialLE x xs) = evalPolynomial env (x :: xs) := by
+  induction xs with
+  | nil => simp [insertSorted, evalPolynomial]
+  | cons y ys ih =>
+    by_cases h : monomialLE x y
+    · simp [insertSorted, h, evalPolynomial]
+    · simp only [insertSorted, h, Bool.false_eq_true, ↓reduceIte]
+      rw [evalPolynomial_cons, evalPolynomial_cons, evalPolynomial_cons]
+      rw [ih]
+      simp [evalPolynomial, Nat.add_comm, Nat.add_left_comm, Nat.add_assoc]
+
+private theorem sortMonomial_eval (env : Nat → Nat) (m : Monomial) :
+    evalMonomial env (sortMonomial m) = evalMonomial env m := by
+  induction m with
+  | nil => rfl
+  | cons x xs ih =>
+    change evalMonomial env (insertSorted exprLE x (sortMonomial xs)) = _
+    rw [evalMonomial_insertSorted]
+    exact congrArg (fun z => LawExpr.eval env x * z) ih
+
+private theorem sortPolynomial_eval (env : Nat → Nat) (p : Polynomial) :
+    evalPolynomial env (sortPolynomial p) = evalPolynomial env p := by
+  induction p with
+  | nil => rfl
+  | cons x xs ih =>
+    change evalPolynomial env (insertSorted monomialLE x (sortPolynomial xs)) = _
+    rw [evalPolynomial_insertSorted]
+    exact congrArg (fun z => evalMonomial env x + z) ih
+
+private theorem evalPolynomial_append (env : Nat → Nat) (p q : Polynomial) :
+    evalPolynomial env (p ++ q) = evalPolynomial env p + evalPolynomial env q := by
+  simp [evalPolynomial, List.map_append, List.sum_append]
+
+private theorem evalPolynomial_flatMap (env : Nat → Nat) (p : List α)
+    (f : α → Polynomial) :
+    evalPolynomial env (p.flatMap f) = (p.map fun x => evalPolynomial env (f x)).sum := by
+  induction p with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.flatMap_cons, evalPolynomial_append, List.map_cons, List.sum_cons, ih]
+
+private theorem evalMonomial_append (env : Nat → Nat) (a b : Monomial) :
+    evalMonomial env (a ++ b) = evalMonomial env a * evalMonomial env b := by
+  simp [evalMonomial, List.map_append, List.prod_append]
+
+private theorem evalMonomial_productSum (env : Nat → Nat) (x : Monomial) (q : Polynomial) :
+    (q.map fun y => evalMonomial env (sortMonomial (x ++ y))).sum =
+      evalMonomial env x * evalPolynomial env q := by
+  induction q with
+  | nil => simp [evalPolynomial]
+  | cons y ys ih =>
+    simp only [List.map_cons, List.sum_cons, evalPolynomial, Nat.mul_add] at *
+    rw [sortMonomial_eval, evalMonomial_append, ih]
+
+private theorem evalPolynomial_product (env : Nat → Nat) (p q : Polynomial) :
+    evalPolynomial env (polynomialProduct p q) =
+      evalPolynomial env p * evalPolynomial env q := by
+  induction p with
+  | nil => simp [polynomialProduct, evalPolynomial]
+  | cons x xs ih =>
+    change evalPolynomial env ((q.map fun y => sortMonomial (x ++ y)) ++
+        polynomialProduct xs q) = _
+    rw [evalPolynomial_append]
+    have hfirst : evalPolynomial env (q.map fun y => sortMonomial (x ++ y)) =
+        evalMonomial env x * evalPolynomial env q := by
+      simpa [evalPolynomial, List.map_map, Function.comp_def] using evalMonomial_productSum env x q
+    rw [hfirst, ih]
+    change evalMonomial env x * evalPolynomial env q +
+      evalPolynomial env xs * evalPolynomial env q =
+      (evalMonomial env x + evalPolynomial env xs) * evalPolynomial env q
+    rw [← Nat.add_mul]
+
+private theorem evalPolynomial_replicate (env : Nat → Nat) (n : Nat) (p : Polynomial) :
+    evalPolynomial env ((List.replicate n p).flatten) = n * evalPolynomial env p := by
+  induction n with
+  | zero => simp [evalPolynomial]
+  | succ n ih =>
+    simp only [List.replicate_succ, List.flatten_cons, evalPolynomial_append, ih]
+    rw [Nat.succ_mul, Nat.add_comm]
+
+theorem polyNormalize_sound (env : Nat → Nat) (e : LawExpr) :
+    evalPolynomial env (polyNormalize e) = e.eval env := by
+  induction e with
+  | var id => simp [polyNormalize, evalPolynomial, evalMonomial, LawExpr.eval]
+  | const n =>
+    induction n with
+    | zero => simp [polyNormalize, evalPolynomial, LawExpr.eval]
+    | succ n ih => simp [polyNormalize, evalPolynomial, evalMonomial, LawExpr.eval]
+  | add a b iha ihb =>
+    simp only [polyNormalize, sortPolynomial_eval, evalPolynomial_append, LawExpr.eval, iha, ihb]
+  | mul a b iha ihb =>
+    simp only [polyNormalize, sortPolynomial_eval, evalPolynomial_product, iha, ihb, LawExpr.eval]
+  | mulConst c e ihe =>
+    simp only [polyNormalize, sortPolynomial_eval]
+    have hrepeat : evalPolynomial env ((List.range c).flatMap fun _ => polyNormalize e) =
+        c * evalPolynomial env (polyNormalize e) := by
+      induction c with
+      | zero => simp [evalPolynomial]
+      | succ c ih =>
+        rw [List.range_succ, List.flatMap_append, evalPolynomial_append, ih]
+        simp only [List.flatMap_cons, List.flatMap_nil]
+        simp [Nat.succ_mul, Nat.add_comm]
+    rw [hrepeat, ihe]
+    simp [LawExpr.eval]
+  | sub a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | div a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | mod a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | bitAnd a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | bitOr a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | bitXor a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | shiftLeft a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | shiftRight a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | wrap bits e ihe => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | min a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+  | max a b iha ihb => simp [polyNormalize, evalPolynomial, evalMonomial, normalizeExpr_sound]
+
+/-- Bound the prospective number of expanded monomials before allocating the
+normal form. `none` is a conservative budget/depth failure. -/
+def polynomialTermLimit : Nat := 256
+
+/-- Bound the length of an expanded monomial as well as the number of terms.
+Insertion sorting a monomial is quadratic in its length, so a term-only cap
+would still admit a single huge product. -/
+def polynomialDegreeLimit : Nat := 64
+
+def polynomialDegree : Nat → LawExpr → Option Nat
+  | 0, _ => none
+  | _ + 1, .var _ => some 1
+  | _ + 1, .const _ => some 0
+  | fuel + 1, .add a b => do
+      let x ← polynomialDegree fuel a
+      let y ← polynomialDegree fuel b
+      pure (max x y)
+  | fuel + 1, .mul a b => do
+      let x ← polynomialDegree fuel a
+      let y ← polynomialDegree fuel b
+      if x + y ≤ polynomialDegreeLimit then pure (x + y) else none
+  | fuel + 1, .mulConst c e => do
+      let x ← polynomialDegree fuel e
+      if c == 0 then pure 0 else pure x
+  | _ + 1, .sub _ _ | _ + 1, .div _ _ | _ + 1, .mod _ _
+  | _ + 1, .bitAnd _ _ | _ + 1, .bitOr _ _ | _ + 1, .bitXor _ _
+  | _ + 1, .shiftLeft _ _ | _ + 1, .shiftRight _ _
+  | _ + 1, .min _ _ | _ + 1, .max _ _ => some 1
+  | _ + 1, .wrap _ _ => some 1
+
+def polynomialTermCount : Nat → LawExpr → Option Nat
+  | 0, _ => none
+  | _ + 1, .var _ => some 1
+  | _ + 1, .const n => if n ≤ polynomialTermLimit then some n else none
+  | fuel + 1, .add a b => do
+      let x ← polynomialTermCount fuel a
+      let y ← polynomialTermCount fuel b
+      if x + y ≤ polynomialTermLimit then some (x + y) else none
+  | fuel + 1, .mul a b => do
+      let x ← polynomialTermCount fuel a
+      let y ← polynomialTermCount fuel b
+      if x * y ≤ polynomialTermLimit then some (x * y) else none
+  | fuel + 1, .mulConst c e => do
+      let x ← polynomialTermCount fuel e
+      if c ≤ polynomialTermLimit && c * x ≤ polynomialTermLimit then some (c * x) else none
+  | fuel + 1, .sub a b => do
+      let _ ← polynomialTermCount fuel a
+      let _ ← polynomialTermCount fuel b
+      some 1
+  | fuel + 1, .div a b | fuel + 1, .mod a b
+  | fuel + 1, .bitAnd a b | fuel + 1, .bitOr a b | fuel + 1, .bitXor a b
+  | fuel + 1, .shiftLeft a b | fuel + 1, .shiftRight a b
+  | fuel + 1, .min a b | fuel + 1, .max a b => do
+      let _ ← polynomialTermCount fuel a
+      let _ ← polynomialTermCount fuel b
+      some 1
+  | fuel + 1, .wrap _ e => do
+      let _ ← polynomialTermCount fuel e
+      some 1
+
+def polynomialEq (a b : LawExpr) : Bool :=
+  match polynomialTermCount 512 a, polynomialTermCount 512 b,
+      polynomialDegree 512 a, polynomialDegree 512 b with
+  | some _, some _, some _, some _ => decide (polyNormalize a = polyNormalize b)
+  | _, _, _, _ => false
+
+theorem polynomialEq_sound {a b : LawExpr} (accepted : polynomialEq a b = true)
+    (env : Nat → Nat) : a.eval env = b.eval env := by
+  unfold polynomialEq at accepted
+  cases hA : polynomialTermCount 512 a <;> cases hB : polynomialTermCount 512 b <;>
+    cases hC : polynomialDegree 512 a <;> cases hD : polynomialDegree 512 b <;>
+    simp [hA, hB, hC, hD] at accepted
+  have hNorm : polyNormalize a = polyNormalize b := accepted
+  have hEval := congrArg (evalPolynomial env) hNorm
+  rw [polyNormalize_sound, polyNormalize_sound] at hEval
+  exact hEval
+
 def hypImpliesLe (a b : LawExpr) : LawProp → Bool
   | .le x y => x == a && y == b
   | .lt x y => x == a && y == b
@@ -521,23 +850,27 @@ theorem hypImpliesEq_sound (env : Nat → Nat) {a b : LawExpr} {h : LawProp}
   | _ => cases hMatch
 
 def linearEq (a b : LawExpr) : Bool :=
-  match a.toLinear, b.toLinear with
-  | some la, some lb => la == lb
-  | _, _ => false
+  polynomialEq a b ||
+    (match a.toLinear, b.toLinear with
+      | some la, some lb => la == lb
+      | _, _ => false)
 
 theorem linearEq_sound (env : Nat → Nat) {a b : LawExpr}
     (hLin : linearEq a b = true) :
     a.eval env = b.eval env := by
   dsimp [linearEq] at hLin
-  cases ha : a.toLinear with
-  | none => simp [ha] at hLin
-  | some la =>
-    cases hb : b.toLinear with
-    | none => simp [ha, hb] at hLin
-    | some lb =>
-      simp only [ha, hb, beq_iff_eq] at hLin
-      subst hLin
-      exact (LawExpr.toLinear_sound env ha).symm.trans (LawExpr.toLinear_sound env hb)
+  simp only [Bool.or_eq_true] at hLin
+  rcases hLin with hPoly | hLinear
+  · exact polynomialEq_sound hPoly env
+  · cases ha : a.toLinear with
+    | none => simp [ha] at hLinear
+    | some la =>
+      cases hb : b.toLinear with
+      | none => simp [ha, hb] at hLinear
+      | some lb =>
+        simp only [ha, hb, beq_iff_eq] at hLinear
+        subst hLinear
+        exact (LawExpr.toLinear_sound env ha).symm.trans (LawExpr.toLinear_sound env hb)
 
 def hypImpliesLt (a b : LawExpr) : LawProp → Bool
   | .lt x y => x == a && y == b
@@ -1918,5 +2251,41 @@ theorem law_upward_decreases : ∀ x lim k : Nat, x < lim → 0 < k → lim - (x
       intro h hh
       simp only [List.mem_cons, List.mem_nil_iff, or_false] at hh
       rcases hh with rfl | rfl <;> simpa [LawProp.Holds, LawExpr.eval, env])
+
+/-! ## Polynomial normalization regressions -/
+
+private def polyX : LawExpr := .var 0
+private def polyY : LawExpr := .var 1
+private def polyZ : LawExpr := .var 2
+
+#guard polynomialEq (.mul (.add polyX polyY) polyZ)
+  (.add (.mul polyZ polyY) (.mul polyX polyZ)) == true
+#guard autoProveNorm [] 12 (.eq (.mul (.add polyX polyY) polyZ)
+  (.add (.mul polyZ polyY) (.mul polyX polyZ))) == true
+#guard polynomialEq (.add (.add polyX polyY) polyZ)
+  (.add polyX (.add polyZ polyY)) == true
+#guard polynomialEq (.mulConst 3 (.add polyX (.const 2)))
+  (.add (.add polyX (.mulConst 2 polyX)) (.const 6)) == true
+#guard polynomialEq (.mul polyX polyY) (.add polyX polyY) == false
+
+-- Unsupported operations remain opaque atoms while polynomial laws still
+-- compose around them.
+#guard polynomialEq
+  (.mul (.sub polyX polyY) (.add polyZ polyX))
+  (.add (.mul polyX (.sub polyX polyY)) (.mul polyZ (.sub polyX polyY))) == true
+
+-- Expansion beyond the fixed term cap is inconclusive and cannot admit a law.
+#guard polynomialEq (.const 257) (.const 257) == false
+#guard polynomialEq (.mulConst 1000000 (.const 0)) (.const 0) == false
+
+private def polyPower : Nat → LawExpr → LawExpr
+  | 0, _ => .const 1
+  | n + 1, e => .mul e (polyPower n e)
+
+-- Term count alone stays at one for this product. The degree cap makes this
+-- expensive normalization inconclusive before constructing its monomial.
+#guard polynomialDegree 512 (polyPower (polynomialDegreeLimit + 1) polyX) == none
+#guard polynomialEq (polyPower (polynomialDegreeLimit + 1) polyX)
+  (polyPower (polynomialDegreeLimit + 1) polyX) == false
 
 end Aethel.LawAutoProver

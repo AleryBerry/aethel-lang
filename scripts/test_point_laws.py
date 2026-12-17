@@ -263,6 +263,13 @@ def main():
         # IntegerType-backed law widths accept signed and arbitrary widths.
         # The second law is false only when i8 values use two's-complement
         # ordering: raw bit pattern 128 represents -128, so it refutes x >= 0.
+        distributive_source = (
+            Path(__file__).resolve().parents[1]
+            / "examples"
+            / "point_laws"
+            / "distributive.aethel"
+        )
+        run([compiler, "verify", distributive_source])
         signed_source = root / "signed.aethel"
         signed_source.write_text("""law signed_reflexive(x: i65535) {
   always x == x
@@ -272,6 +279,15 @@ fn main() -> u8 { 0 }
         run([compiler, "verify", signed_source])
         signed_source.write_text("""law signed_order(x: i8) {
   always x >= 0
+}
+fn main() -> u8 { 0 }
+""")
+        run([compiler, "verify", signed_source], 1, b"[FALSIFIED]")
+        signed_source.write_text("""law invalid_distributive(x: u8, y: u8, z: u8) {
+  when x <= 1
+  when y <= 1
+  when z <= 1
+  always x * (y + z) == x * y + z
 }
 fn main() -> u8 { 0 }
 """)

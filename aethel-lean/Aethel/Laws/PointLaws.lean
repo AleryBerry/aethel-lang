@@ -251,6 +251,10 @@ private def upperBoundOf (facts : List LawProp) : LawExpr → Option Nat
     | _, _ => none
   | .sub a _ => upperBoundOf facts a
   | .mulConst c a => (upperBoundOf facts a).map (c * ·)
+  | .mul a b =>
+    match upperBoundOf facts a, upperBoundOf facts b with
+    | some ma, some mb => some (ma * mb)
+    | _, _ => none
   | .min a b =>
     match upperBoundOf facts a, upperBoundOf facts b with
     | some ma, some mb => some (Nat.min ma mb)
@@ -261,7 +265,7 @@ private def upperBoundOf (facts : List LawProp) : LawExpr → Option Nat
     match upperBoundOf facts a, upperBoundOf facts b with
     | some ma, some mb => some (Nat.max ma mb)
     | _, _ => none
-  | .mul _ _ | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _
+  | .div _ _ | .mod _ _ | .bitAnd _ _ | .bitOr _ _ | .bitXor _ _
   | .shiftLeft _ _ | .shiftRight _ _ | .wrap _ _ => none
 
 private theorem upperBoundOf_sound (facts : List LawProp) (e : LawExpr) (m : Nat) (env : Env)
@@ -283,6 +287,11 @@ private theorem upperBoundOf_sound (facts : List LawProp) (e : LawExpr) (m : Nat
     cases ha : upperBoundOf facts a <;> rw [ha] at hFound
     · cases hFound
     · cases hFound; exact Nat.mul_le_mul_left c (iha _ ha)
+  | mul a b iha ihb =>
+    dsimp [upperBoundOf] at hFound
+    cases ha : upperBoundOf facts a <;> cases hb : upperBoundOf facts b <;>
+      rw [ha, hb] at hFound <;> simp only at hFound <;> try cases hFound
+    exact Nat.mul_le_mul (iha _ ha) (ihb _ hb)
   | min a b iha ihb =>
     dsimp [upperBoundOf] at hFound
     cases ha : upperBoundOf facts a <;> cases hb : upperBoundOf facts b <;>
@@ -297,7 +306,7 @@ private theorem upperBoundOf_sound (facts : List LawProp) (e : LawExpr) (m : Nat
       rw [ha, hb] at hFound <;> simp only at hFound <;> try cases hFound
     exact Nat.max_le.mpr ⟨Nat.le_trans (iha _ ha) (Nat.le_max_left _ _),
       Nat.le_trans (ihb _ hb) (Nat.le_max_right _ _)⟩
-  | mul _ _ | div _ _ | mod _ _ | bitAnd _ _ | bitOr _ _ | bitXor _ _
+  | div _ _ | mod _ _ | bitAnd _ _ | bitOr _ _ | bitXor _ _
   | shiftLeft _ _ | shiftRight _ _ | wrap _ _ =>
     simp only [upperBoundOf] at hFound
     cases hFound
